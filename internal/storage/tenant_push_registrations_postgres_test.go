@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -50,6 +51,132 @@ func pushRegistrationTestProvider(t *testing.T, store *PostgresStore, tenant uui
 		t.Fatal(err)
 	}
 	return id
+}
+
+func TestPostgresUserPushRegistrationInvalidationWaitsForOwnership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	tenant := pushRegistrationTestTenant(t, store)
+	foreign := pushRegistrationTestTenant(t, store)
+	device := enrollPushRegistrationTestDevice(t, store, tenant)
+	device, err := store.IdentifyInstallation(ctx, tenant, device.ID, InstallationOwnershipChange{
+		OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
+	}, InstallationIdentification{Identity: &TenantUserIdentity{Namespace: "account", ExternalID: "first"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newOwner, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "account", ExternalID: "second"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "test-project")
+	change := TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "fixture-endpoint"}
+	registration, err := store.RegisterPush(ctx, tenant, device.ID, change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := TenantUserPushRegistration{TenantPushRegistration: registration, OwnershipVersion: device.OwnershipVersion}
+	if registrations, err := store.ListTenantUserPushRegistrations(ctx, tenant, device.UID); err != nil ||
+		len(registrations) != 1 || registrations[0] != initial {
+		t.Fatalf("current owner's registrations = %+v, err = %v", registrations, err)
+	}
+	if _, err := store.ListTenantUserPushRegistrations(ctx, foreign, device.UID); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("foreign user lookup = %v, want not found", err)
+	}
+	if err := store.InvalidateTenantUserPushRegistration(ctx, foreign, device.UID, registration.ID,
+		initial.OwnershipVersion, initial.RegistrationVersion); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("foreign user invalidation = %v, want not found", err)
+	}
+
+	transfer, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transfer.Rollback()
+	var blocker int
+	err = transfer.QueryRowContext(ctx, `
+		UPDATE tenant_devices SET user_uid = $3, ownership_version = ownership_version + 1
+		WHERE tenant_id = $1 AND id = $2 RETURNING pg_backend_pid()
+	`, tenant, device.ID, newOwner.UID).Scan(&blocker)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- store.InvalidateTenantUserPushRegistration(ctx, tenant, device.UID, registration.ID,
+			initial.OwnershipVersion, initial.RegistrationVersion)
+	}()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		var waiting bool
+		err := store.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, blocker).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-result:
+			t.Fatalf("invalidation finished before the account transfer committed: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-poll.C:
+		}
+	}
+	if err := transfer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("invalidation after the account transfer = %v, want not found", err)
+	}
+
+	if registrations, err := store.ListTenantUserPushRegistrations(ctx, tenant, device.UID); err != nil || len(registrations) != 0 {
+		t.Fatalf("former owner's registrations = %+v, err = %v", registrations, err)
+	}
+	transferred := initial
+	transferred.OwnershipVersion++
+	if registrations, err := store.ListTenantUserPushRegistrations(ctx, tenant, newOwner.UID); err != nil ||
+		len(registrations) != 1 || registrations[0] != transferred {
+		t.Fatalf("new owner's registrations = %+v, err = %v", registrations, err)
+	}
+
+	returned, err := store.IdentifyInstallation(ctx, tenant, device.ID, InstallationOwnershipChange{
+		OperationID: uuid.New(), ExpectedOwnershipVersion: transferred.OwnershipVersion,
+	}, InstallationIdentification{UID: &device.UID})
+	if err != nil || returned.UID != device.UID {
+		t.Fatalf("restore first owner = %+v, err = %v", returned, err)
+	}
+	if err := store.InvalidateTenantUserPushRegistration(ctx, tenant, device.UID, registration.ID,
+		initial.OwnershipVersion, initial.RegistrationVersion); !errors.Is(err, ErrPushRegistrationConflict) {
+		t.Fatalf("invalidation with stale ownership version after A → B → A = %v, want conflict", err)
+	}
+
+	change.OperationID = uuid.New()
+	change.ExpectedRegistrationID = &registration.ID
+	change.ExpectedRegistrationVersion = registration.RegistrationVersion
+	confirmed, err := store.RegisterPush(ctx, tenant, device.ID, change)
+	if err != nil || confirmed.ID != registration.ID || confirmed.RegistrationVersion != registration.RegistrationVersion+1 {
+		t.Fatalf("confirm same endpoint = %+v, err = %v", confirmed, err)
+	}
+	if err := store.InvalidateTenantUserPushRegistration(ctx, tenant, device.UID, registration.ID,
+		returned.OwnershipVersion, registration.RegistrationVersion); !errors.Is(err, ErrPushRegistrationConflict) {
+		t.Fatalf("invalidation with stale registration version = %v, want conflict", err)
+	}
+	if err := store.InvalidateTenantUserPushRegistration(ctx, tenant, device.UID, confirmed.ID,
+		returned.OwnershipVersion, confirmed.RegistrationVersion); err != nil {
+		t.Fatal(err)
+	}
+	if registrations, err := store.ListTenantUserPushRegistrations(ctx, tenant, device.UID); err != nil || len(registrations) != 0 {
+		t.Fatalf("invalidated registrations = %+v, err = %v", registrations, err)
+	}
+	confirmed.Valid = false
+	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current != confirmed {
+		t.Fatalf("invalidated registration record = %+v, err = %v", current, err)
+	}
 }
 
 func TestPostgresPushRegistrationRotationAndReplay(t *testing.T) {

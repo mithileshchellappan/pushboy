@@ -356,11 +356,11 @@ func (s *PostgresStore) createOrGetLAStartJob(
 	}
 
 	if job.UserID != "" {
-		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, job.UserID); err != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM users WHERE tenant_id IS NULL AND id = $1 FOR UPDATE`, job.UserID); err != nil {
 			return nil, fmt.Errorf("error locking LA user scope: %w", err)
 		}
 	} else {
-		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM topics WHERE id = $1 FOR NO KEY UPDATE`, job.TopicID); err != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM topics WHERE tenant_id IS NULL AND id = $1 FOR NO KEY UPDATE`, job.TopicID); err != nil {
 			return nil, fmt.Errorf("error locking LA topic scope: %w", err)
 		}
 	}
@@ -917,7 +917,7 @@ func (s *PostgresStore) completeEmptyLADispatch(ctx context.Context, dispatchID 
 		 SET total_count = 0,
 		     status = CASE WHEN d.action = 'start' AND NOT EXISTS (
 		         SELECT 1 FROM live_activity_jobs j
-		         JOIN live_activity_channels c ON c.activity_id = j.activity_id AND c.topic_id = j.topic_id
+		         JOIN live_activity_channels c ON c.tenant_id IS NULL AND c.activity_id = j.activity_id AND c.topic_id = j.topic_id
 		         WHERE j.id = d.live_activity_job_id
 		     ) THEN 'FAILED' ELSE 'COMPLETED' END,
 		     completed_at = NOW()
@@ -1072,7 +1072,7 @@ func deleteStaleLAChannelsTx(
 		if _, err := tx.ExecContext(
 			ctx,
 			`DELETE FROM live_activity_channels
-			 WHERE activity_id = $1
+			 WHERE tenant_id IS NULL AND activity_id = $1
 			   AND channel_id = $2`,
 			channel.activityID,
 			channel.channelID,

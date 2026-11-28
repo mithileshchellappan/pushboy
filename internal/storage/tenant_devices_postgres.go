@@ -108,7 +108,7 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 		if err != nil {
 			return TenantInstallation{}, false, fmt.Errorf("generate anonymous user UID: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO tenant_users (tenant_id, uid, kind) VALUES ($1, $2, 'anonymous')`, tenantID, device.UID); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, 'anonymous')`, tenantID, device.UID); err != nil {
 			return TenantInstallation{}, false, fmt.Errorf("create installation owner: %w", err)
 		}
 		err = tx.QueryRowContext(ctx, `

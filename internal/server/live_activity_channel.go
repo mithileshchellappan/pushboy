@@ -3,18 +3,16 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"log"
+	"io"
 	"net/http"
 	"net/url"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/service"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
-
-type provisionLAChannelRequest struct {
-	TopicID string `json:"topicId"`
-}
 
 func decodedPathParam(r *http.Request, name string) (string, error) {
 	value := chi.URLParam(r, name)
@@ -24,100 +22,83 @@ func decodedPathParam(r *http.Request, name string) (string, error) {
 	return url.PathUnescape(value)
 }
 
-func toLAChannelResponse(channel *storage.LiveActivityChannel) map[string]any {
-	return map[string]any{
-		"activityId": channel.ActivityID,
-		"topicId":    channel.TopicID,
-		"channelId":  channel.ChannelID,
-		"createdAt":  formatAPITime(channel.CreatedAt),
-	}
-}
-
-func (s *Server) handleProvisionLAChannel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleProvisionLAChannel(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	activityID, err := decodedPathParam(r, "activityID")
 	if err != nil {
 		http.Error(w, "Invalid activityId", http.StatusBadRequest)
 		return
 	}
-
-	var request provisionLAChannelRequest
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	var req struct {
+		TopicID          string    `json:"topicId"`
+		ProviderConfigID uuid.UUID `json:"providerConfigId"`
+		Public           bool      `json:"public"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
-	if request.TopicID == "" {
-		http.Error(w, "topicId is required", http.StatusBadRequest)
-		return
-	}
-
-	channel, created, err := s.service.ProvisionLAChannel(
-		r.Context(),
-		activityID,
-		request.TopicID,
-	)
+	ch, created, err := s.channels.Provision(r.Context(), tenantID, storage.TenantLAChannel{
+		ActivityID: activityID, TopicID: req.TopicID, ProviderConfigID: req.ProviderConfigID,
+	}, req.Public)
 	if err != nil {
-		switch {
-		case errors.Is(err, service.ErrLAChannelUnavailable):
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		case errors.Is(err, service.ErrLAChannelConflict):
-			http.Error(w, err.Error(), http.StatusConflict)
-		case errors.Is(err, storage.Errors.NotFound):
-			http.Error(w, "Topic not found", http.StatusNotFound)
-		case errors.Is(err, service.ErrLAChannelProviderFailed):
-			http.Error(w, err.Error(), http.StatusBadGateway)
-		default:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-		log.Printf("Error provisioning live activity channel: %v", err)
+		writeLAChannelError(w, err)
 		return
 	}
-
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
 	}
-	s.respond(w, r, toLAChannelResponse(channel), status)
+	if ch.State != storage.TenantLAChannelActive {
+		ch.ChannelID = ""
+	}
+	s.respond(w, r, ch, status)
 }
 
-func (s *Server) handleGetLAChannel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGetLAChannel(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	activityID, err := decodedPathParam(r, "activityID")
 	if err != nil {
 		http.Error(w, "Invalid activityId", http.StatusBadRequest)
 		return
 	}
-
-	channel, err := s.service.GetLAChannel(r.Context(), activityID)
+	ch, err := s.channels.Get(r.Context(), tenantID, activityID)
 	if err != nil {
-		switch {
-		case errors.Is(err, storage.Errors.NotFound):
-			http.Error(w, "Live activity channel not found", http.StatusNotFound)
-		default:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
+		writeLAChannelError(w, err)
 		return
 	}
-	s.respond(w, r, toLAChannelResponse(channel), http.StatusOK)
+	if ch.State != storage.TenantLAChannelActive {
+		ch.ChannelID = ""
+	}
+	s.respond(w, r, ch, http.StatusOK)
 }
 
-func (s *Server) handleDeleteLAChannel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDeleteLAChannel(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	activityID, err := decodedPathParam(r, "activityID")
 	if err != nil {
 		http.Error(w, "Invalid activityId", http.StatusBadRequest)
 		return
 	}
-
-	if err := s.service.DeleteLAChannel(r.Context(), activityID); err != nil {
-		switch {
-		case errors.Is(err, storage.Errors.NotFound):
-			http.Error(w, "Live activity channel not found", http.StatusNotFound)
-		case errors.Is(err, service.ErrLAChannelUnavailable):
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		case errors.Is(err, service.ErrLAChannelProviderFailed):
-			http.Error(w, err.Error(), http.StatusBadGateway)
-		default:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
+	if err := s.channels.Delete(r.Context(), tenantID, activityID); err != nil {
+		writeLAChannelError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeLAChannelError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, storage.ErrInvalidTenantResource):
+		http.Error(w, "Invalid channel request", http.StatusBadRequest)
+	case errors.Is(err, storage.Errors.NotFound):
+		http.Error(w, "Resource not found", http.StatusNotFound)
+	case errors.Is(err, storage.Errors.Conflict):
+		http.Error(w, "Channel state conflicts with the request", http.StatusConflict)
+	case errors.Is(err, model.ErrProviderUnavailable), errors.Is(err, storage.ErrProviderRouteUnavailable):
+		http.Error(w, "Provider unavailable", http.StatusServiceUnavailable)
+	case errors.Is(err, service.ErrLAChannelProviderFailed):
+		http.Error(w, "Provider operation failed", http.StatusBadGateway)
+	default:
+		http.Error(w, "Channel operation failed", http.StatusInternalServerError)
+	}
 }

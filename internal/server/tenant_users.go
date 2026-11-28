@@ -13,12 +13,7 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
-func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.authorizeTenantUser(w, r, "users:write")
-	if !ok {
-		return
-	}
-
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	type createUserRequest struct {
 		Identity  *storage.TenantUserIdentity `json:"identity"`
 		RequestID *string                     `json:"requestId"`
@@ -45,7 +40,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		requestID = &id
 	}
 
-	user, err := s.tenantUsers.CreateTenantUser(r.Context(), tenantID, req.Identity, requestID)
+	user, err := s.store.CreateTenantUser(r.Context(), tenantID, req.Identity, requestID)
 	switch {
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		http.Error(w, "Invalid user identity", http.StatusBadRequest)
@@ -59,12 +54,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.authorizeTenantUser(w, r, "read")
-	if !ok {
-		return
-	}
-
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	route := "/v1/users?tenant=" + tenantID.String()
 	query, limit, err := pageQueryFromRequest(r, route)
 	if err != nil {
@@ -78,7 +68,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	users, err := s.tenantUsers.ListTenantUsers(r.Context(), tenantID, query)
+	users, err := s.store.ListTenantUsers(r.Context(), tenantID, query)
 	if err != nil {
 		http.Error(w, "Error listing users", http.StatusInternalServerError)
 		log.Printf("Error listing tenant users: %v", err)
@@ -99,18 +89,14 @@ func tenantUserUID(r *http.Request) (uuid.UUID, bool) {
 	return uid, err == nil && len(rawUID) == 36 && uid != uuid.Nil
 }
 
-func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.authorizeTenantUser(w, r, "read")
-	if !ok {
-		return
-	}
+func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	uid, ok := tenantUserUID(r)
 	if !ok {
 		http.Error(w, "User not found", http.StatusNotFound)
 		return
 	}
 
-	user, err := s.tenantUsers.GetTenantUser(r.Context(), tenantID, uid)
+	user, err := s.store.GetTenantUser(r.Context(), tenantID, uid)
 	switch {
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
@@ -122,18 +108,14 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.authorizeTenantUser(w, r, "users:write")
-	if !ok {
-		return
-	}
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	uid, ok := tenantUserUID(r)
 	if !ok {
 		http.Error(w, "User not found", http.StatusNotFound)
 		return
 	}
 
-	err := s.tenantUsers.DeleteTenantUser(r.Context(), tenantID, uid)
+	err := s.store.DeleteTenantUser(r.Context(), tenantID, uid)
 	switch {
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)

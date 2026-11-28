@@ -15,8 +15,6 @@ import (
 type schedulerStore interface {
 	FailTenantJobDispatch(context.Context, uuid.UUID, string) error
 	GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error)
-	UpdateJobStatus(ctx context.Context, jobID string, status model.NotificationJobStatus) error
-	InvalidateExpiredLAUpdateTokens(ctx context.Context, limit int) (int, error)
 }
 
 type Scheduler struct {
@@ -26,11 +24,6 @@ type Scheduler struct {
 	interval    int
 	stopOnce    sync.Once
 }
-
-const (
-	liveActivitySweepBatchSize  = 1000
-	liveActivitySweepMaxBatches = 2
-)
 
 func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], interval int) *Scheduler {
 	return &Scheduler{
@@ -50,7 +43,6 @@ func (s *Scheduler) Start(ctx context.Context) {
 			select {
 			case <-ticker.C:
 				s.processScheduledJobs(ctx)
-				s.sweepLiveActivityState(ctx)
 			case <-s.stopChan:
 				return
 			}
@@ -86,34 +78,10 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 			statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer statusCancel()
 
-			var updateErr error
-			if job.TenantID != uuid.Nil {
-				updateErr = s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
-			} else {
-				updateErr = s.store.UpdateJobStatus(statusCtx, jobItem.ID, model.NotificationJobStatusFailed)
-			}
+			updateErr := s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
 			if updateErr != nil {
 				log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobItem.ID, updateErr)
 			}
 		}
 	}
-}
-
-func (s *Scheduler) sweepLiveActivityState(ctx context.Context) {
-	if err := s.runLiveActivitySweep(ctx, s.store.InvalidateExpiredLAUpdateTokens); err != nil {
-		log.Printf("Error invalidating expired live activity update tokens: %v", err)
-	}
-}
-
-func (s *Scheduler) runLiveActivitySweep(ctx context.Context, sweep func(context.Context, int) (int, error)) error {
-	for i := 0; i < liveActivitySweepMaxBatches; i++ {
-		count, err := sweep(ctx, liveActivitySweepBatchSize)
-		if err != nil {
-			return err
-		}
-		if count < liveActivitySweepBatchSize {
-			return nil
-		}
-	}
-	return nil
 }

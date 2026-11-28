@@ -25,7 +25,6 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
-	"github.com/mithileshchellappan/pushboy/internal/service"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
@@ -40,7 +39,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 
 	jobs := pipeline.NewMemoryPipeline[model.JobItem](4)
-	router := New(service.NewPushBoyService(store, "", nil), jobs, nil, store).setupRouter()
+	router := New(store, jobs, nil).setupRouter()
 
 	var secrets []string
 	request := func(method, path, bearer, body string, want int, response any) {
@@ -542,7 +541,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		request(http.MethodGet, jobPath(uuid.NewString())+suffix, a.bearer, "", http.StatusNotFound, nil)
 		request(http.MethodGet, jobPath(aJob.ID)+suffix, "invalid-key", "", http.StatusUnauthorized, nil)
 	}
-	request(http.MethodGet, jobPath(aJob.ID), "", "", http.StatusNotFound, nil)
+	request(http.MethodGet, jobPath(aJob.ID), "", "", http.StatusUnauthorized, nil)
 	request(http.MethodGet, aReceipts, "", "", http.StatusUnauthorized, nil)
 	request(http.MethodGet, aReceipts+"?cursor=not-a-uuid", a.bearer, "", http.StatusBadRequest, nil)
 }
@@ -574,5 +573,5 @@ func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.Pos
 	params := dsn.Query()
 	params.Set("search_path", schema)
 	dsn.RawQuery = params.Encode()
-	return openLAChannelTestStores(t, dsn.String())[0]
+	return openServerTestStore(t, dsn.String())
 }

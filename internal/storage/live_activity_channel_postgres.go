@@ -95,7 +95,7 @@ func ensureLAChannelTx(
 			ctx,
 			`SELECT `+laChannelSelectColumns+`
 			 FROM live_activity_channels
-			 WHERE activity_id = $1`,
+			 WHERE tenant_id IS NULL AND activity_id = $1`,
 			activityID,
 		),
 		&existing,
@@ -121,7 +121,7 @@ func ensureLAChannelTx(
 		ctx,
 		`SELECT 1
 		 FROM topics
-		 WHERE id = $1
+		 WHERE tenant_id IS NULL AND id = $1
 		 FOR KEY SHARE`,
 		topicID,
 	).Scan(&topicExists); err != nil {
@@ -170,7 +170,7 @@ func (s *PostgresStore) GetLAChannelByActivityID(
 	row := s.db.QueryRowContext(ctx, `
 		SELECT `+laChannelSelectColumns+`
 		FROM live_activity_channels
-		WHERE activity_id = $1`,
+		WHERE tenant_id IS NULL AND activity_id = $1`,
 		activityID,
 	)
 	var channel LiveActivityChannel
@@ -204,7 +204,7 @@ func (s *PostgresStore) DeleteLAChannel(
 			ctx,
 			`SELECT `+laChannelSelectColumns+`
 			 FROM live_activity_channels
-			 WHERE activity_id = $1
+			 WHERE tenant_id IS NULL AND activity_id = $1
 			 FOR UPDATE`,
 			activityID,
 		),
@@ -223,7 +223,7 @@ func (s *PostgresStore) DeleteLAChannel(
 	result, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM live_activity_channels
-		 WHERE activity_id = $1
+		 WHERE tenant_id IS NULL AND activity_id = $1
 		   AND channel_id = $2`,
 		channel.ActivityID,
 		channel.ChannelID,

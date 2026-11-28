@@ -57,17 +57,28 @@ jobs:
       - name: Check module tidiness
         run: go mod tidy -diff
 
+      - name: Migrate the shared test database
+        run: DATABASE_URL="$PUSHBOY_TEST_DATABASE_URL" go run ./cmd/pushboy migrate
+
       - name: Test and race test including required PostgreSQL integration
         shell: bash
         run: |
           run_go_tests() {
             local results="$RUNNER_TEMP/go-test.json"
             go test -json -count=1 "$@" ./... | tee "$results" | jq -j '.Output // empty'
-            if ! jq -es 'any(.[]; .Action == "pass" and
-                .Package == "github.com/mithileshchellappan/pushboy/internal/storage" and
-                .Test == "TestPostgresLegacyPublishJob") and any(.[]; .Action == "pass" and
-                .Package == "github.com/mithileshchellappan/pushboy/internal/server" and
-                .Test == "TestTenantUserSendIsolation")' "$results" > /dev/null; then
+            if ! jq -es '. as $events |
+                all([
+                  ["storage", "TestPostgresLegacyPublishJob"],
+                  ["storage", "TestPostgresResourceConsolidation/from-16"],
+                  ["storage", "TestPostgresResourceConsolidation/from-25"],
+                  ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
+                  ["server", "TestTenantUserSendIsolation"],
+                  ["server", "TestTenantTopicCRUD"],
+                  ["server", "TestTenantLiveActivityChannelHTTP"]
+                ][]; . as [$package, $test] |
+                  any($events[]; .Action == "pass" and
+                    .Package == ("github.com/mithileshchellappan/pushboy/internal/" + $package) and
+                    .Test == $test))' "$results" > /dev/null; then
               echo "::error::Required PostgreSQL integration test did not pass"
               return 1
             fi
@@ -116,8 +127,11 @@ jobs:
       - name: Test release draft visibility
         run: bash scripts/test-release-draft.sh
 
-      - name: Build and start Compose stack
-        run: docker compose up -d --build
+      - name: Build, migrate, and start Compose stack
+        run: |
+          docker compose build pushboy
+          docker compose run --rm pushboy migrate
+          docker compose up -d
 
       - name: Smoke test API
         shell: bash
@@ -150,11 +164,22 @@ jobs:
           PUSHBOY_SMOKE_KEY=$(docker compose exec -T pushboy /app/pushboy bootstrap "Smoke A" | sed -n 's/^server_key: //p')
           PUSHBOY_SMOKE_OTHER_KEY=$(docker compose exec -T pushboy /app/pushboy bootstrap "Smoke B" | sed -n 's/^server_key: //p')
           bash scripts/smoke-user-send.sh "$api"
-          curl -fsS "$api/topics/" | jq -e 'any(.[]; .ID == "broadcast")'
 
-          docker compose exec -T postgres sh -ec '
-            psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT version > 0 AND NOT dirty FROM schema_migrations;"
-          ' | grep -qx t
+          docker compose exec -T postgres sh -ec 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL' | grep -qx t
+          SELECT version >= 26 AND NOT dirty
+            AND to_regclass('tenant_users') IS NULL
+            AND to_regclass('tenant_topics') IS NULL
+            AND to_regclass('tenant_live_activity_channels') IS NULL
+            AND EXISTS (
+              SELECT 1 FROM users u
+              JOIN tenant_user_identities i ON (i.tenant_id, i.user_uid) = (u.tenant_id, u.uid)
+              JOIN topics t ON t.tenant_id = u.tenant_id AND t.id = 'smoke-' || i.external_id
+              JOIN tenants a ON a.id = u.tenant_id
+              WHERE i.namespace = 'smoke' AND a.name IN ('Smoke A', 'Smoke B')
+              GROUP BY i.external_id HAVING count(DISTINCT u.tenant_id) = 2
+            )
+          FROM schema_migrations;
+          SQL
 
       - name: Show Compose status
         if: always()

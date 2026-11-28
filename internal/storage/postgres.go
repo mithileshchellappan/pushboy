@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"io/fs"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/google/uuid"
 	pq "github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -24,50 +25,88 @@ type PostgresStore struct {
 
 var _ Store = (*PostgresStore)(nil)
 
-func NewPostgresStore(databaseURL string) (*PostgresStore, error) {
+func OpenPostgresStore(databaseURL string, upgrade bool) (*PostgresStore, error) {
 	db, err := sql.Open("postgres", databaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("could not open database: %w", err)
+		return nil, err
 	}
-
 	db.SetMaxOpenConns(100)
 	db.SetMaxIdleConns(50)
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetConnMaxIdleTime(2 * time.Minute)
-
-	if err := db.Ping(); err != nil {
+	if err := prepareSchema(db, upgrade); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("could not connect to database: %w", err)
+		return nil, fmt.Errorf("prepare database: %w", err)
 	}
+	return &PostgresStore{db: db}, nil
+}
 
-	driver, err := postgres.WithInstance(db, &postgres.Config{})
+func prepareSchema(db *sql.DB, upgrade bool) error {
+	conn, err := db.Conn(context.Background())
 	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("could not create migration driver: %w", err)
+		return err
 	}
-
-	m, err := migrate.NewWithDatabaseInstance(
-		"file://db/migrations/postgres",
-		"postgres",
-		driver,
-	)
-
+	defer conn.Close()
+	const migrationLock = "hashtextextended(current_schema() || ':pushboy-schema', 0)"
+	if _, err := conn.ExecContext(context.Background(), "SELECT pg_advisory_lock("+migrationLock+")"); err != nil {
+		return err
+	}
+	defer conn.ExecContext(context.Background(), "SELECT pg_advisory_unlock("+migrationLock+")")
+	driver, err := postgres.WithConnection(context.Background(), conn, &postgres.Config{})
 	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("could not create migrate instance: %w", err)
+		return err
 	}
-
-	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-		db.Close()
-		return nil, fmt.Errorf("could not run database migrations: %w", err)
+	files, err := iofs.New(os.DirFS("db/migrations"), "postgres")
+	if err != nil {
+		return err
 	}
-
-	log.Println("Migration success!")
-
-	store := &PostgresStore{db: db}
-
-	log.Println("Database connection and migration successful")
-	return store, nil
+	defer files.Close()
+	m, err := migrate.NewWithInstance("iofs", files, "postgres", driver)
+	if err != nil {
+		return err
+	}
+	version, dirty, err := m.Version()
+	if err != nil && !errors.Is(err, migrate.ErrNilVersion) {
+		return err
+	}
+	if dirty {
+		return fmt.Errorf("schema %d has an incomplete migration", version)
+	}
+	if errors.Is(err, migrate.ErrNilVersion) {
+		var existing bool
+		err := conn.QueryRowContext(context.Background(), `
+			SELECT EXISTS (SELECT 1 FROM pg_class
+				WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r','p')
+				  AND relname IN ('users', 'topics', 'tokens', 'publish_jobs', 'tenants', 'live_activity_channels'))`).Scan(&existing)
+		if err != nil {
+			return err
+		}
+		if existing {
+			return errors.New("Pushboy tables exist without a migration version; restore the recorded version before upgrading")
+		}
+	}
+	if err == nil {
+		file, _, err := files.ReadUp(version)
+		if err != nil {
+			return fmt.Errorf("schema %d is unknown to this binary: %w", version, err)
+		}
+		file.Close()
+		_, err = files.Next(version)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !upgrade {
+			return fmt.Errorf("schema %d requires an offline upgrade; stop old processes and run pushboy migrate", version)
+		}
+	}
+	err = m.Up()
+	if errors.Is(err, migrate.ErrNoChange) {
+		return nil
+	}
+	return err
 }
 
 func scanPublishJob(scanner interface{ Scan(dest ...any) error }) (*PublishJob, error) {
@@ -134,7 +173,7 @@ func (s *PostgresStore) CreateUser(ctx context.Context, user *User) (*User, erro
 }
 
 func (s *PostgresStore) GetUser(ctx context.Context, userID string) (*User, error) {
-	query := `SELECT id, created_at FROM users WHERE id = $1`
+	query := `SELECT id, created_at FROM users WHERE tenant_id IS NULL AND id = $1`
 	row := s.db.QueryRowContext(ctx, query, userID)
 
 	var user User
@@ -155,8 +194,8 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query PageQuery) ([]User,
 		ctx,
 		`SELECT id, created_at
 		FROM users
-		WHERE $1::timestamptz IS NULL
-			OR (created_at, id) < ($1::timestamptz, $2)
+		WHERE tenant_id IS NULL AND ($1::timestamptz IS NULL
+			OR (created_at, id) < ($1::timestamptz, $2))
 		ORDER BY created_at DESC, id DESC
 		LIMIT $3`,
 		cursorTimeArg(query.Cursor.SortValue),
@@ -182,7 +221,7 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query PageQuery) ([]User,
 }
 
 func (s *PostgresStore) DeleteUser(ctx context.Context, userID string) error {
-	query := `DELETE FROM users WHERE id = $1`
+	query := `DELETE FROM users WHERE tenant_id IS NULL AND id = $1`
 	result, err := s.db.ExecContext(ctx, query, userID)
 	if err != nil {
 		return fmt.Errorf("error deleting user: %w", err)
@@ -405,7 +444,7 @@ func (s *PostgresStore) CreateTopic(ctx context.Context, topic *Topic) error {
 }
 
 func (s *PostgresStore) ListTopics(ctx context.Context) ([]Topic, error) {
-	query := `SELECT id, name FROM topics`
+	query := `SELECT id, name FROM topics WHERE tenant_id IS NULL`
 	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("error listing topics: %w", err)
@@ -425,7 +464,7 @@ func (s *PostgresStore) ListTopics(ctx context.Context) ([]Topic, error) {
 }
 
 func (s *PostgresStore) GetTopicByID(ctx context.Context, topicID string) (*Topic, error) {
-	query := `SELECT id, name FROM topics WHERE id = $1`
+	query := `SELECT id, name FROM topics WHERE tenant_id IS NULL AND id = $1`
 	row := s.db.QueryRowContext(ctx, query, topicID)
 
 	var topic Topic
@@ -441,7 +480,7 @@ func (s *PostgresStore) GetTopicByID(ctx context.Context, topicID string) (*Topi
 }
 
 func (s *PostgresStore) DeleteTopic(ctx context.Context, topicID string) error {
-	query := `DELETE FROM topics WHERE id = $1`
+	query := `DELETE FROM topics WHERE tenant_id IS NULL AND id = $1`
 	result, err := s.db.ExecContext(ctx, query, topicID)
 	if err != nil {
 		var pqErr *pq.Error
@@ -542,7 +581,7 @@ func (s *PostgresStore) ListTopicSubscribers(ctx context.Context, topicID string
 		ctx,
 		`SELECT u.id, u.created_at, sub.created_at
 		FROM user_topic_subscriptions sub
-		INNER JOIN users u ON u.id = sub.user_id
+		INNER JOIN users u ON u.id = sub.user_id AND u.tenant_id IS NULL
 		WHERE sub.topic_id = $1
 			AND (
 				$2::timestamptz IS NULL
@@ -609,7 +648,7 @@ func (s *PostgresStore) CreatePublishJob(ctx context.Context, job *PublishJob) (
 func (s *PostgresStore) CreateUserPublishJob(ctx context.Context, job *PublishJob) (*PublishJob, error) {
 	// Verify user exists
 	var userExists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, job.UserID).Scan(&userExists)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id IS NULL AND id = $1)`, job.UserID).Scan(&userExists)
 	if err != nil {
 		return nil, fmt.Errorf("error checking user existence: %w", err)
 	}
@@ -1027,7 +1066,7 @@ func (s *PostgresStore) RecordDeliveryReceipt(ctx context.Context, receipt *mode
 }
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
-	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (SELECT id FROM publish_jobs WHERE status = 'SCHEDULED' AND scheduled_at IS NOT NULL AND scheduled_at <= NOW() FOR UPDATE SKIP LOCKED) RETURNING id, COALESCE(topic_id, ''), COALESCE(user_id, user_uid::text, ''), payload,
+	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (SELECT id FROM publish_jobs WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW() FOR UPDATE SKIP LOCKED) RETURNING id, COALESCE(topic_id, ''), COALESCE(user_id, user_uid::text, ''), payload,
 		    status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`
 
 	rows, err := s.db.QueryContext(ctx, query)

@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/openapi.yaml)
 
-Self-hosted push notification and Live Activity infrastructure for apps that want to own their users, tokens, jobs, and delivery state while still using APNS and FCM as the final device transports.
+Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, topics, push registration metadata and invalidation, direct notification jobs and receipts, and public APNs Live Activity channels. Installation enrollment, push registration, and provider configuration are available in the backend storage layer.
 
-Pushboy started as a Go learning project and grew into a focused notification service: user and topic token storage, APNS and FCM dispatch, scheduled fanout, delivery receipts, and a shared worker pool that handles both regular pushes and Live Activity updates.
+For global token registration, topic sends, and Live Activity jobs, use the [v0.1.0 release and its documentation](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for development endpoints and the [setup guide](docs/setup.md#upgrade-and-rollback) before moving an existing database.
 
 ## Contents
 
@@ -31,6 +31,8 @@ APNS and FCM deliver to devices, but most apps still need a backend layer that o
 
 ## What It Does
 
+The features below describe the pre-tenant `v0.1.0` release.
+
 - Sends visible, silent, rich, and scheduled push notifications through APNS and FCM.
 - Tracks users, device tokens, topics, subscriptions, publish jobs, counters, and delivery receipts.
 - Supports user-scoped and topic-scoped fanout.
@@ -50,7 +52,6 @@ Requirements:
 
 - Go 1.24+
 - Postgres
-- APNS `.p8` credentials and/or Firebase service-account JSON if you want real sends
 
 Fast Docker setup:
 
@@ -86,7 +87,7 @@ Run the server:
 go run ./cmd/pushboy
 ```
 
-The app runs Postgres migrations from `db/migrations/postgres` during startup. Check the process:
+An empty database initializes on startup. For an existing older schema, follow the [offline migration instructions](docs/setup.md#upgrade-and-rollback) before starting the app. Check the process:
 
 ```bash
 curl http://localhost:8080/v1/ping
@@ -112,13 +113,12 @@ Or run Pushboy and Postgres together:
 docker compose up --build
 ```
 
-Run it with a reachable Postgres URL and mounted provider credentials:
+Run it with a reachable PostgreSQL URL:
 
 ```bash
 docker run --rm \
   -p 8080:8080 \
   --env-file .env \
-  -v "$PWD/keys:/app/keys:ro" \
   pushboy:dev
 ```
 
@@ -127,6 +127,8 @@ Inside Docker, `localhost` points at the container itself. If Postgres is runnin
 The image runs as a non-root user, exposes port `8080`, copies Postgres migrations into `/app/db/migrations`, and includes a liveness health check against `/v1/ping`.
 
 ## Configuration
+
+Use the [setup guide](docs/setup.md#configuration) for the tenant runtime. The global provider and Live Activity worker settings below describe the pre-tenant release.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
@@ -163,13 +165,16 @@ The image runs as a non-root user, exposes port `8080`, copies Postgres migratio
 
 ## API Examples
 
+Examples for the global token, subscription, topic-send, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints.
+
 Create, list, fetch, and delete tenant users with a backend bearer key. Pushboy assigns each tenant user a UUID. See the [tenant user API examples](docs/setup.md#tenant-user-api).
 
 <details>
 <summary>Create a topic</summary>
 
 ```bash
-curl -X POST http://localhost:8080/v1/topics/ \
+curl -X POST http://localhost:8080/v1/topics \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
   -H "Content-Type: application/json" \
   -d '{"id":"broadcast","name":"Broadcast"}'
 ```

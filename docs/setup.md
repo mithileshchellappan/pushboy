@@ -1,18 +1,16 @@
 # Setup Guide
 
-This guide gets Pushboy running locally, then shows how to connect real APNS and FCM credentials when you are ready to send to devices.
+This guide covers the tenant API and database upgrade for the development branch. For the pre-tenant release, use the [v0.1.0 setup guide](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md).
 
-Tenant user management, direct user sends, and receipt reads require an app-specific server key. Legacy routes, including topic and Live Activity sends, still accept unauthenticated requests. Run Pushboy on a private network or behind an authenticated gateway. The deployment handles TLS termination and rate limiting.
+All API operations except the liveness check require a tenant backend server key. Legacy token registration, topic publishing, subscriptions, and Live Activity job routes are unavailable on this release. Run Pushboy on a private network or behind an authenticated gateway. The deployment handles TLS termination and rate limiting.
 
 ## Requirements
 
 - Go 1.24+ for source builds
 - Postgres 16 or compatible Postgres server
 - Docker and Docker Compose, if you want the containerized path
-- APNS `.p8` key for iOS sends
-- Firebase service-account JSON for FCM sends
 
-APNS and FCM credentials are optional for local API setup. If neither provider is configured, Pushboy still starts and lets you create users, topics, tokens, and jobs, but provider sends cannot be delivered.
+APNs and FCM credentials are optional for local API setup. You can create users and topics and verify the HTTP job flow without them. Delivery requires a configured provider route and an active registration.
 
 ## Option 1: Docker Compose
 
@@ -47,14 +45,7 @@ Expected response:
 pong
 ```
 
-List topics:
-
-```bash
-curl http://localhost:8080/v1/topics/
-```
-
-The Compose file creates a local Postgres database and mounts `./keys` into the Pushboy container as read-only credentials.
-On Linux, grant the container user (UID and GID `10001`) permission to read the mounted credential files and access their directory.
+Compose creates a local PostgreSQL database. The retained `./keys` mount is for the pre-tenant release. Tenant provider routes use encrypted credentials stored in PostgreSQL.
 
 ## Option 2: Local Go Process
 
@@ -84,7 +75,7 @@ Run the server:
 go run ./cmd/pushboy
 ```
 
-Pushboy runs Postgres migrations from `db/migrations/postgres` during startup. If startup succeeds, the database schema is ready.
+Pushboy initializes an empty database from `db/migrations/postgres` on startup. Upgrade an existing older schema with the migration command before starting the server.
 
 ## Install a release binary
 
@@ -102,9 +93,23 @@ On Linux you can use `sha256sum -c` in place of `shasum -a 256 -c`. Set `DATABAS
 
 ## Upgrade and rollback
 
-Keep the current release and take a Postgres backup before starting an upgrade. Start the new binary with the migrations from its archive, or start the new image with the existing Postgres volume. Check `/v1/ping` and the API calls your clients use before resuming traffic.
+Back up PostgreSQL and retain the matching pre-upgrade release. Drain traffic and queued work and stop all Pushboy processes before starting the upgrade. Rehearse the migration on a restored copy first because migration 26 locks and rewrites resource tables.
 
-Rolling back across a schema migration requires a database compatible with the older release. To restore the pre-upgrade database, stop Pushboy, restore the backup and then start the old release with its matching migrations. Restoring that backup discards any database changes made after it was taken.
+Run the migration from the directory containing the matching binary and its migration files:
+
+```bash
+./pushboy migrate
+```
+
+For a Compose deployment, with the old service stopped, use the target release configuration:
+
+```bash
+docker compose run --rm pushboy migrate
+```
+
+The command applies migrations without starting the API, scheduler, or workers. Migration 26 preserves unassigned legacy rows without assigning them to a tenant. They remain unavailable through the tenant API until an explicit migration binds them to the correct tenants and provider routes. An upgrade does not replay jobs or provision, publish to, or end Live Activities.
+
+Migration 26 is forward-only. To return to an older release, stop Pushboy, restore the pre-upgrade database backup, and start the matching release. Restoring the backup discards writes made after the backup. Keep the provider encryption keys referenced by your backups.
 
 ## Tenant bootstrap
 
@@ -160,92 +165,18 @@ Deletion returns HTTP 204, or HTTP 409 if retained installations or notification
 
 Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. It skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
 
-Tenant installation setup, push registration, and encrypted provider provisioning use the backend storage layer. The legacy token registration example below creates a user in the legacy user namespace.
+Tenant installation setup, push registration, and encrypted provider provisioning use the backend storage layer.
 
-## Tenant migration rollback
+## Tenant provider credentials
 
-Drain and stop pre-25 API processes, schedulers and workers before accepting tenant user sends. Earlier releases can read or claim jobs belonging to a tenant. Migration 25 preserves the creation time for first registrations and rotations with no later confirmation. If the device reconfirmed the same endpoint, schema 24 lacks that confirmation time, so migration 25 uses the upgrade time. Subsequent registrations record their actual confirmation time.
+Set `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` to the key ID for new credentials and `PROVIDER_ENCRYPTION_KEYS` to a JSON object mapping IDs to standard-base64-encoded 32-byte keys. Inject both from the deployment secret store. Keep keys needed to decrypt current routes and backups.
 
-Migration 24 replaces the legacy token uniqueness index while holding a table lock. Measure the lock window on a restored database with representative data before scheduling the migration. Drain and stop the old processes and workers before starting the new release. An older binary cannot start against schema 24 with its pre-migration bundle.
+Provision routes through the backend storage layer. An APNs route uses the app's bundle ID, sandbox or production environment, Apple key ID, team ID, and private key. An FCM route uses a service account for its Firebase project. A provider route applies to one tenant. Global `APNS_KEY_PATH` and `FCM_KEY_PATH` settings belong to [v0.1.0](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md#provider-credentials).
 
-Before downgrading, drain HTTP traffic and queued work, then stop every Pushboy API process, worker, scheduler, and automatic migration runner. Use a migration bundle that includes the installed schema version. Start the release compatible with the target schema only after the down migration completes. The following migrations require their listed tables or records to be empty before they can be rolled back.
+To manage public broadcast channels, use a tenant key with `providers:manage` and that tenant's APNs provider route. Allow outbound HTTP/2 and TLS to the APNs channel-management endpoint for the route's environment.
 
-| Migration | Tables or records that must be empty |
-| --- | --- |
-| 25 | Tenant-scoped rows in `publish_jobs` and `delivery_receipts` |
-| 24 | Tenant rows in `tokens` and all rows in `tenant_push_registration_operations` |
-| 23 | `tenant_live_activity_channels` |
-| 22 | `tenant_device_ownership_operations` |
-| 21 | `tenant_devices` |
-| 20 | `provider_configs` |
-| 19 | Saved user creation replay records |
-| 18 | `tenant_users`, `tenant_user_identities`, and `tenant_topics` |
-| 17 | `tenants` and `tenant_api_keys` |
-
-If the database holds state required by a migration, keep that migration installed and use a compatible binary and migration bundle, or follow the backup recovery procedure above. Verify the target schema version is clean before starting an older image.
-
-A blocked down migration records the previous version as dirty. Verify the newer schema and its data are intact, then use the migration tool's `force` command with the newer version number before restarting the application. For a blocked migration 25 down, that command is `force 25`.
-
-## Provider Credentials
-
-Create a local `keys` directory for provider credentials:
-
-```bash
-mkdir -p keys
-```
-
-The `keys` directory is ignored by git. Do not commit APNS keys or Firebase service-account JSON.
-
-### APNS
-
-Create an APNS auth key in the Apple Developer portal, then put the `.p8` file under `keys`.
-
-Set these values in `.env`:
-
-```dotenv
-APNS_KEY_ID=YOUR_KEY_ID
-APNS_TEAM_ID=YOUR_TEAM_ID
-APNS_BUNDLE_ID=com.example.app
-APNS_KEY_PATH=keys/AuthKey_YOUR_KEY_ID.p8
-APNS_USE_SANDBOX=true
-```
-
-Use `APNS_USE_SANDBOX=true` for development tokens and `false` for production tokens. Live Activities use the same bundle id with Apple-specific Live Activity push headers handled by Pushboy.
-
-Live Activity channels are available whenever APNS is configured. A channel is
-created lazily by the first topic-scoped Live Activity start, or explicitly
-through the channel management endpoint for a manual-start flow. A capable
-client must still opt into channel-based starts. Channel management and
-broadcast publishing reuse the existing Live Activity APNs client and follow
-`APNS_USE_SANDBOX`; there is no separate channel worker or connection-pool
-configuration. Run separate Pushboy deployments for sandbox and production
-credentials, tokens, and channels.
-
-Allow outbound HTTP/2 and TLS connections to Apple's channel-management
-endpoint for the selected environment:
-
-- sandbox: `api-manage-broadcast.sandbox.push.apple.com:2195`;
-- production: `api-manage-broadcast.push.apple.com:2196`.
-
-Broadcast publishing uses `api-broadcast.sandbox.push.apple.com:443` or
-`api-broadcast.push.apple.com:443`, respectively. Direct device pushes use the
-standard APNs sandbox or production endpoint on port `443`.
-
-### FCM
-
-Download a Firebase service-account JSON file and place it at:
-
-```text
-keys/service-account.json
-```
-
-Set this value in `.env`:
-
-```dotenv
-FCM_KEY_PATH=keys/service-account.json
-```
-
-Pushboy reads the Firebase `project_id` from the service-account JSON.
+- Sandbox at `api-manage-broadcast.sandbox.push.apple.com:2195`
+- Production at `api-manage-broadcast.push.apple.com:2196`
 
 ## Configuration
 
@@ -260,33 +191,23 @@ The main runtime settings are:
 | `JOB_QUEUE_SIZE` | Pending push-job buffer size. |
 | `TASK_QUEUE_SIZE` | Buffer between push fanout and senders. |
 | `DLQ_QUEUE_SIZE` | Buffer between push senders and outcome persistence. |
-| `LA_JOB_QUEUE_SIZE` | Pending Live Activity job buffer size. |
-| `LA_TASK_QUEUE_SIZE` | Buffer between Live Activity fanout and senders. |
-| `LA_DLQ_QUEUE_SIZE` | Buffer between Live Activity senders and outcome persistence. |
 | `BATCH_SIZE` | Number of tokens loaded per Postgres batch. |
 | `OUTCOME_BATCH_SIZE` | Outcomes persisted per database flush. |
 | `OUTCOME_FLUSH_SECONDS` | Maximum seconds between outcome flushes. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | Maximum seconds spent draining in-memory work on shutdown. |
 | `APNS_CLIENT_POOL` | Number of push-lane APNs HTTP/2 client transports. |
 | `APNS_MAX_CONCURRENT` | Push-lane APNs in-flight cap; `0` derives from the pool size. |
-| `LA_APNS_CLIENT_POOL` | Live Activity APNs transports; defaults to `APNS_CLIENT_POOL`. |
-| `LA_APNS_MAX_CONCURRENT` | Live Activity APNs in-flight cap; defaults to `APNS_MAX_CONCURRENT`. |
+| `LA_APNS_CLIENT_POOL` | APNs channel-management transports. Defaults to `APNS_CLIENT_POOL`. |
+| `LA_APNS_MAX_CONCURRENT` | APNs channel-management in-flight cap. Defaults to `APNS_MAX_CONCURRENT`. |
 | `FCM_CLIENT_POOL` | Number of push-lane FCM HTTP client transports. |
 | `FCM_MAX_CONCURRENT` | Push-lane FCM in-flight cap; `0` derives from the pool size. |
-| `LA_FCM_CLIENT_POOL` | Live Activity FCM transports; defaults to `FCM_CLIENT_POOL`. |
-| `LA_FCM_MAX_CONCURRENT` | Live Activity FCM in-flight cap; defaults to `FCM_MAX_CONCURRENT`. |
 | `MAX_RETRY_NOTIFICATION` | Provider retries after the initial APNS or FCM attempt. |
-| `BROADCAST_TOPIC_NAME` | Topic auto-created on startup and assigned to new users. |
 
-See `.env.example` for the complete list.
+See `.env.example` for settings and retained legacy options.
 
 ### Production throughput profile
 
-The non-secret overrides currently validated on the production Pushboy VM are
-versioned in `deploy/production-throughput.env.example`. Merge those values
-into the server's existing `.env`; do not replace database or provider
-credentials. The profile keeps deployment-specific capacity choices separate
-from conservative application defaults.
+The pre-tenant deployment's throughput settings are recorded in `deploy/production-throughput.env.example`.
 
 ## Verify API Setup
 
@@ -298,32 +219,12 @@ curl http://localhost:8080/v1/ping
 
 To verify authenticated user management, follow the [tenant user API examples](#tenant-user-api).
 
-### Legacy token registration and topic publishing
-
-Register a token to create a legacy user with the supplied legacy user ID:
+List topics for the authenticated tenant:
 
 ```bash
-curl -X POST http://localhost:8080/v1/users/tokens \
-  -H "Content-Type: application/json" \
-  -d '{
-    "id": "user-123",
-    "platform": "fcm",
-    "token": "device-token"
-  }'
+curl -fsS http://localhost:8080/v1/topics \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```
-
-Publish to the default broadcast topic:
-
-```bash
-curl -X POST http://localhost:8080/v1/topics/broadcast/publish \
-  -H "Content-Type: application/json" \
-  -d '{
-    "title": "Hello",
-    "body": "Pushboy is running."
-  }'
-```
-
-If provider credentials are missing, the job can be created but real device delivery cannot happen.
 
 ## Common Issues
 
@@ -335,14 +236,6 @@ Check `DATABASE_URL`, confirm Postgres is running, and confirm the database exis
 
 Run Pushboy from the repository root when using `go run ./cmd/pushboy`. The migration path is `db/migrations/postgres`.
 
-### APNS sends fail
+### A tenant provider is unavailable
 
-Confirm the `.p8` file exists at `APNS_KEY_PATH`, `APNS_KEY_ID` matches the key, `APNS_TEAM_ID` matches your Apple team, and `APNS_BUNDLE_ID` matches the app that produced the device token. Development tokens require `APNS_USE_SANDBOX=true`.
-
-### FCM sends fail
-
-Confirm `FCM_KEY_PATH` points to a valid service-account JSON and that the target device token belongs to the Firebase project in that JSON.
-
-### Docker cannot read credentials
-
-The Compose file mounts `./keys` into `/app/keys` as read-only. Put `AuthKey_*.p8` and `service-account.json` under the local `keys` directory before starting the stack.
+Check that the tenant has an enabled provider route with credentials for the target app and environment. Confirm that the runtime has the encryption key the route uses and that the current registration belongs to that route.

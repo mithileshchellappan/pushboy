@@ -185,7 +185,7 @@ func resolveOwnershipIdentity(ctx context.Context, tx *sql.Tx, tenantID uuid.UUI
 
 func lockInstallationUsers(ctx context.Context, tx *sql.Tx, tenantID, owner, target uuid.UUID) (map[uuid.UUID]string, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT uid, kind FROM tenant_users WHERE tenant_id = $1 AND uid IN ($2, $3) ORDER BY uid FOR UPDATE
+		SELECT uid, kind FROM users WHERE tenant_id = $1 AND uid IN ($2, $3) ORDER BY uid FOR UPDATE
 	`, tenantID, owner, target)
 	if err != nil {
 		return nil, fmt.Errorf("lock installation users: %w", err)
@@ -239,7 +239,7 @@ func chooseInstallationOwner(ctx context.Context, tx *sql.Tx, tenantID, owner, t
 	uid := owner
 	promote := kinds[owner] == "anonymous"
 	if promote {
-		if _, err := tx.ExecContext(ctx, `UPDATE tenant_users SET kind = 'identified' WHERE tenant_id = $1 AND uid = $2`, tenantID, uid); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET kind = 'identified' WHERE tenant_id = $1 AND uid = $2`, tenantID, uid); err != nil {
 			return uuid.Nil, false, fmt.Errorf("promote installation user: %w", err)
 		}
 	} else {
@@ -267,7 +267,7 @@ func createInstallationOwner(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("generate installation owner UID: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO tenant_users (tenant_id, uid, kind) VALUES ($1, $2, $3)`, tenantID, uid, kind); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, $3)`, tenantID, uid, kind); err != nil {
 		return uuid.Nil, fmt.Errorf("create installation owner: %w", err)
 	}
 	return uid, nil

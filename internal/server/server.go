@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -19,26 +18,23 @@ import (
 )
 
 type Server struct {
-	tenantUsers   tenantUserStore
-	service       *service.PushboyService
-	jobPipeline   pipeline.Pipeline[model.JobItem]
-	laJobPipeline pipeline.Pipeline[model.LAJobItem]
-	httpServer    *http.Server
-	router        chi.Router
+	store       tenantStore
+	channels    *service.TenantLAChannels
+	jobPipeline pipeline.Pipeline[model.JobItem]
+	httpServer  *http.Server
 }
 
 const immediateEnqueueTimeout = 2 * time.Second
 
-func New(s *service.PushboyService, jobPipeline pipeline.Pipeline[model.JobItem], laJobPipeline pipeline.Pipeline[model.LAJobItem], tenantUsers tenantUserStore) *Server {
-	return &Server{tenantUsers: tenantUsers, service: s, jobPipeline: jobPipeline, laJobPipeline: laJobPipeline}
+func New(store tenantStore, jobs pipeline.Pipeline[model.JobItem], channels *service.TenantLAChannels) *Server {
+	return &Server{store: store, jobPipeline: jobs, channels: channels}
 }
 
 func (s *Server) Start(addr string) error {
 	log.Printf("Starting server on %s", addr)
-	s.router = s.setupRouter()
 	s.httpServer = &http.Server{
 		Addr:    addr,
-		Handler: s.router,
+		Handler: s.setupRouter(),
 	}
 
 	return s.httpServer.ListenAndServe()
@@ -54,52 +50,31 @@ func (s *Server) setupRouter() chi.Router {
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(middleware.Logger)
 		r.Get("/ping", s.handlePing)
-		r.Get("/notifications/{jobID}", s.handleGetJobStatus)
-		r.Get("/notifications/{jobID}/receipts", s.handleUserJobReceipts)
+		r.Get("/notifications/{jobID}", s.tenantRoute("read", s.handleGetJobStatus))
+		r.Get("/notifications/{jobID}/receipts", s.tenantRoute("read", s.handleUserJobReceipts))
 
-		// User routes
 		r.Route("/users", func(r chi.Router) {
-			r.Get("/", s.handleListUsers)
-			r.Post("/", s.handleCreateUser)
-			r.Get("/{userID}", s.handleGetUser)
-			r.Delete("/{userID}", s.handleDeleteUser)
-
-			// Token routes - register creates user if not exists
-			r.Post("/tokens", s.handleRegisterToken)
-			r.Get("/{userID}/tokens", s.handleGetUserTokens)
-			r.Delete("/{userID}/tokens/{tokenID}", s.handleDeleteToken)
-
-			// User subscription routes
-			r.Post("/{userID}/subscriptions/{topicID}", s.handleSubscribeToTopic)
-			r.Delete("/{userID}/subscriptions/{topicID}", s.handleUnsubscribeFromTopic)
-			r.Get("/{userID}/subscriptions", s.handleGetUserSubscriptions)
-			r.Get("/{userID}/notifications", s.handleListUserNotifications)
-
-			// Send to user
-			r.Post("/{userID}/send", s.handleSendToUser)
+			r.Get("/", s.tenantRoute("read", s.handleListUsers))
+			r.Post("/", s.tenantRoute("users:write", s.handleCreateUser))
+			r.Get("/{userID}", s.tenantRoute("read", s.handleGetUser))
+			r.Delete("/{userID}", s.tenantRoute("users:write", s.handleDeleteUser))
+			r.Get("/{userID}/tokens", s.tenantRoute("read", s.handleGetUserTokens))
+			r.Delete("/{userID}/tokens/{tokenID}", s.tenantRoute("devices:write", s.handleDeleteToken))
+			r.Get("/{userID}/notifications", s.tenantRoute("read", s.handleListUserNotifications))
+			r.Post("/{userID}/send", s.tenantRoute("send", s.handleSendToUser))
 		})
 
-		// Topic routes
 		r.Route("/topics", func(r chi.Router) {
-			r.Post("/", s.handleCreateTopic)
-			r.Get("/", s.handleListTopics)
-			r.Get("/{topicID}", s.handleGetTopicByID)
-			r.Delete("/{topicID}", s.handleDeleteTopic)
-			r.Get("/{topicID}/count", s.handleGetTopicSubscriberCount)
-			r.Get("/{topicID}/subscribers", s.handleListTopicSubscribers)
-			r.Get("/{topicID}/notifications", s.handleListTopicNotifications)
-
-			r.Post("/{topicID}/publish", s.handlePublishToTopic)
+			r.Get("/", s.tenantRoute("read", s.handleListTopics))
+			r.Post("/", s.tenantRoute("topics:write", s.handleCreateTopic))
+			r.Get("/{topicID}", s.tenantRoute("read", s.handleGetTopicByID))
+			r.Delete("/{topicID}", s.tenantRoute("topics:write", s.handleDeleteTopic))
 		})
 
-		r.Route("/live-activity", func(r chi.Router) {
-			r.Post("/tokens", s.handleRegisterLAToken)
-			r.Delete("/tokens", s.handleDeleteLAToken)
-			r.Post("/topics/{topicID}/users/{userID}", s.handleRegisterUserToLATopic)
-			r.Put("/channels/{activityID}", s.handleProvisionLAChannel)
-			r.Get("/channels/{activityID}", s.handleGetLAChannel)
-			r.Delete("/channels/{activityID}", s.handleDeleteLAChannel)
-			r.Post("/jobs", s.handleCreateLAJob)
+		r.Route("/live-activity/channels/{activityID}", func(r chi.Router) {
+			r.Put("/", s.tenantRoute("providers:manage", s.handleProvisionLAChannel))
+			r.Get("/", s.tenantRoute("read", s.handleGetLAChannel))
+			r.Delete("/", s.tenantRoute("providers:manage", s.handleDeleteLAChannel))
 		})
 	})
 
@@ -118,12 +93,7 @@ func (s *Server) enqueueImmediateJob(jobID string, jobItem model.JobItem) error 
 		statusCtx, statusCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 		defer statusCancel()
 
-		var updateErr error
-		if jobItem.TenantID != uuid.Nil {
-			updateErr = s.tenantUsers.FailTenantJobDispatch(statusCtx, jobItem.TenantID, jobID)
-		} else {
-			updateErr = s.service.UpdateJobStatus(statusCtx, jobID, model.NotificationJobStatusFailed)
-		}
+		updateErr := s.store.FailTenantJobDispatch(statusCtx, jobItem.TenantID, jobID)
 		if updateErr != nil {
 			log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobID, updateErr)
 		}
@@ -138,183 +108,20 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("pong"))
 }
 
-// Token handlers
-
-func (s *Server) handleRegisterToken(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ID       string `json:"id,omitempty"`
-		Platform string `json:"platform"`
-		Token    string `json:"token"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Bad request", http.StatusBadRequest)
+func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	userID, ok := tenantUserUID(r)
+	if !ok {
+		http.Error(w, "User not found", http.StatusNotFound)
 		return
 	}
-
-	if req.Token == "" {
-		http.Error(w, "token is required", http.StatusBadRequest)
-		return
-	}
-
-	platform, err := model.ParsePlatform(req.Platform)
-	if err != nil {
-		http.Error(w, "Invalid platform (must be 'apns' or 'fcm')", http.StatusBadRequest)
-		return
-	}
-
-	token, user, err := s.service.RegisterToken(r.Context(), req.ID, platform, req.Token)
-	if err != nil {
-		if errors.Is(err, storage.Errors.AlreadyExists) {
-			http.Error(w, "Token already registered", http.StatusConflict)
-			return
-		}
-		http.Error(w, "Error registering token", http.StatusInternalServerError)
-		log.Printf("Error registering token: %v", err)
-		return
-	}
-
-	response := struct {
-		User  *userResponse  `json:"user"`
-		Token *tokenResponse `json:"token"`
-	}{
-		User:  toUserResponsePtr(user),
-		Token: toTokenResponsePtr(token),
-	}
-
-	s.respond(w, r, response, http.StatusCreated)
-}
-
-func (s *Server) handleGetUserTokens(w http.ResponseWriter, r *http.Request) {
-	userID := chi.URLParam(r, "userID")
-	if userID == "" {
-		http.Error(w, "userID is required", http.StatusBadRequest)
-		return
-	}
-
-	tokens, err := s.service.GetUserTokens(r.Context(), userID)
-	if err != nil {
-		http.Error(w, "Error getting tokens", http.StatusInternalServerError)
-		log.Printf("Error getting tokens: %v", err)
-		return
-	}
-
-	s.respond(w, r, toTokenResponses(tokens), http.StatusOK)
-}
-
-func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
-	tokenID := chi.URLParam(r, "tokenID")
-	if tokenID == "" {
-		http.Error(w, "tokenID is required", http.StatusBadRequest)
-		return
-	}
-
-	err := s.service.DeleteToken(r.Context(), tokenID)
-	if err != nil {
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "Token not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Error deleting token", http.StatusInternalServerError)
-		log.Printf("Error deleting token: %v", err)
-		return
-	}
-
-	s.respond(w, r, nil, http.StatusNoContent)
-}
-
-// User subscription handlers
-
-func (s *Server) handleSubscribeToTopic(w http.ResponseWriter, r *http.Request) {
-	userID := chi.URLParam(r, "userID")
-	topicID := chi.URLParam(r, "topicID")
-
-	if userID == "" {
-		http.Error(w, "userID is required", http.StatusBadRequest)
-		return
-	}
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	sub, err := s.service.SubscribeUserToTopic(r.Context(), userID, topicID)
-	if err != nil {
-		if errors.Is(err, storage.Errors.AlreadyExists) {
-			http.Error(w, "Already subscribed to topic", http.StatusConflict)
-			return
-		}
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "User or topic not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Error subscribing to topic", http.StatusInternalServerError)
-		log.Printf("Error subscribing to topic: %v", err)
-		return
-	}
-
-	s.respond(w, r, toSubscriptionResponse(*sub), http.StatusCreated)
-}
-
-func (s *Server) handleUnsubscribeFromTopic(w http.ResponseWriter, r *http.Request) {
-	userID := chi.URLParam(r, "userID")
-	topicID := chi.URLParam(r, "topicID")
-
-	if userID == "" {
-		http.Error(w, "userID is required", http.StatusBadRequest)
-		return
-	}
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	err := s.service.UnsubscribeUserFromTopic(r.Context(), userID, topicID)
-	if err != nil {
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "Subscription not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Error unsubscribing from topic", http.StatusInternalServerError)
-		log.Printf("Error unsubscribing from topic: %v", err)
-		return
-	}
-
-	s.respond(w, r, nil, http.StatusNoContent)
-}
-
-func (s *Server) handleGetUserSubscriptions(w http.ResponseWriter, r *http.Request) {
-	userID := chi.URLParam(r, "userID")
-	if userID == "" {
-		http.Error(w, "userID is required", http.StatusBadRequest)
-		return
-	}
-
-	subs, err := s.service.GetUserSubscriptions(r.Context(), userID)
-	if err != nil {
-		http.Error(w, "Error getting subscriptions", http.StatusInternalServerError)
-		log.Printf("Error getting subscriptions: %v", err)
-		return
-	}
-
-	s.respond(w, r, toSubscriptionResponses(subs), http.StatusOK)
-}
-
-func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Request) {
-	userID := chi.URLParam(r, "userID")
-	if userID == "" {
-		http.Error(w, "userID is required", http.StatusBadRequest)
-		return
-	}
-
-	route := "/v1/users/" + userID + "/notifications"
+	route := "/v1/users/" + userID.String() + "/notifications?tenant=" + tenantID.String()
 	query, limit, err := notificationListQueryFromRequest(r, route)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
 
-	jobs, err := s.service.ListUserNotifications(r.Context(), userID, query)
+	jobs, err := s.store.ListTenantUserNotifications(r.Context(), tenantID, userID, query)
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {
 			http.Error(w, "User not found", http.StatusNotFound)
@@ -331,18 +138,12 @@ func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Requ
 	s.respond(w, r, response, http.StatusOK)
 }
 
-// Send to user handler
-
 type SendNotificationRequest struct {
 	model.NotificationPayload
 	ScheduledAt string `json:"scheduled_at,omitempty"`
 }
 
-func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.authorizeTenantUser(w, r, "send")
-	if !ok {
-		return
-	}
+func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	userID, ok := tenantUserUID(r)
 	if !ok {
 		http.Error(w, "User not found", http.StatusNotFound)
@@ -367,7 +168,7 @@ func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	job, err := s.tenantUsers.CreateTenantUserJob(r.Context(), tenantID, userID, payload, scheduledAt)
+	job, err := s.store.CreateTenantUserJob(r.Context(), tenantID, userID, payload, scheduledAt)
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {
 			http.Error(w, "User not found", http.StatusNotFound)
@@ -402,264 +203,8 @@ func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, map[string]string{"status": "queued", "job_id": job.ID}, http.StatusAccepted)
 }
 
-// Topic handlers
-
-func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Bad request", http.StatusBadRequest)
-		return
-	}
-
-	topic, err := s.service.CreateTopic(r.Context(), req.ID, req.Name)
-	if err != nil {
-		if errors.Is(err, storage.Errors.AlreadyExists) {
-			http.Error(w, "Topic already exists", http.StatusConflict)
-			return
-		}
-		if strings.Contains(err.Error(), "topic id") {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		http.Error(w, "Error creating topic", http.StatusInternalServerError)
-		log.Printf("Error creating topic: %v", err)
-		return
-	}
-
-	s.respond(w, r, topic, http.StatusCreated)
-}
-
-func (s *Server) handleListTopics(w http.ResponseWriter, r *http.Request) {
-	topics, err := s.service.ListTopics(r.Context())
-	if err != nil {
-		http.Error(w, "Error listing topics", http.StatusInternalServerError)
-		log.Printf("Error listing topics: %v", err)
-		return
-	}
-
-	s.respond(w, r, topics, http.StatusOK)
-}
-
-func (s *Server) handleGetTopicByID(w http.ResponseWriter, r *http.Request) {
-	topicID := chi.URLParam(r, "topicID")
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	topic, err := s.service.GetTopicByID(r.Context(), topicID)
-	if err != nil {
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "Topic not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Error getting topic", http.StatusInternalServerError)
-		log.Printf("Error getting topic: %v", err)
-		return
-	}
-
-	s.respond(w, r, topic, http.StatusOK)
-}
-
-func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request) {
-	topicID := chi.URLParam(r, "topicID")
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	err := s.service.DeleteTopic(r.Context(), topicID)
-	if err != nil {
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "Topic not found", http.StatusNotFound)
-			return
-		}
-		if errors.Is(err, storage.Errors.Conflict) {
-			http.Error(w, "Topic is still referenced by a Live Activity channel", http.StatusConflict)
-			return
-		}
-		http.Error(w, "Error deleting topic", http.StatusInternalServerError)
-		log.Printf("Error deleting topic: %v", err)
-		return
-	}
-
-	s.respond(w, r, nil, http.StatusNoContent)
-}
-
-func (s *Server) handleGetTopicSubscriberCount(w http.ResponseWriter, r *http.Request) {
-	topicID := chi.URLParam(r, "topicID")
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	count, err := s.service.GetTopicSubscriberCount(r.Context(), topicID)
-	if err != nil {
-		http.Error(w, "Error getting subscriber count", http.StatusInternalServerError)
-		log.Printf("Error getting subscriber count: %v", err)
-		return
-	}
-
-	s.respond(w, r, map[string]int{"count": count}, http.StatusOK)
-}
-
-func (s *Server) handleListTopicSubscribers(w http.ResponseWriter, r *http.Request) {
-	topicID := chi.URLParam(r, "topicID")
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	route := "/v1/topics/" + topicID + "/subscribers"
-	query, limit, err := pageQueryFromRequest(r, route)
-	if err != nil {
-		http.Error(w, "Bad request", http.StatusBadRequest)
-		return
-	}
-
-	subscribers, err := s.service.ListTopicSubscribers(r.Context(), topicID, query)
-	if err != nil {
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "Topic not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Error listing topic subscribers", http.StatusInternalServerError)
-		log.Printf("Error listing topic subscribers: %v", err)
-		return
-	}
-
-	response := makeMappedListResponse(subscribers, limit, route, "", func(subscriber storage.TopicSubscriber) (time.Time, string) {
-		return subscriber.SubscribedAt, subscriber.ID
-	}, toTopicSubscriberResponse)
-	s.respond(w, r, response, http.StatusOK)
-}
-
-func (s *Server) handleListTopicNotifications(w http.ResponseWriter, r *http.Request) {
-	topicID := chi.URLParam(r, "topicID")
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	route := "/v1/topics/" + topicID + "/notifications"
-	query, limit, err := notificationListQueryFromRequest(r, route)
-	if err != nil {
-		http.Error(w, "Bad request", http.StatusBadRequest)
-		return
-	}
-
-	jobs, err := s.service.ListTopicNotifications(r.Context(), topicID, query)
-	if err != nil {
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "Topic not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Error listing topic notifications", http.StatusInternalServerError)
-		log.Printf("Error listing topic notifications: %v", err)
-		return
-	}
-
-	response := makeMappedListResponse(jobs, limit, route, query.Status, func(job storage.PublishJob) (time.Time, string) {
-		return notificationJobCursorTime(job), job.ID
-	}, toPublishJobResponse)
-	s.respond(w, r, response, http.StatusOK)
-}
-
-// Publish handlers
-
-func (s *Server) handlePublishToTopic(w http.ResponseWriter, r *http.Request) {
-	topicID := chi.URLParam(r, "topicID")
-	if topicID == "" {
-		http.Error(w, "topicID is required", http.StatusBadRequest)
-		return
-	}
-
-	var req SendNotificationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Bad request", http.StatusBadRequest)
-		return
-	}
-
-	// Validate required fields
-	if req.Title == "" && req.Body == "" && !req.Silent {
-		http.Error(w, "title or body is required (unless silent notification)", http.StatusBadRequest)
-		return
-	}
-
-	payload := &model.NotificationPayload{
-		Title:      req.Title,
-		Body:       req.Body,
-		ImageURL:   req.ImageURL,
-		Sound:      req.Sound,
-		Badge:      req.Badge,
-		Data:       req.Data,
-		Silent:     req.Silent,
-		CollapseID: req.CollapseID,
-		Priority:   req.Priority,
-		TTL:        req.TTL,
-		ThreadID:   req.ThreadID,
-		Category:   req.Category,
-	}
-
-	job, err := s.service.CreatePublishJob(r.Context(), topicID, payload, req.ScheduledAt)
-	if err != nil {
-		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "Topic not found", http.StatusNotFound)
-			return
-		}
-		if strings.Contains(err.Error(), "scheduledAt") {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		http.Error(w, "Error creating publish job", http.StatusInternalServerError)
-		log.Printf("Error creating publish job: %v", err)
-		return
-	}
-
-	jobItem := model.JobItem{
-		ID:      job.ID,
-		JobType: model.JobTypePush,
-		Payload: payload,
-		TopicID: topicID,
-	}
-
-	if job.ScheduledAt == nil {
-		if err := s.enqueueImmediateJob(job.ID, jobItem); err != nil {
-			log.Printf("Error enqueueing immediate topic job %s: %v", job.ID, err)
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pipeline.ErrClosed) {
-				http.Error(w, "Job queue unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			http.Error(w, "Error queueing publish job", http.StatusInternalServerError)
-			return
-		}
-	}
-	s.respond(w, r, map[string]string{"status": "queued", "job_id": job.ID}, http.StatusAccepted)
-}
-
-func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request) {
-	jobID := chi.URLParam(r, "jobID")
-	if jobID == "" {
-		http.Error(w, "jobID is required", http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Cache-Control", "no-store")
-	var job *storage.PublishJob
-	var err error
-	if len(r.Header.Values("Authorization")) > 0 {
-		tid, ok := s.authorizeTenantUser(w, r, "read")
-		if !ok {
-			return
-		}
-		job, err = s.tenantUsers.GetTenantUserJob(r.Context(), tid, jobID)
-	} else {
-		job, err = s.service.GetJobStatus(r.Context(), jobID)
-	}
+func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	job, err := s.store.GetTenantUserJob(r.Context(), tenantID, chi.URLParam(r, "jobID"))
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {
 			http.Error(w, "Job not found", http.StatusNotFound)
@@ -672,8 +217,6 @@ func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request) {
 
 	s.respond(w, r, toPublishJobResponse(*job), http.StatusOK)
 }
-
-// Helper
 
 func (s *Server) respond(w http.ResponseWriter, r *http.Request, data interface{}, status int) {
 	w.Header().Set("Content-Type", "application/json")

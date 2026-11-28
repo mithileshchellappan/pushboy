@@ -35,7 +35,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	store, err := storage.NewPostgresStore(dsn)
+	store, err := storage.OpenPostgresStore(dsn, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			for _, table := range []string{"tenant_live_activity_channels", "tenant_topics", "provider_configs", "tenant_api_keys"} {
+			for _, table := range []string{"live_activity_channels", "topics", "provider_configs", "tenant_api_keys"} {
 				if _, err := db.Exec("DELETE FROM "+table+" WHERE tenant_id = $1", tenantID); err != nil {
 					t.Error(err)
 				}
@@ -85,13 +85,13 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`
-		INSERT INTO tenant_live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, channel_id, provisioning_id, state)
+		INSERT INTO live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, channel_id, provisioning_id, state)
 		VALUES ($1, 'bad-route', 'race', $2, 'copied-channel', $3, 'active')`, tenantB, routeA.ID, uuid.New(),
 	); err == nil {
 		t.Fatal("PostgreSQL accepted a cross-tenant provider relationship")
 	}
 	if _, err := db.Exec(`
-		INSERT INTO tenant_live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, channel_id, provisioning_id, state)
+		INSERT INTO live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, channel_id, provisioning_id, state)
 		VALUES ($1, 'bad-topic', 'only-a', $2, 'copied-channel', $3, 'active')`, tenantB, routeB.ID, uuid.New(),
 	); err == nil {
 		t.Fatal("PostgreSQL accepted a cross-tenant topic relationship")
@@ -279,7 +279,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	_, _, err = channels.Provision(ctx, tenantB, request(activity, "only-a", routeB), true)
 	checkError(err, storage.Errors.NotFound)
 	_, _, err = channels.Provision(ctx, tenantB, requestA, true)
-	checkError(err, storage.ErrProviderRouteUnavailable)
+	checkError(err, storage.Errors.NotFound)
 
 	type result struct {
 		channel storage.TenantLAChannel
@@ -342,14 +342,14 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 		BEGIN RAISE EXCEPTION 'synthetic channel completion failure'; END;
 		$$ LANGUAGE plpgsql;
 		CREATE TRIGGER fail_test_channel_completion
-		BEFORE UPDATE ON tenant_live_activity_channels FOR EACH ROW
+		BEFORE UPDATE ON live_activity_channels FOR EACH ROW
 		WHEN (NEW.activity_id = 'known-provider-id' AND NEW.state = 'active')
 		EXECUTE FUNCTION fail_test_channel_completion();
 	`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := db.Exec(`DROP TRIGGER fail_test_channel_completion ON tenant_live_activity_channels; DROP FUNCTION fail_test_channel_completion()`); err != nil {
+		if _, err := db.Exec(`DROP TRIGGER fail_test_channel_completion ON live_activity_channels; DROP FUNCTION fail_test_channel_completion()`); err != nil {
 			t.Error(err)
 		}
 	})
@@ -474,14 +474,14 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	}
 	if _, err := db.Exec(`
 		CREATE TRIGGER fail_test_channel_removal
-		BEFORE DELETE ON tenant_live_activity_channels FOR EACH ROW
+		BEFORE DELETE ON live_activity_channels FOR EACH ROW
 		WHEN (OLD.activity_id = 'race%day' AND OLD.state = 'deleting')
 		EXECUTE FUNCTION fail_test_channel_completion();
 	`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := db.Exec(`DROP TRIGGER IF EXISTS fail_test_channel_removal ON tenant_live_activity_channels`); err != nil {
+		if _, err := db.Exec(`DROP TRIGGER IF EXISTS fail_test_channel_removal ON live_activity_channels`); err != nil {
 			t.Error(err)
 		}
 	})
@@ -491,7 +491,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	}
 	expectProvider(aDelete)
 	assertDeleting(tenantA, routeA)
-	if _, err := db.Exec(`DROP TRIGGER fail_test_channel_removal ON tenant_live_activity_channels`); err != nil {
+	if _, err := db.Exec(`DROP TRIGGER fail_test_channel_removal ON live_activity_channels`); err != nil {
 		t.Fatal(err)
 	}
 	checkError(channels.Delete(ctx, tenantA, activity), nil)

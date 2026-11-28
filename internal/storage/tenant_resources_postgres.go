@@ -24,11 +24,6 @@ type TenantUserIdentity struct {
 	ExternalID string `json:"externalId"`
 }
 
-type TenantTopic struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
 var ErrInvalidTenantResource = errors.New("invalid tenant resource")
 
 func validTenantResourceText(value string, maxRunes int) bool {
@@ -71,7 +66,7 @@ func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID
 
 	for {
 		err = tx.QueryRowContext(ctx, `
-			INSERT INTO tenant_users (tenant_id, uid, kind, creation_request_id, creation_request_digest)
+			INSERT INTO users (tenant_id, uid, kind, creation_request_id, creation_request_digest)
 			VALUES ($1, $2, $3, $4, $5)
 			ON CONFLICT (tenant_id, creation_request_id) WHERE creation_request_id IS NOT NULL DO NOTHING
 			RETURNING uid`, tenantID, uid, kind, requestID, requestDigest).Scan(&uid)
@@ -84,7 +79,7 @@ func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID
 
 		var matches bool
 		err = tx.QueryRowContext(ctx, `
-			SELECT uid, creation_request_digest = $3 FROM tenant_users
+			SELECT uid, creation_request_digest = $3 FROM users
 			WHERE tenant_id = $1 AND creation_request_id = $2`,
 			tenantID, requestID, requestDigest).Scan(&uid, &matches)
 		switch {
@@ -119,7 +114,7 @@ func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID
 
 func (s *PostgresStore) GetTenantUser(ctx context.Context, tenantID, uid uuid.UUID) (TenantUser, error) {
 	user := TenantUser{UID: uid}
-	err := s.db.QueryRowContext(ctx, `SELECT kind FROM tenant_users WHERE tenant_id = $1 AND uid = $2`, tenantID, uid).Scan(&user.Kind)
+	err := s.db.QueryRowContext(ctx, `SELECT kind FROM users WHERE tenant_id = $1 AND uid = $2`, tenantID, uid).Scan(&user.Kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantUser{}, Errors.NotFound
 	}
@@ -137,7 +132,7 @@ type TenantUserListItem struct {
 func (s *PostgresStore) ListTenantUsers(ctx context.Context, tenantID uuid.UUID, query PageQuery) ([]TenantUserListItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT uid, kind, created_at
-		FROM tenant_users
+		FROM users
 		WHERE tenant_id = $1
 		  AND ($2::timestamptz IS NULL OR (created_at, uid) < ($2, NULLIF($3, '')::uuid))
 		ORDER BY created_at DESC, uid DESC
@@ -161,7 +156,7 @@ func (s *PostgresStore) ListTenantUsers(ctx context.Context, tenantID uuid.UUID,
 }
 
 func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid.UUID) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM tenant_users WHERE tenant_id = $1 AND uid = $2`, tenantID, uid)
+	result, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE tenant_id = $1 AND uid = $2`, tenantID, uid)
 	if err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && (pqErr.Code == "23001" || pqErr.Code == "23503") {
@@ -179,33 +174,70 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 	return nil
 }
 
-func (s *PostgresStore) CreateTenantTopic(ctx context.Context, tenantID uuid.UUID, id, name string) (TenantTopic, error) {
+func (s *PostgresStore) CreateTenantTopic(ctx context.Context, tenantID uuid.UUID, id, name string) (Topic, error) {
 	if !validTenantResourceText(id, 128) || id == "." || id == ".." {
-		return TenantTopic{}, fmt.Errorf("%w: invalid topic ID", ErrInvalidTenantResource)
+		return Topic{}, fmt.Errorf("%w: invalid topic ID", ErrInvalidTenantResource)
 	}
 	if !validTenantResourceText(name, 255) {
-		return TenantTopic{}, fmt.Errorf("%w: invalid topic name", ErrInvalidTenantResource)
+		return Topic{}, fmt.Errorf("%w: invalid topic name", ErrInvalidTenantResource)
 	}
 
-	_, err := s.db.ExecContext(ctx, `INSERT INTO tenant_topics (tenant_id, id, name) VALUES ($1, $2, $3)`, tenantID, id, name)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO topics (tenant_id, id, name) VALUES ($1, $2, $3)`, tenantID, id, name)
 	if err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
-			return TenantTopic{}, Errors.AlreadyExists
+			return Topic{}, Errors.AlreadyExists
 		}
-		return TenantTopic{}, fmt.Errorf("create tenant topic: %w", err)
+		return Topic{}, fmt.Errorf("create tenant topic: %w", err)
 	}
-	return TenantTopic{ID: id, Name: name}, nil
+	return Topic{ID: id, Name: name}, nil
 }
 
-func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, id string) (TenantTopic, error) {
-	topic := TenantTopic{ID: id}
-	err := s.db.QueryRowContext(ctx, `SELECT name FROM tenant_topics WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&topic.Name)
+func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, id string) (Topic, error) {
+	topic := Topic{ID: id}
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM topics WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&topic.Name)
 	if errors.Is(err, sql.ErrNoRows) {
-		return TenantTopic{}, Errors.NotFound
+		return Topic{}, Errors.NotFound
 	}
 	if err != nil {
-		return TenantTopic{}, fmt.Errorf("get tenant topic: %w", err)
+		return Topic{}, fmt.Errorf("get tenant topic: %w", err)
 	}
 	return topic, nil
+}
+
+func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID) ([]Topic, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM topics WHERE tenant_id = $1 ORDER BY id`, tenantID)
+	if err != nil {
+		return nil, fmt.Errorf("list tenant topics: %w", err)
+	}
+	defer rows.Close()
+
+	topics := []Topic{}
+	for rows.Next() {
+		var topic Topic
+		if err := rows.Scan(&topic.ID, &topic.Name); err != nil {
+			return nil, fmt.Errorf("scan tenant topic: %w", err)
+		}
+		topics = append(topics, topic)
+	}
+	return topics, rows.Err()
+}
+
+func (s *PostgresStore) DeleteTenantTopic(ctx context.Context, tenantID uuid.UUID, id string) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM topics WHERE tenant_id = $1 AND id = $2`, tenantID, id)
+	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && (pqErr.Code == "23001" || pqErr.Code == "23503") {
+			return Errors.Conflict
+		}
+		return fmt.Errorf("delete tenant topic: %w", err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count deleted tenant topics: %w", err)
+	}
+	if deleted == 0 {
+		return Errors.NotFound
+	}
+	return nil
 }
