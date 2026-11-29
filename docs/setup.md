@@ -163,7 +163,9 @@ curl -fsS -X DELETE "http://localhost:8080/v1/users/$PUSHBOY_USER_UID" \
 
 Deletion returns HTTP 204, or HTTP 409 if retained installations or notification job history still reference the user. Fetch and delete return HTTP 404 for an invalid UID or a user outside the authenticated tenant. A missing or invalid bearer key returns HTTP 401. A valid key without the required scope returns HTTP 403. [Full account retirement is tracked in issue #49](https://github.com/mithileshchellappan/pushboy/issues/49).
 
-Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. It skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
+Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
+
+Pushboy skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
 
 ## Installation API
 

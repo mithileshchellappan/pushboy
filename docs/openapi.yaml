@@ -284,7 +284,11 @@ paths:
     post:
       tags: [Notifications]
       summary: Send or schedule a notification to one tenant user
-      description: Requires a backend key with send scope. The userID is the canonical Pushboy UID. The job records the current installations when accepted and checks ownership before each provider attempt.
+      description: |
+        Requires a backend key with send scope. The job records the user's current registrations
+        at acceptance. A disabled route or a known provider authorization failure produces a
+        SKIPPED receipt immediately, including for scheduled sends. Healthy routes proceed
+        and ownership is checked before each provider attempt.
       security:
         - TenantKey: []
       requestBody:
@@ -812,7 +816,7 @@ paths:
                         RegistrationID: {type: string, format: uuid}
                         Status: {type: string, enum: [PENDING, SENDING, SUCCESS, FAILED, SKIPPED, UNKNOWN]}
                         StatusReason: {type: string}
-                        DispatchedAt: {type: [string, "null"], format: date-time}
+                        DispatchedAt: {type: [string, "null"], format: date-time, description: For a skipped receipt this is when the skip was recorded.}
                   next_cursor: {type: string}
                   has_more: {type: boolean}
         "400":
@@ -1277,7 +1281,7 @@ components:
           type: integer
         SkippedCount:
           type: integer
-          description: Recipients whose ownership or registration changed before submission.
+          description: Recipients skipped because their provider route was unavailable at acceptance or their eligibility changed before delivery.
         UnknownCount:
           type: integer
           description: Submissions whose provider outcome could not be confirmed.

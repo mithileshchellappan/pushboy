@@ -98,6 +98,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	const retryTitle = "ownership-changed-before-retry"
 	const movedTitle = "existing second account"
 	const providerRejectedTitle = "provider rejected credentials"
+	const mixedReadinessTitle = "mixed provider readiness"
+	const healthyBundle = "com.example.healthy"
 	type tenantFixture struct {
 		id, uid, routeID uuid.UUID
 		bearer, kid      string
@@ -244,7 +246,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPut, aProviderPath, readKey, `{"credentialVersion":1,"enabled":false}`, http.StatusForbidden, nil)
 	request(http.MethodGet, aProviderPath, b.bearer, "", http.StatusNotFound, nil)
 	request(http.MethodPut, aProviderPath, b.bearer, `{"credentialVersion":1,"enabled":false}`, http.StatusNotFound, nil)
-	_, nextCredentials := newAPNsCredentials("AAAA000003")
+	nextKey, nextCredentials := newAPNsCredentials("AAAA000003")
 	request(http.MethodPost, providersPath, manageKey, createProviderBody(bundle, nextCredentials), http.StatusConflict, nil)
 	request(http.MethodPost, providersPath, manageKey, createProviderBody("com.example.invalid",
 		json.RawMessage(fmt.Sprintf(`{"keyId":"AAAA000003","teamId":"Z1Y2X3W4V5","privateKey":%q}`, invalidCredential))), http.StatusBadRequest, nil)
@@ -353,7 +355,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	phoneID, tabletID := uuid.New(), uuid.New()
 	aPhoneToken, aTabletToken, bPhoneToken := strings.Repeat("a1", 32), strings.Repeat("a2", 32), strings.Repeat("b1", 32)
-	secrets = append(secrets, aPhoneToken, aTabletToken, bPhoneToken)
+	healthyToken := strings.Repeat("a3", 32)
+	secrets = append(secrets, aPhoneToken, aTabletToken, bPhoneToken, healthyToken)
 	aPhone, aPhoneReg := enroll(a, phoneID, aPhoneToken)
 	aTablet, aTabletReg := enroll(a, tabletID, aTabletToken)
 	bPhone, bPhoneReg := enroll(b, phoneID, bPhoneToken)
@@ -374,16 +377,24 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		registrationBody(b.routeID, bPhoneToken, storage.TenantPushRegistration{}), http.StatusNotFound, nil)
 	request(http.MethodGet, phonePath+"/push-registration", devicesKey, "", http.StatusForbidden, nil)
 
+	healthy := a
+	healthy.kid, healthy.signingKey = "AAAA000003", nextKey
 	deliveryKeys := map[string]tenantFixture{
 		"/3/device/" + aPhoneToken:  a,
 		"/3/device/" + aTabletToken: a,
 		"/3/device/" + bPhoneToken:  b,
+		"/3/device/" + healthyToken: healthy,
 	}
 	var invalidSince atomic.Int64
+	var healthyCalls atomic.Int32
 	calls := make(chan string, 10)
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expected, ok := deliveryKeys[r.URL.Path]
-		if !ok || r.Method != http.MethodPost || r.Header.Get("apns-topic") != bundle {
+		topic := bundle
+		if r.URL.Path == "/3/device/"+healthyToken {
+			topic = healthyBundle
+		}
+		if !ok || r.Method != http.MethodPost || r.Header.Get("apns-topic") != topic {
 			t.Error("unexpected APNs path, method, or topic")
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -414,6 +425,10 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		}
 		var call string
 		switch {
+		case r.URL.Path == "/3/device/"+healthyToken && payload.APS.Alert != nil && payload.APS.Alert.Title == mixedReadinessTitle:
+			healthyCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
 		case expected.id == a.id && payload.APS.Alert != nil && payload.APS.Alert.Title == providerRejectedTitle:
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
@@ -701,6 +716,42 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if !otherRoute.Ready {
 		t.Fatalf("credential rejection affected the other tenant's route: %+v", otherRoute)
 	}
+
+	var healthyRoute storage.TenantProvider
+	request(http.MethodPost, providersPath, manageKey, createProviderBody(healthyBundle, nextCredentials), http.StatusCreated, &healthyRoute)
+	healthy.routeID = healthyRoute.ID
+	healthyID := uuid.New()
+	_, healthyRegistration := enroll(healthy, healthyID, healthyToken)
+	assertMixedReadiness := func(reason string) {
+		t.Helper()
+		before := healthyCalls.Load()
+		job := submit(a, fmt.Sprintf(`{"title":%q}`, mixedReadinessTitle), 2)
+		if status := diagnoseJob(job.ID, a.bearer); status.SkippedCount != 1 {
+			t.Fatalf("expected one %s recipient skipped at acceptance: %+v", reason, status)
+		}
+		dispatchTasks(fanout(job, 1))
+		status := diagnoseJob(job.ID, a.bearer)
+		if status.Status != model.NotificationJobStatusCompleted || status.TotalCount != 2 ||
+			status.SuccessCount != 1 || status.SkippedCount != 1 || status.FailureCount != 0 || healthyCalls.Load()-before != 1 {
+			t.Fatalf("unexpected mixed delivery for %s: %+v", reason, status)
+		}
+		var page listResponse[storage.TenantJobReceipt]
+		request(http.MethodGet, jobPath(job.ID)+"/receipts", a.bearer, "", http.StatusOK, &page)
+		if len(page.Items) != 2 {
+			t.Fatalf("unexpected mixed delivery receipt count: %d", len(page.Items))
+		}
+		results := map[uuid.UUID]storage.TenantJobReceipt{
+			page.Items[0].DeviceID: page.Items[0],
+			page.Items[1].DeviceID: page.Items[1],
+		}
+		assertReceipt(results[phoneID], phoneID, confirmedPhone.ID, model.DeliveryStatusSkipped, reason)
+		assertReceipt(results[healthyID], healthyID, healthyRegistration.ID, model.DeliveryStatusSuccess, "")
+		if !getRegistration(a, phoneID).Valid {
+			t.Fatalf("skipping %s invalidated the registration", reason)
+		}
+	}
+	assertMixedReadiness("provider_authorization_failed")
+
 	rotation := fmt.Sprintf(`{"credentialVersion":1,"credentials":%s}`, nextCredentials)
 	route = storage.TenantProvider{}
 	request(http.MethodPut, aProviderPath, manageKey, rotation, http.StatusOK, &route)
@@ -725,6 +776,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if route.ID != a.routeID || route.Ready || route.Enabled || route.ReadinessReason != "disabled" || route.CredentialVersion != 2 {
 		t.Fatalf("unexpected disabled route with missing encryption key: %+v", route)
 	}
+	router = New(store, jobs, nil, providers).setupRouter()
+	assertMixedReadiness("provider_disabled")
 }
 
 func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.PostgresStore {
