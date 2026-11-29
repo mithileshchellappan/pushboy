@@ -122,7 +122,7 @@ func main() {
 		o.Start(workerCtx)
 	}(outcomeWorker)
 
-	httpServer := server.New(store, jobPipeline, service.NewTenantLAChannels(store, tenantRoutes))
+	httpServer := server.New(store, jobPipeline, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {
 		if err := httpServer.Start(cfg.ServerPort); err != nil && err != http.ErrServerClosed {

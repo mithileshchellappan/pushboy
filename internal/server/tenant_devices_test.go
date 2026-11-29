@@ -47,7 +47,7 @@ func (s *installationWireStore) RegisterPush(_ context.Context, tenantID, device
 
 func TestInstallationRequestValidation(t *testing.T) {
 	store := &installationWireStore{tenantID: uuid.New(), deviceID: uuid.New(), providerID: uuid.New(), t: t}
-	router := New(store, nil, nil).setupRouter()
+	router := New(store, nil, nil, nil).setupRouter()
 	base := "/v1/devices/" + strings.ToUpper(store.deviceID.String())
 	tokenPayload := func(token, slot string) string {
 		return fmt.Sprintf(`{"operationId":%q,"providerConfigId":%q,"token":"%s"%s}`,

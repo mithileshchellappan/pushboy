@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/openapi.yaml)
 
-Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, push registrations, topics, direct notifications and receipts, and public APNs Live Activity channels. Provider routes are provisioned through the backend storage layer.
+Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, push registrations, topics, direct notifications and receipts, provider routes, and public APNs Live Activity channels.
 
 For global token registration, topic sends, and Live Activity jobs, use the [v0.1.0 release and its documentation](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for development endpoints and the [setup guide](docs/setup.md#upgrade-and-rollback) before moving an existing database.
 
@@ -170,6 +170,8 @@ Examples for the global token, subscription, topic-send, and Live Activity job r
 Create, list, fetch, and delete tenant users with a backend bearer key. Pushboy assigns each tenant user a UUID. See the [tenant user API examples](docs/setup.md#tenant-user-api).
 
 Enroll an app installation, identify or log out its owner, and register or refresh its push token through the [installation API examples](docs/setup.md#installation-api).
+
+To create, inspect, rotate, or disable a tenant's APNs or FCM route, use the [provider setup examples](docs/setup.md#tenant-provider-credentials). The upload examples read credentials from local files.
 
 <details>
 <summary>Create a topic</summary>

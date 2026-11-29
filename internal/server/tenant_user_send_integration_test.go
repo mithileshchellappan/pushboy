@@ -39,9 +39,12 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 
 	jobs := pipeline.NewMemoryPipeline[model.JobItem](4)
-	router := New(store, jobs, nil).setupRouter()
+	router := New(store, jobs, nil, providers).setupRouter()
 
-	var secrets []string
+	const providersPath = "/v1/providers"
+	const providerKeyID = "test-key"
+	const invalidCredential = "malformed-fixture-private-key"
+	secrets := []string{providerKeyID, invalidCredential, "Z1Y2X3W4V5"}
 	var routeIDs []string
 	requestRouter := func(reqCtx context.Context, method, path, bearer, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(reqCtx, method, path, strings.NewReader(body))
@@ -52,29 +55,38 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		router.ServeHTTP(res, req)
 		return res
 	}
-	request := func(method, path, bearer, body string, want int, response any) {
+	request := func(method, path, bearer, body string, want int, response any) *httptest.ResponseRecorder {
 		t.Helper()
 		res := requestRouter(ctx, method, path, bearer, body)
+		responseBody := res.Body.String()
 		for _, secret := range secrets {
-			if strings.Contains(res.Body.String(), secret) {
+			if strings.Contains(responseBody, secret) {
 				t.Fatalf("%s %s leaked provider or key material", method, path)
 			}
 		}
-		if !strings.HasSuffix(path, "/push-registration") {
+		if path == providersPath || strings.HasPrefix(path, providersPath+"/") {
+			if res.Header().Get("Cache-Control") != "no-store" ||
+				strings.Contains(responseBody, "PRIVATE KEY") ||
+				strings.Contains(responseBody, `"credentials"`) || strings.Contains(responseBody, `"privateKey"`) ||
+				strings.Contains(responseBody, `"credentialCiphertext"`) || strings.Contains(responseBody, `"credentialNonce"`) {
+				t.Fatalf("%s %s returned cacheable provider data or credential material", method, path)
+			}
+		} else if !strings.HasSuffix(path, "/push-registration") {
 			for _, routeID := range routeIDs {
-				if strings.Contains(res.Body.String(), routeID) {
+				if strings.Contains(responseBody, routeID) {
 					t.Fatalf("%s %s exposed a provider route ID", method, path)
 				}
 			}
 		}
 		if res.Code != want {
-			t.Fatalf("%s %s returned %d, want %d: %s", method, path, res.Code, want, res.Body)
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, res.Code, want, responseBody)
 		}
 		if response != nil {
 			if err := json.Unmarshal(res.Body.Bytes(), response); err != nil {
 				t.Fatal(err)
 			}
 		}
+		return res
 	}
 
 	const usersPath = "/v1/users"
@@ -85,10 +97,32 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	const lostTitle = "received-without-reply"
 	const retryTitle = "ownership-changed-before-retry"
 	const movedTitle = "existing second account"
+	const providerRejectedTitle = "provider rejected credentials"
 	type tenantFixture struct {
 		id, uid, routeID uuid.UUID
 		bearer, kid      string
 		signingKey       *ecdsa.PrivateKey
+	}
+	createProviderBody := func(appID string, credentials json.RawMessage) string {
+		return fmt.Sprintf(`{"provider":"apns","environment":"production","applicationId":%q,"credentials":%s}`, appID, credentials)
+	}
+	newAPNsCredentials := func(kid string) (*ecdsa.PrivateKey, json.RawMessage) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyBytes, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
+		secrets = append(secrets, kid, strings.SplitN(privateKey, "\n", 3)[1])
+		credentials, err := json.Marshal(storage.APNsCredentials{KeyID: kid, TeamID: "Z1Y2X3W4V5", PrivateKey: privateKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key, credentials
 	}
 	createTenant := func(name, kid string) tenantFixture {
 		t.Helper()
@@ -100,7 +134,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		secrets = append(secrets, f.bearer, f.kid)
+		secrets = append(secrets, f.bearer)
 		var user storage.TenantUser
 		request(http.MethodPost, usersPath, f.bearer, identifiedRequest, http.StatusCreated, &user)
 		if user.UID == uuid.Nil || user.Kind != "identified" {
@@ -117,25 +151,14 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			t.Fatalf("fetched user %+v differs from created user %+v", fetched, user)
 		}
 		f.uid = user.UID
-		f.signingKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		keyBytes, err := x509.MarshalECPrivateKey(f.signingKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		credentials, err := json.Marshal(storage.APNsCredentials{
-			KeyID: kid, TeamID: "Z1Y2X3W4V5", PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		route, err := providers.Create(ctx, f.id, storage.TenantProviderNamespace{
-			Provider: "apns", Environment: "production", ApplicationID: bundle,
-		}, true, credentials)
-		if err != nil {
-			t.Fatal(err)
+		key, credentials := newAPNsCredentials(kid)
+		f.signingKey = key
+		var route storage.TenantProvider
+		response := request(http.MethodPost, providersPath, f.bearer, createProviderBody(bundle, credentials), http.StatusCreated, &route)
+		if route.ID == uuid.Nil || !route.Ready || !route.Enabled || route.CredentialVersion != 1 ||
+			route.Provider != "apns" || route.Environment != "production" || route.ApplicationID != bundle ||
+			response.Header().Get("Location") != providersPath+"/"+route.ID.String() {
+			t.Fatalf("unexpected created APNs route: %+v", route)
 		}
 		f.routeID = route.ID
 		routeIDs = append(routeIDs, route.ID.String())
@@ -143,8 +166,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	a := createTenant("user-send-a", "AAAA000001")
 	b := createTenant("user-send-b", "BBBB000002")
-	if a.uid == b.uid {
-		t.Fatal("tenants with the same external identity share a UID")
+	if a.uid == b.uid || a.routeID == b.routeID {
+		t.Fatal("tenants with the same identity and provider namespaces share a user or route ID")
 	}
 
 	aUserPath := usersPath + "/" + a.uid.String()
@@ -192,12 +215,39 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets = append(secrets, readKey, writeKey, devicesKey)
+	_, manageKey, err := store.IssueServerKey(ctx, actor, []string{"providers:manage"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets = append(secrets, readKey, writeKey, devicesKey, manageKey)
 	request(http.MethodGet, aUserPath, readKey, "", http.StatusOK, nil)
 	request(http.MethodGet, aUserPath, writeKey, "", http.StatusForbidden, nil)
 	request(http.MethodGet, usersPath, writeKey, "", http.StatusForbidden, nil)
 	request(http.MethodPost, usersPath, readKey, "{}", http.StatusForbidden, nil)
 	request(http.MethodDelete, aUserPath, readKey, "", http.StatusForbidden, nil)
+
+	aProviderPath := providersPath + "/" + a.routeID.String()
+	var route storage.TenantProvider
+	request(http.MethodGet, aProviderPath, readKey, "", http.StatusOK, &route)
+	if route.ID != a.routeID || !route.Ready || route.ReadinessReason != "" {
+		t.Fatalf("unexpected ready route: %+v", route)
+	}
+	for _, fixture := range []tenantFixture{a, b} {
+		var listed []storage.TenantProvider
+		request(http.MethodGet, providersPath, fixture.bearer, "", http.StatusOK, &listed)
+		if len(listed) != 1 || listed[0].ID != fixture.routeID {
+			t.Fatalf("provider list did not isolate its tenant: %+v", listed)
+		}
+	}
+	request(http.MethodGet, providersPath, manageKey, "", http.StatusForbidden, nil)
+	request(http.MethodPost, providersPath, readKey, "{}", http.StatusForbidden, nil)
+	request(http.MethodPut, aProviderPath, readKey, `{"credentialVersion":1,"enabled":false}`, http.StatusForbidden, nil)
+	request(http.MethodGet, aProviderPath, b.bearer, "", http.StatusNotFound, nil)
+	request(http.MethodPut, aProviderPath, b.bearer, `{"credentialVersion":1,"enabled":false}`, http.StatusNotFound, nil)
+	_, nextCredentials := newAPNsCredentials("AAAA000003")
+	request(http.MethodPost, providersPath, manageKey, createProviderBody(bundle, nextCredentials), http.StatusConflict, nil)
+	request(http.MethodPost, providersPath, manageKey, createProviderBody("com.example.invalid",
+		json.RawMessage(fmt.Sprintf(`{"keyId":"AAAA000003","teamId":"Z1Y2X3W4V5","privateKey":%q}`, invalidCredential))), http.StatusBadRequest, nil)
 
 	var anonymous, otherAnonymous storage.TenantUser
 	for _, tenant := range []struct {
@@ -364,6 +414,10 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		}
 		var call string
 		switch {
+		case expected.id == a.id && payload.APS.Alert != nil && payload.APS.Alert.Title == providerRejectedTitle:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
+			return
 		case expected.id == b.id && payload.APS.Alert != nil && payload.APS.Alert.Title == "expired":
 			w.WriteHeader(http.StatusGone)
 			if ts := invalidSince.Load(); ts > 0 {
@@ -634,6 +688,43 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodGet, jobPath(aJob.ID), "", "", http.StatusUnauthorized, nil)
 	request(http.MethodGet, aReceipts, "", "", http.StatusUnauthorized, nil)
 	request(http.MethodGet, aReceipts+"?cursor=not-a-uuid", a.bearer, "", http.StatusBadRequest, nil)
+
+	rejectedJob := submit(a, fmt.Sprintf(`{"title":%q}`, providerRejectedTitle), 1)
+	dispatchTasks(fanout(rejectedJob, 1))
+	request(http.MethodGet, aProviderPath, readKey, "", http.StatusOK, &route)
+	if route.Ready || route.ReadinessReason != "provider_authorization_failed" ||
+		!getRegistration(a, phoneID).Valid || diagnoseJob(rejectedJob.ID, a.bearer).FailureCount != 1 {
+		t.Fatalf("provider rejection did not preserve the registration and mark its route unready: %+v", route)
+	}
+	var otherRoute storage.TenantProvider
+	request(http.MethodGet, providersPath+"/"+b.routeID.String(), b.bearer, "", http.StatusOK, &otherRoute)
+	if !otherRoute.Ready {
+		t.Fatalf("credential rejection affected the other tenant's route: %+v", otherRoute)
+	}
+	rotation := fmt.Sprintf(`{"credentialVersion":1,"credentials":%s}`, nextCredentials)
+	route = storage.TenantProvider{}
+	request(http.MethodPut, aProviderPath, manageKey, rotation, http.StatusOK, &route)
+	if route.ID != a.routeID || !route.Ready || !route.Enabled || route.CredentialVersion != 2 || route.ReadinessReason != "" {
+		t.Fatalf("provider rotation did not restore readiness: %+v", route)
+	}
+	request(http.MethodPut, aProviderPath, manageKey, rotation, http.StatusConflict, nil)
+	request(http.MethodPut, aProviderPath, manageKey, `{"credentialVersion":1,"enabled":false}`, http.StatusConflict, nil)
+
+	unavailable, err := storage.NewTenantProviderStore(store, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	router = New(store, jobs, nil, unavailable).setupRouter()
+	request(http.MethodGet, aProviderPath, readKey, "", http.StatusOK, &route)
+	if route.Ready || route.ReadinessReason != "encryption_key_unavailable" {
+		t.Fatalf("provider read with missing encryption key = %+v", route)
+	}
+	request(http.MethodPost, providersPath, manageKey, createProviderBody("com.example.unavailable", nextCredentials), http.StatusServiceUnavailable, nil)
+	request(http.MethodPut, aProviderPath, manageKey, fmt.Sprintf(`{"credentialVersion":2,"credentials":%s}`, nextCredentials), http.StatusServiceUnavailable, nil)
+	request(http.MethodPut, aProviderPath, manageKey, `{"credentialVersion":2,"enabled":false}`, http.StatusOK, &route)
+	if route.ID != a.routeID || route.Ready || route.Enabled || route.ReadinessReason != "disabled" || route.CredentialVersion != 2 {
+		t.Fatalf("unexpected disabled route with missing encryption key: %+v", route)
+	}
 }
 
 func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.PostgresStore {

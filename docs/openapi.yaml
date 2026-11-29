@@ -8,7 +8,7 @@ info:
     url: https://opensource.org/license/mit/
   description: |
     Use a tenant backend bearer key to manage users, installations, normal push
-    registrations, topics and public APNs channels, and send direct user
+    registrations, provider routes, topics and public APNs channels, and send direct user
     notifications. The liveness check is public.
 servers:
   - url: http://localhost:8080
@@ -17,6 +17,7 @@ tags:
   - name: Health
   - name: Users
   - name: Devices
+  - name: Providers
   - name: Tokens
   - name: Topics
   - name: Notifications
@@ -511,6 +512,134 @@ paths:
         "500": {$ref: "#/components/responses/TextError"}
         "503": {$ref: "#/components/responses/TextError"}
 
+  /v1/providers:
+    get:
+      tags: [Providers]
+      operationId: listProviders
+      summary: List provider routes and readiness for this app
+      description: Requires read scope. An app with no routes returns an empty array.
+      security: [{TenantKey: []}]
+      responses:
+        "200":
+          description: Route metadata and local readiness.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/ProviderRoute"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+    post:
+      tags: [Providers]
+      operationId: createProvider
+      summary: Configure APNs or FCM for this app
+      description: |
+        Requires providers:manage scope. A duplicate provider, environment and
+        application ID in this tenant returns 409. The entire JSON request is
+        limited to 16 KiB. Oversized requests return 400.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider, environment, applicationId, credentials]
+              properties:
+                provider: {$ref: "#/components/schemas/Platform"}
+                environment: {type: string, enum: [sandbox, production]}
+                applicationId: {type: string, description: APNs bundle ID or target Firebase project ID.}
+                enabled: {type: boolean, default: true}
+                credentials: {type: object, writeOnly: true}
+              oneOf:
+                - properties:
+                    provider: {const: apns}
+                    applicationId: {pattern: '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$', maxLength: 255}
+                    credentials: {$ref: "#/components/schemas/APNsCredentials"}
+                - properties:
+                    provider: {const: fcm}
+                    environment: {const: production}
+                    applicationId: {pattern: '^[a-z][a-z0-9-]{4,28}[a-z0-9]$'}
+                    credentials: {$ref: "#/components/schemas/FCMCredentials"}
+      responses:
+        "201":
+          description: Provider route created.
+          headers:
+            Location: {schema: {type: string}, description: Path of the new provider route.}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProviderRoute"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/providers/{providerID}:
+    parameters:
+      - name: providerID
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/NonzeroUUID"}
+    get:
+      tags: [Providers]
+      operationId: getProvider
+      summary: Inspect one provider route and its readiness
+      description: Requires read scope. An unready route still returns 200 with a readiness reason.
+      security: [{TenantKey: []}]
+      responses:
+        "200": {$ref: "#/components/responses/ProviderMetadata"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+    put:
+      tags: [Providers]
+      operationId: updateProvider
+      summary: Rotate credentials or disable a route
+      description: |
+        Requires providers:manage scope and the current credentialVersion. Replacing
+        credentials advances the version under the same route ID. Omit enabled to
+        preserve the current setting. Disabling alone keeps the version. To re-enable
+        a route, supply credentials and enabled true. A stale version returns 409.
+        The entire JSON request is limited to 16 KiB. Oversized requests return 400.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [credentialVersion]
+              properties:
+                credentialVersion: {type: integer, format: int64, minimum: 1}
+                enabled: {type: boolean}
+                credentials:
+                  description: Use the credential format of the existing route.
+                  writeOnly: true
+                  anyOf:
+                    - {$ref: "#/components/schemas/APNsCredentials"}
+                    - {$ref: "#/components/schemas/FCMCredentials"}
+              anyOf:
+                - required: [credentials]
+                - required: [enabled]
+                  properties: {enabled: {const: false}}
+      responses:
+        "200": {$ref: "#/components/responses/ProviderMetadata"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
   /v1/topics:
     get:
       tags: [Topics]
@@ -871,6 +1000,11 @@ components:
         enum: [QUEUED, SCHEDULED, IN_PROGRESS, DISPATCHED, COMPLETED, FAILED]
 
   responses:
+    ProviderMetadata:
+      description: Route metadata and local readiness.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ProviderRoute"}
     InstallationOwner:
       description: Current installation, owner UID, and ownership version.
       content:
@@ -893,6 +1027,46 @@ components:
     Platform:
       type: string
       enum: [apns, fcm]
+
+    APNsCredentials:
+      type: object
+      required: [keyId, teamId, privateKey]
+      properties:
+        keyId: {type: string, pattern: '^[A-Z0-9]{10}$'}
+        teamId: {type: string, pattern: '^[A-Z0-9]{10}$'}
+        privateKey: {type: string, writeOnly: true, description: PEM-encoded P-256 signing key.}
+
+    FCMCredentials:
+      type: object
+      required: [type, project_id, private_key_id, private_key, client_email, token_uri]
+      properties:
+        type: {const: service_account}
+        project_id: {type: string, pattern: '^[a-z][a-z0-9-]{4,28}[a-z0-9]$', description: Project that owns the service account.}
+        private_key_id: {type: string, minLength: 1, maxLength: 128}
+        private_key: {type: string, writeOnly: true, description: PEM-encoded RSA private key of at least 2048 bits.}
+        client_email: {type: string, format: email}
+        token_uri: {const: 'https://oauth2.googleapis.com/token'}
+        universe_domain: {type: string, enum: ["", googleapis.com]}
+
+    ProviderRoute:
+      type: object
+      additionalProperties: false
+      required: [id, provider, environment, applicationId, enabled, credentialVersion, createdAt, updatedAt, ready]
+      properties:
+        id: {$ref: "#/components/schemas/NonzeroUUID"}
+        provider: {$ref: "#/components/schemas/Platform"}
+        environment: {type: string, enum: [sandbox, production]}
+        applicationId: {type: string}
+        enabled: {type: boolean}
+        credentialVersion: {type: integer, format: int64, minimum: 1}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        ready:
+          type: boolean
+          description: The enabled route has locally usable credentials and no known provider authorization failure. Reading readiness makes no provider request.
+        readinessReason:
+          type: string
+          enum: [disabled, provider_authorization_failed, encryption_key_unavailable, credential_unreadable, credential_invalid]
 
     CreateTenantUserRequest:
       type: object

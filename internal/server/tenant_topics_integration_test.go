@@ -14,7 +14,7 @@ import (
 func TestTenantTopicCRUD(t *testing.T) {
 	ctx := t.Context()
 	store := openTenantUserSendTestStore(t, ctx)
-	router := New(store, nil, nil).setupRouter()
+	router := New(store, nil, nil, nil).setupRouter()
 	var keys []string
 	for _, name := range []string{"Topic A", "Topic B"} {
 		err := store.BootstrapTenant(ctx, name, func(_ storage.Tenant, key string) error {

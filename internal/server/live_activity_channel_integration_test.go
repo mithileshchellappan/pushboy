@@ -99,7 +99,7 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	channelService := service.NewTenantLAChannels(store, dispatch.NewTenantChannelRouter(providers, &config.Config{
 		APNSEndpoint: apns.URL, LAAPNSClientPool: 1, LAAPNSMaxConcurrent: 1,
 	}))
-	router := New(store, nil, channelService).setupRouter()
+	router := New(store, nil, channelService, providers).setupRouter()
 	request := func(method, path, key, body string, want int) string {
 		t.Helper()
 		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))

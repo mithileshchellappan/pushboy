@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	maxInstallationRequestBytes     = 16 << 10
+	maxTenantObjectRequestBytes     = 16 << 10
 	maxPushRegistrationRequestBytes = 32 << 10
 )
 
@@ -26,7 +26,7 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 	}
 	var observations storage.InstallationObservations
 	var location json.RawMessage
-	if !decodeInstallationRequest(w, r, maxInstallationRequestBytes, map[string]any{
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
 		"os":                     &observations.OS,
 		"osVersion":              &observations.OSVersion,
 		"appVersion":             &observations.AppVersion,
@@ -47,7 +47,7 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 			"source":     &observation.Source,
 			"observedAt": &observedAt,
 		}
-		if !decodeInstallationObject(location, fields) || len(fields) != 0 {
+		if !decodeTenantObject(location, fields) || len(fields) != 0 {
 			writeInstallationError(w, storage.ErrInvalidTenantResource)
 			return
 		}
@@ -97,12 +97,12 @@ func (s *Server) handleInstallationOwnership(w http.ResponseWriter, r *http.Requ
 		fields["uid"] = &uid
 		fields["identity"] = &identity
 	}
-	if !decodeInstallationRequest(w, r, maxInstallationRequestBytes, fields) || change.ExpectedOwnershipVersion < 1 ||
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, fields) || change.ExpectedOwnershipVersion < 1 ||
 		identify && (uid == nil) == (identity == nil) {
 		writeInstallationError(w, storage.ErrInvalidTenantResource)
 		return
 	}
-	change.OperationID, ok = installationUUID(operationID)
+	change.OperationID, ok = parseNonzeroUUID(operationID)
 	if !ok {
 		writeInstallationError(w, storage.ErrInvalidTenantResource)
 		return
@@ -113,7 +113,7 @@ func (s *Server) handleInstallationOwnership(w http.ResponseWriter, r *http.Requ
 	if identify {
 		var target storage.InstallationIdentification
 		if uid != nil {
-			parsed, ok := installationUUID(*uid)
+			parsed, ok := parseNonzeroUUID(*uid)
 			if !ok {
 				writeInstallationError(w, storage.ErrInvalidTenantResource)
 				return
@@ -125,7 +125,7 @@ func (s *Server) handleInstallationOwnership(w http.ResponseWriter, r *http.Requ
 				"namespace":  &identityTarget.Namespace,
 				"externalId": &identityTarget.ExternalID,
 			}
-			if !decodeInstallationObject(identity, fields) || len(fields) != 0 ||
+			if !decodeTenantObject(identity, fields) || len(fields) != 0 ||
 				identityTarget.Namespace == "" || identityTarget.ExternalID == "" {
 				writeInstallationError(w, storage.ErrInvalidTenantResource)
 				return
@@ -165,7 +165,7 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 	var operationID, providerConfigID string
 	var expectedID *string
 	var expectedVersion *int64
-	if !decodeInstallationRequest(w, r, maxPushRegistrationRequestBytes, map[string]any{
+	if !decodeTenantObjectRequest(w, r, maxPushRegistrationRequestBytes, map[string]any{
 		"operationId":                 &operationID,
 		"providerConfigId":            &providerConfigID,
 		"token":                       &change.Token,
@@ -176,15 +176,15 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 		writeInstallationError(w, storage.ErrInvalidTenantResource)
 		return
 	}
-	change.OperationID, ok = installationUUID(operationID)
-	providerID, providerOK := installationUUID(providerConfigID)
+	change.OperationID, ok = parseNonzeroUUID(operationID)
+	providerID, providerOK := parseNonzeroUUID(providerConfigID)
 	if !ok || !providerOK {
 		writeInstallationError(w, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.ProviderConfigID = providerID
 	if expectedID != nil {
-		id, ok := installationUUID(*expectedID)
+		id, ok := parseNonzeroUUID(*expectedID)
 		if !ok {
 			writeInstallationError(w, storage.ErrInvalidTenantResource)
 			return
@@ -203,7 +203,7 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 
 func installationID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	raw, err := decodedPathParam(r, "installationUUID")
-	id, ok := installationUUID(raw)
+	id, ok := parseNonzeroUUID(raw)
 	if err != nil || !ok {
 		writeInstallationError(w, storage.ErrInvalidTenantResource)
 		return uuid.Nil, false
@@ -211,17 +211,17 @@ func installationID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	return id, true
 }
 
-func installationUUID(raw string) (uuid.UUID, bool) {
+func parseNonzeroUUID(raw string) (uuid.UUID, bool) {
 	id, err := uuid.Parse(raw)
 	return id, len(raw) == 36 && err == nil && id != uuid.Nil
 }
 
-func decodeInstallationRequest(w http.ResponseWriter, r *http.Request, limit int64, fields map[string]any) bool {
+func decodeTenantObjectRequest(w http.ResponseWriter, r *http.Request, limit int64, fields map[string]any) bool {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	return err == nil && validInstallationJSONUnicode(body) && decodeInstallationObject(body, fields)
+	return err == nil && validJSONUnicode(body) && decodeTenantObject(body, fields)
 }
 
-func decodeInstallationObject(body []byte, fields map[string]any) bool {
+func decodeTenantObject(body []byte, fields map[string]any) bool {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
@@ -248,7 +248,7 @@ func decodeInstallationObject(body []byte, fields map[string]any) bool {
 	return err == io.EOF
 }
 
-func validInstallationJSONUnicode(body []byte) bool {
+func validJSONUnicode(body []byte) bool {
 	if !utf8.Valid(body) {
 		return false
 	}

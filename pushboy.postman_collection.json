@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "pushboy-api-collection",
 		"name": "Pushboy API",
-		"description": "Tenant-scoped users, installation and push registration lifecycle, topics, direct notification sends, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
+		"description": "Tenant-scoped users, installation and push registration lifecycle, topics, direct notification sends, provider routes, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -65,6 +65,11 @@
 		},
 		{
 			"key": "providerConfigID",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "credentialVersion",
 			"value": "",
 			"type": "string"
 		},
@@ -617,6 +622,163 @@
 				}
 			],
 			"description": "Set tenantUserUID to the target user. Copy job_id from a send response into jobID to inspect the job and receipts."
+		},
+		{
+			"name": "Tenant Providers",
+			"description": "Use this folder to manage provider routes for one tenant. Keep credentials in local files. Use the curl examples in the setup guide to upload them without storing them in the collection. https://github.com/mithileshchellappan/pushboy/blob/main/docs/setup.md#tenant-provider-credentials",
+			"item": [
+				{
+					"name": "Create Provider Route",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{tenantServerKey}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/providers",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"v1",
+								"providers"
+							]
+						},
+						"description": "Requires providers:manage. Provide a local JSON request file containing provider, environment, applicationId, and credentials. Omit enabled to default to true. Save the returned id as providerConfigID. See the setup guide for APNs and FCM file-based upload examples.",
+						"body": {
+							"mode": "file",
+							"file": {
+								"src": null
+							}
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "List Provider Routes",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{tenantServerKey}}"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/providers",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"v1",
+								"providers"
+							]
+						},
+						"description": "Requires read. Lists this tenant's routes and locally evaluated readiness. It sends no provider probe."
+					},
+					"response": []
+				},
+				{
+					"name": "Get Provider Route",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{tenantServerKey}}"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/providers/{{providerConfigID}}",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"v1",
+								"providers",
+								"{{providerConfigID}}"
+							]
+						},
+						"description": "Requires read. Use the returned credentialVersion for an update. Readiness reflects local checks and recorded provider authorization failures."
+					},
+					"response": []
+				},
+				{
+					"name": "Disable Provider Route",
+					"request": {
+						"method": "PUT",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{tenantServerKey}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/providers/{{providerConfigID}}",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"v1",
+								"providers",
+								"{{providerConfigID}}"
+							]
+						},
+						"description": "Requires providers:manage. Set credentialVersion to the current value. Disabling keeps that version and the stored credentials.",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"credentialVersion\": {{credentialVersion}},\n    \"enabled\": false\n}"
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Rotate or Re-enable Provider Route",
+					"request": {
+						"method": "PUT",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{tenantServerKey}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/providers/{{providerConfigID}}",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"v1",
+								"providers",
+								"{{providerConfigID}}"
+							]
+						},
+						"description": "Requires providers:manage. Provide a local JSON request file with the current credentialVersion and replacement credentials. Include enabled set to true to re-enable. The response includes the new version. See the setup guide for a file-based upload example.",
+						"body": {
+							"mode": "file",
+							"file": {
+								"src": null
+							}
+						}
+					},
+					"response": []
+				}
+			]
 		},
 		{
 			"name": "Public Live Activity Channels",
