@@ -259,6 +259,8 @@ curl -fsS "$route" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 
 Set `PUSHBOY_CREDENTIAL_VERSION` to the route's current `credentialVersion` before either update. The first request disables the route and keeps its version. The second example replaces the FCM credentials, re-enables the route, and returns the next version. For APNs, build the replacement credentials with the same `jq --rawfile` fields as create. A stale version returns HTTP 409.
 
+Rotation affects queued and scheduled sends. A recipient still waiting to send under the previous credential version receives a `SKIPPED` receipt with reason `recipient_stale`. New sends use the replacement credentials with the existing device registration.
+
 ```bash
 jq -n --argjson credentialVersion "$PUSHBOY_CREDENTIAL_VERSION" \
   '{$credentialVersion,enabled:false}' |

@@ -611,6 +611,9 @@ paths:
         credentials advances the version under the same route ID. Omit enabled to
         preserve the current setting. Disabling alone keeps the version. To re-enable
         a route, supply credentials and enabled true. A stale version returns 409.
+        After rotation, queued or scheduled recipients still waiting to send under
+        the previous credential version are skipped with reason recipient_stale.
+        New sends use the existing device registration.
         The entire JSON request is limited to 16 KiB. Oversized requests return 400.
       security: [{TenantKey: []}]
       requestBody:
