@@ -12,6 +12,7 @@
 			"type": "string"
 		},
 		{"key": "tenantServerKey", "value": "", "type": "string"},
+		{"key": "serverKeyID", "value": "", "type": "string"},
 		{"key": "tenantUserUID", "value": "", "type": "string"},
 		{
 			"key": "topicID",
@@ -109,6 +110,36 @@
 							"path": ["v1", "ping"]
 						},
 						"description": "Health check endpoint"
+					},
+					"response": []
+				}
+			]
+		},
+		{
+			"name": "Tenant Server Keys",
+			"description": "Use a tenant backend key with keys:manage. For rotation, deploy and verify the replacement before revoking the old key.",
+			"item": [
+				{
+					"name": "Issue Backend Key",
+					"request": {
+						"method": "POST",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{"key": "Content-Type", "value": "application/json"}
+						],
+						"body": {"mode": "raw", "raw": "{\n    \"scopes\": [\"read\"]\n}"},
+						"url": {"raw": "{{baseUrl}}/v1/keys", "host": ["{{baseUrl}}"], "path": ["v1", "keys"]},
+						"description": "Store the returned ID and one-time secret in the backend secret manager."
+					},
+					"response": []
+				},
+				{
+					"name": "Revoke Backend Key",
+					"request": {
+						"method": "DELETE",
+						"header": [{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}],
+						"url": {"raw": "{{baseUrl}}/v1/keys/{{serverKeyID}}", "host": ["{{baseUrl}}"], "path": ["v1", "keys", "{{serverKeyID}}"]},
+						"description": "Set serverKeyID to the old key's public UUID."
 					},
 					"response": []
 				}

@@ -46,10 +46,11 @@ func (s *Server) setupRouter() chi.Router {
 
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
-	r.Use(middleware.Recoverer)
 
 	r.Route("/v1", func(r chi.Router) {
-		r.Use(middleware.Logger)
+		r.Use(logAPIRequest, middleware.Recoverer)
+		r.Post("/keys", s.actorRoute("keys:manage", s.handleIssueServerKey))
+		r.Delete("/keys/{keyID}", s.actorRoute("keys:manage", s.handleRevokeServerKey))
 		r.Get("/ping", s.handlePing)
 		r.Get("/notifications/{jobID}", s.tenantRoute("read", s.handleGetJobStatus))
 		r.Get("/notifications/{jobID}/receipts", s.tenantRoute("read", s.handleUserJobReceipts))
@@ -93,6 +94,21 @@ func (s *Server) setupRouter() chi.Router {
 	})
 
 	return r
+}
+
+func logAPIRequest(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedAt := time.Now()
+		response := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(response, r)
+
+		status := response.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		log.Printf("request_id=%q method=%s route=%q status=%d elapsed=%s", middleware.GetReqID(r.Context()),
+			r.Method, chi.RouteContext(r.Context()).RoutePattern(), status, time.Since(startedAt))
+	})
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {

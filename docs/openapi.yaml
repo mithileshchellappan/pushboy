@@ -15,6 +15,7 @@ servers:
     description: Local development
 tags:
   - name: Health
+  - name: ServerKeys
   - name: Users
   - name: Devices
   - name: Providers
@@ -36,6 +37,72 @@ paths:
               schema:
                 type: string
                 example: pong
+
+  /v1/keys:
+    post:
+      tags: [ServerKeys]
+      operationId: issueServerKey
+      summary: Issue a backend key for this tenant
+      description: |
+        Requires keys:manage. The issuer can delegate its own scopes and, if it
+        expires, must specify an expiry no later than its own. Each successful
+        request creates an independent key. To rotate a key, issue a replacement,
+        switch the caller, then revoke the old ID.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scopes]
+              properties:
+                scopes:
+                  type: array
+                  minItems: 1
+                  uniqueItems: true
+                  items: {type: string, enum: [read, send, "users:write", "devices:write", "topics:write", "keys:manage", "providers:manage"]}
+                expiresAt: {type: string, format: date-time, description: Future expiration time.}
+      responses:
+        "201":
+          description: Store the key in the backend secret manager. The secret is returned once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, key]
+                properties:
+                  id: {$ref: "#/components/schemas/NonzeroUUID"}
+                  key: {type: string, description: Full bearer credential.}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/keys/{keyID}:
+    delete:
+      tags: [ServerKeys]
+      operationId: revokeServerKey
+      summary: Revoke a backend key for this tenant
+      description: |
+        Requires keys:manage. Use the public UUID from the issuance response.
+        Revocation takes effect on the next request. Previously accepted jobs
+        continue. A second revocation with a valid manager key also returns 204.
+      security: [{TenantKey: []}]
+      parameters:
+        - name: keyID
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NonzeroUUID"}
+      responses:
+        "204": {description: Key revoked.}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
 
   /v1/users:
     get:

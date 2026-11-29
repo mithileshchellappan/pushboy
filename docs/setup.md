@@ -127,6 +127,31 @@ docker compose exec pushboy /app/pushboy bootstrap "Example App"
 
 Bootstrap stores the tenant and its first server key. Save the printed key in your backend's secret manager. For the examples below, set `PUSHBOY_SERVER_KEY` in your shell to the printed key.
 
+## Tenant server keys
+
+Keep server keys on the trusted backend and use HTTPS when calling a remote deployment. Use a key with `keys:manage` to issue a key for the same app. This example creates a read-only key and holds the response in a shell variable so the secret stays out of terminal output.
+
+```bash
+api=http://localhost:8080/v1
+issued=$(curl -fsS "$api/keys" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  --json '{"scopes":["read"]}')
+new_id=$(jq -er '.id' <<<"$issued")
+new_key=$(jq -er '.key' <<<"$issued")
+unset issued
+curl -fsS "$api/topics" -H "Authorization: Bearer $new_key" -o /dev/null
+```
+
+Save the returned ID and key in your backend's secret manager. Pushboy returns the secret once. Each successful POST creates another key, including retries. The issuer can grant only scopes it holds. If the issuer expires, include a future RFC 3339 `expiresAt` at or before its own expiry.
+
+For rotation, issue a replacement with the scopes the caller needs. Deploy and verify the replacement, then set `PUSHBOY_OLD_KEY_ID` to the old key's public UUID. For a bootstrap key, this is the part of `server_key` before the dot. A key with `keys:manage` can revoke any key in its tenant, including itself. Verify that a replacement manager works before revoking the last one.
+
+```bash
+curl -fsS -X DELETE "$api/keys/$PUSHBOY_OLD_KEY_ID" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
+```
+
+Revocation returns HTTP 204. Subsequent requests with the old key return 401, and previously accepted jobs continue.
+
 ## Tenant user API
 
 Create an identified user from a verified backend account with a key that has `users:write` scope:

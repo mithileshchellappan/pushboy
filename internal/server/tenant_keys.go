@@ -1,0 +1,60 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/mithileshchellappan/pushboy/internal/storage"
+)
+
+func (s *Server) handleIssueServerKey(w http.ResponseWriter, r *http.Request, actor storage.ServerKeyAccess) {
+	var scopes []string
+	var expiresAt *time.Time
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+		"scopes":    &scopes,
+		"expiresAt": &expiresAt,
+	}) || scopes == nil {
+		writeKeyManagementError(w, storage.ErrInvalidKeyRequest)
+		return
+	}
+	id, key, err := s.store.IssueServerKey(r.Context(), actor, scopes, expiresAt)
+	if err != nil {
+		writeKeyManagementError(w, err)
+		return
+	}
+	s.respond(w, r, struct {
+		ID  uuid.UUID `json:"id"`
+		Key string    `json:"key"`
+	}{ID: id, Key: key}, http.StatusCreated)
+}
+
+func (s *Server) handleRevokeServerKey(w http.ResponseWriter, r *http.Request, actor storage.ServerKeyAccess) {
+	rawID, err := decodedPathParam(r, "keyID")
+	id, ok := parseNonzeroUUID(rawID)
+	if err != nil || !ok {
+		writeKeyManagementError(w, storage.Errors.NotFound)
+		return
+	}
+	if err := s.store.RevokeServerKey(r.Context(), actor, id); err != nil {
+		writeKeyManagementError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeKeyManagementError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, storage.ErrInvalidServerKey):
+		writeUnauthorizedServerKey(w)
+	case errors.Is(err, storage.ErrInsufficientKeyScope):
+		http.Error(w, "Forbidden", http.StatusForbidden)
+	case errors.Is(err, storage.ErrInvalidKeyRequest):
+		http.Error(w, "Invalid key request", http.StatusBadRequest)
+	case errors.Is(err, storage.Errors.NotFound):
+		http.Error(w, "Key not found", http.StatusNotFound)
+	default:
+		http.Error(w, "Key management unavailable", http.StatusInternalServerError)
+	}
+}
