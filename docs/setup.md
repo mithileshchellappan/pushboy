@@ -143,14 +143,28 @@ curl -fsS "$api/topics" -H "Authorization: Bearer $new_key" -o /dev/null
 
 Save the returned ID and key in your backend's secret manager. Pushboy returns the secret once. Each successful POST creates another key, including retries. The issuer can grant only scopes it holds. If the issuer expires, include a future RFC 3339 `expiresAt` at or before its own expiry.
 
-For rotation, issue a replacement with the scopes the caller needs. Deploy and verify the replacement, then set `PUSHBOY_OLD_KEY_ID` to the old key's public UUID. For a bootstrap key, this is the part of `server_key` before the dot. A key with `keys:manage` can revoke any key in its tenant, including itself. Verify that a replacement manager works before revoking the last one.
+To rotate an application key, give its replacement the scopes the application uses. After deploying and verifying the replacement, revoke the old key by its public UUID with `DELETE /v1/keys/{keyID}`. Revocation returns HTTP 204. Subsequent requests with the old key return 401, and previously accepted jobs continue.
+
+### Rotate the bootstrap manager
+
+With `PUSHBOY_SERVER_KEY` set to the current bootstrap key, issue a replacement with the same scopes. The part before the dot in the original key is its public UUID.
 
 ```bash
-curl -fsS -X DELETE "$api/keys/$PUSHBOY_OLD_KEY_ID" \
-  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
+api=http://localhost:8080/v1
+bootstrap_id=${PUSHBOY_SERVER_KEY%%.*}
+scopes='{"scopes":["read","send","users:write","devices:write","topics:write","keys:manage","providers:manage"]}'
+replacement_key=$(curl -fsS "$api/keys" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  --json "$scopes" | jq -er '.key')
 ```
 
-Revocation returns HTTP 204. Subsequent requests with the old key return 401, and previously accepted jobs continue.
+Save the replacement in the backend secret manager and switch callers to it. The commands below verify that it can issue and revoke a temporary read key. Only then do they revoke the old bootstrap key, using the replacement for all three requests.
+
+```bash
+manager=(-H "Authorization: Bearer $replacement_key")
+check_id=$(curl -fsS "$api/keys" "${manager[@]}" --json '{"scopes":["read"]}' | jq -er '.id') &&
+  curl -fsS -X DELETE "$api/keys/$check_id" "${manager[@]}" &&
+  curl -fsS -X DELETE "$api/keys/$bootstrap_id" "${manager[@]}"
+```
 
 ## Tenant user API
 
