@@ -14,48 +14,53 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
-type userJobStore interface {
+type tenantStore interface {
+	CreateTenantTopic(context.Context, uuid.UUID, string, string) (storage.Topic, error)
+	ListTenantTopics(context.Context, uuid.UUID) ([]storage.Topic, error)
+	GetTenantTopic(context.Context, uuid.UUID, string) (storage.Topic, error)
+	DeleteTenantTopic(context.Context, uuid.UUID, string) error
+	ListTenantUserNotifications(context.Context, uuid.UUID, uuid.UUID, storage.NotificationListQuery) ([]storage.PublishJob, error)
+	ListTenantUserPushRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]storage.TenantUserPushRegistration, error)
+	InvalidateTenantUserPushRegistration(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, int64, int64) error
 	AuthenticateServerKey(context.Context, string) (storage.ServerKeyAccess, error)
+	CreateTenantUser(context.Context, uuid.UUID, *storage.TenantUserIdentity, *uuid.UUID) (storage.TenantUser, error)
+	ListTenantUsers(context.Context, uuid.UUID, storage.PageQuery) ([]storage.TenantUserListItem, error)
+	GetTenantUser(context.Context, uuid.UUID, uuid.UUID) (storage.TenantUser, error)
+	DeleteTenantUser(context.Context, uuid.UUID, uuid.UUID) error
 	CreateTenantUserJob(context.Context, uuid.UUID, uuid.UUID, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error)
 	GetTenantUserJob(context.Context, uuid.UUID, string) (*storage.PublishJob, error)
 	ListTenantUserJobReceipts(context.Context, uuid.UUID, string, string, int) ([]storage.TenantJobReceipt, error)
 	FailTenantJobDispatch(context.Context, uuid.UUID, string) error
 }
 
-func (s *Server) authorizeUserJob(w http.ResponseWriter, r *http.Request, scope string) (uuid.UUID, bool) {
-	w.Header().Set("Cache-Control", "no-store")
-	headers := r.Header.Values("Authorization")
-	if len(headers) == 1 {
-		fields := strings.Fields(headers[0])
-		if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
-			if s.userJobs == nil {
-				http.Error(w, "Key verification unavailable", http.StatusServiceUnavailable)
-				return uuid.Nil, false
-			}
-			actor, err := s.userJobs.AuthenticateServerKey(r.Context(), fields[1])
-			if err == nil {
-				if !slices.Contains(actor.Scopes, scope) {
-					http.Error(w, "Forbidden", http.StatusForbidden)
-					return uuid.Nil, false
+func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *http.Request, uuid.UUID)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		headers := r.Header.Values("Authorization")
+		if len(headers) == 1 {
+			fields := strings.Fields(headers[0])
+			if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
+				actor, err := s.store.AuthenticateServerKey(r.Context(), fields[1])
+				switch {
+				case err == nil:
+					if !slices.Contains(actor.Scopes, scope) {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+					handler(w, r, actor.TenantID)
+					return
+				case !errors.Is(err, storage.ErrInvalidServerKey):
+					http.Error(w, "Key verification unavailable", http.StatusServiceUnavailable)
+					return
 				}
-				return actor.TenantID, true
-			}
-			if !errors.Is(err, storage.ErrInvalidServerKey) {
-				http.Error(w, "Key verification unavailable", http.StatusServiceUnavailable)
-				return uuid.Nil, false
 			}
 		}
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 	}
-	w.Header().Set("WWW-Authenticate", "Bearer")
-	http.Error(w, "Unauthorized", http.StatusUnauthorized)
-	return uuid.Nil, false
 }
 
-func (s *Server) handleUserJobReceipts(w http.ResponseWriter, r *http.Request) {
-	tid, ok := s.authorizeUserJob(w, r, "read")
-	if !ok {
-		return
-	}
+func (s *Server) handleUserJobReceipts(w http.ResponseWriter, r *http.Request, tid uuid.UUID) {
 	q := r.URL.Query()
 	limit, err := parseLimit(q.Get("limit"))
 	if err != nil {
@@ -69,7 +74,7 @@ func (s *Server) handleUserJobReceipts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	items, err := s.userJobs.ListTenantUserJobReceipts(r.Context(), tid, chi.URLParam(r, "jobID"), cursor, limit+1)
+	items, err := s.store.ListTenantUserJobReceipts(r.Context(), tid, chi.URLParam(r, "jobID"), cursor, limit+1)
 	if errors.Is(err, storage.Errors.NotFound) {
 		http.Error(w, "Job not found", http.StatusNotFound)
 		return

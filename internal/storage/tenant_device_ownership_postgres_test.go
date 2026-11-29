@@ -145,7 +145,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 		}
 	}
 	var users int
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tenant_users WHERE tenant_id = $1`, tenant).Scan(&users); err != nil || users != 4 {
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE tenant_id = $1`, tenant).Scan(&users); err != nil || users != 4 {
 		t.Fatalf("user count after switches and retries = %d, %v", users, err)
 	}
 	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET retired_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, tenant, first.ID); err != nil {
@@ -201,7 +201,7 @@ func TestPostgresConcurrentInstallationPromotionResolvesOneAccount(t *testing.T)
 		t.Fatal(err)
 	}
 	if _, err := barrier.ExecContext(ctx, `
-		SELECT uid FROM tenant_users WHERE tenant_id = $1 AND uid IN ($2, $3) ORDER BY uid FOR UPDATE
+		SELECT uid FROM users WHERE tenant_id = $1 AND uid IN ($2, $3) ORDER BY uid FOR UPDATE
 	`, tenant, firstOwners[0], firstOwners[1]); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestPostgresConcurrentInstallationPromotionResolvesOneAccount(t *testing.T)
 			SELECT COUNT(*) FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock'
 			  AND $1 = ANY(pg_blocking_pids(pid))
-			  AND query LIKE '%SELECT uid, kind FROM tenant_users%'
+			  AND query LIKE '%SELECT uid, kind FROM users%'
 		`, blocker).Scan(&pending)
 		if err != nil {
 			t.Fatalf("wait for both attempts to read the missing identity: %v", err)
@@ -249,7 +249,7 @@ func TestPostgresConcurrentInstallationPromotionResolvesOneAccount(t *testing.T)
 	err = store.db.QueryRowContext(ctx, `
 		SELECT COUNT(*), COUNT(*) FILTER (WHERE kind = 'identified'),
 		       (SELECT COUNT(*) FROM tenant_user_identities WHERE tenant_id = $1)
-		FROM tenant_users WHERE tenant_id = $1
+		FROM users WHERE tenant_id = $1
 	`, tenant).Scan(&users, &identified, &linked)
 	if err != nil || users != 2 || identified != 1 || linked != 1 {
 		t.Fatalf("users, identified and linked = %d, %d, %d, %v", users, identified, linked, err)

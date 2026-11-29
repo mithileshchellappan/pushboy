@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -18,8 +19,8 @@ func createTenantResourceTestTenant(t *testing.T, store *PostgresStore) uuid.UUI
 	}
 	t.Cleanup(func() {
 		for _, query := range []string{
-			`DELETE FROM tenant_topics WHERE tenant_id = $1`,
-			`DELETE FROM tenant_users WHERE tenant_id = $1`,
+			`DELETE FROM topics WHERE tenant_id = $1`,
+			`DELETE FROM users WHERE tenant_id = $1`,
 			`DELETE FROM tenants WHERE id = $1`,
 		} {
 			if _, err := store.db.Exec(query, tenantID); err != nil {
@@ -101,7 +102,7 @@ func TestTenantResourceIsolationAndLegacyCoexistence(t *testing.T) {
 		t.Fatalf("cross-tenant identity reference = %v, want foreign key violation", err)
 	}
 
-	sharedTopic := TenantTopic{ID: legacyTopic.ID, Name: " Tenant updates "}
+	sharedTopic := Topic{ID: legacyTopic.ID, Name: " Tenant updates "}
 	for _, tenantID := range []uuid.UUID{first, second} {
 		if _, err := store.CreateTenantTopic(ctx, tenantID, sharedTopic.ID, sharedTopic.Name); err != nil {
 			t.Fatalf("create shared topic ID and name across tenants: %v", err)
@@ -115,7 +116,7 @@ func TestTenantResourceIsolationAndLegacyCoexistence(t *testing.T) {
 	}
 
 	if got, err := store.GetTopicByID(ctx, legacyTopic.ID); err != nil || *got != legacyTopic {
-		t.Fatalf("legacy topic after v2 writes = %+v, err = %v", got, err)
+		t.Fatalf("legacy topic after scoped writes = %+v, err = %v", got, err)
 	}
 }
 
@@ -145,7 +146,7 @@ func TestConcurrentTenantUserCreationRollsBackDuplicateIdentities(t *testing.T) 
 	}
 	var users, identities int
 	err := store.db.QueryRow(`
-		SELECT (SELECT count(*) FROM tenant_users WHERE tenant_id = $1),
+		SELECT (SELECT count(*) FROM users WHERE tenant_id = $1),
 		       (SELECT count(*) FROM tenant_user_identities WHERE tenant_id = $1)`, tenantID,
 	).Scan(&users, &identities)
 	if err != nil || users != 1 || identities != 1 {
@@ -198,7 +199,7 @@ func TestTenantUserCreationReplay(t *testing.T) {
 	}
 	for _, query := range []string{
 		`UPDATE tenant_user_identities SET external_id = 'new external ID' WHERE tenant_id = $1 AND user_uid = $2`,
-		`UPDATE tenant_users SET kind = 'anonymous' WHERE tenant_id = $1 AND uid = $2`,
+		`UPDATE users SET kind = 'anonymous' WHERE tenant_id = $1 AND uid = $2`,
 	} {
 		if _, err := store.db.ExecContext(ctx, query, first, user.UID); err != nil {
 			t.Fatal(err)
@@ -206,6 +207,51 @@ func TestTenantUserCreationReplay(t *testing.T) {
 	}
 	if got, err := store.CreateTenantUser(ctx, first, &identity, &requestID); err != nil || got != user {
 		t.Fatalf("replay after user changes = %+v, %v, want original %+v", got, err, user)
+	}
+}
+
+func TestTenantUserCreationReplayWhenConflictingRowDisappears(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := createTenantResourceTestTenant(t, store)
+	requestID := uuid.New()
+	identity := TenantUserIdentity{Namespace: "account", ExternalID: "account-42"}
+	user, err := store.CreateTenantUser(ctx, tenant, &identity, &requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var backendPID int
+	if err := store.db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&backendPID); err != nil {
+		t.Fatal(err)
+	}
+	name := "delete_replayed_user_" + strings.ReplaceAll(user.UID.String(), "-", "")
+	_, err = store.db.ExecContext(ctx, `CREATE FUNCTION `+name+`() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			DELETE FROM users WHERE tenant_id = '`+tenant.String()+`' AND uid = '`+user.UID.String()+`';
+			RETURN NULL;
+		END $$;
+		CREATE TRIGGER `+name+` AFTER INSERT ON users FOR EACH STATEMENT
+		WHEN (pg_backend_pid() = `+strconv.Itoa(backendPID)+`) EXECUTE FUNCTION `+name+`()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := store.db.Exec(`DROP FUNCTION ` + name + `() CASCADE`); err != nil {
+			t.Error(err)
+		}
+	})
+
+	replacement, err := store.CreateTenantUser(ctx, tenant, &identity, &requestID)
+	if err != nil || replacement.UID == uuid.Nil || replacement.UID == user.UID {
+		t.Fatalf("replay after deletion returned %+v, %v", replacement, err)
+	}
+	var identityUID uuid.UUID
+	err = store.db.QueryRowContext(ctx, `
+		SELECT user_uid FROM tenant_user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3`,
+		tenant, identity.Namespace, identity.ExternalID).Scan(&identityUID)
+	if err != nil || identityUID != replacement.UID {
+		t.Fatalf("identity after replay = %s, %v, want %s", identityUID, err, replacement.UID)
 	}
 }
 
@@ -228,7 +274,7 @@ func TestConcurrentTenantUserCreationReplaysSameRequest(t *testing.T) {
 	}
 	var userCount, identityCount int
 	err := store.db.QueryRowContext(ctx, `
-		SELECT (SELECT count(*) FROM tenant_users WHERE tenant_id = $1),
+		SELECT (SELECT count(*) FROM users WHERE tenant_id = $1),
 		       (SELECT count(*) FROM tenant_user_identities WHERE tenant_id = $1)`, tenantID,
 	).Scan(&userCount, &identityCount)
 	if err != nil || userCount != 1 || identityCount != 1 {
@@ -250,7 +296,7 @@ func TestTenantResourceCreateRejectsInvalidFields(t *testing.T) {
 			t.Fatalf("invalid tenant user create = %v, want ErrInvalidTenantResource", err)
 		}
 	}
-	for _, topic := range []TenantTopic{
+	for _, topic := range []Topic{
 		{ID: "", Name: "Updates"},
 		{ID: ".", Name: "Updates"},
 		{ID: "..", Name: "Updates"},

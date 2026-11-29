@@ -85,7 +85,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 		t.Helper()
 		var users, devices int
 		err := store.db.QueryRowContext(ctx, `
-			SELECT (SELECT count(*) FROM tenant_users WHERE tenant_id = $1),
+			SELECT (SELECT count(*) FROM users WHERE tenant_id = $1),
 			       (SELECT count(*) FROM tenant_devices WHERE tenant_id = $1)`, tenantID).Scan(&users, &devices)
 		if err != nil || users != wantUsers || devices != wantDevices {
 			t.Fatalf("tenant users = %d, devices = %d, error = %v, want %d users and %d devices", users, devices, err, wantUsers, wantDevices)

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
+	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -75,9 +77,13 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("seed legacy job and receipt: %v", err)
 	}
 
-	store, err := NewPostgresStore(dsn.String())
+	if store, err := OpenPostgresStore(dsn.String(), false); err == nil {
+		store.Close()
+		t.Fatal("starting the server upgraded an existing schema")
+	}
+	store, err := OpenPostgresStore(dsn.String(), true)
 	if err != nil {
-		t.Fatalf("upgrade legacy database at startup: %v", err)
+		t.Fatalf("upgrade legacy database offline: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
@@ -142,5 +148,22 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		SELECT count(*) FROM delivery_receipts WHERE job_id = 'legacy-job'
 	`).Scan(&receiptCount); err != nil || receiptCount != 2 {
 		t.Fatalf("receipt count after retry = %d, error = %v", receiptCount, err)
+	}
+}
+
+func TestPostgresRefusesUnversionedData(t *testing.T) {
+	_, db := newTenantMigrationFixture(t)
+	t.Chdir("../..")
+	if _, err := db.Exec("CREATE TABLE users (id text); INSERT INTO users VALUES ('retained')"); err != nil {
+		t.Fatal(err)
+	}
+	for _, upgrade := range []bool{false, true} {
+		if err := prepareSchema(db, upgrade); err == nil || !strings.Contains(err.Error(), "without a migration version") {
+			t.Fatalf("prepareSchema(upgrade=%t) = %v", upgrade, err)
+		}
+	}
+	var intact bool
+	if err := db.QueryRow("SELECT id = 'retained' AND to_regclass('topics') IS NULL FROM users").Scan(&intact); err != nil || !intact {
+		t.Fatalf("unversioned data preserved = %t, err = %v", intact, err)
 	}
 }

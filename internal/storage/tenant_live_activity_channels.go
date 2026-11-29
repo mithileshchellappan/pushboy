@@ -31,7 +31,7 @@ type TenantLAChannel struct {
 
 const tenantLAChannelColumns = `topic_id, provider_config_id, provisioning_id, COALESCE(channel_id, ''), state, created_at, deletion_attempt`
 const selectTenantLAChannel = `SELECT ` + tenantLAChannelColumns + `
-	FROM tenant_live_activity_channels WHERE tenant_id = $1 AND activity_id = $2`
+	FROM live_activity_channels WHERE tenant_id = $1 AND activity_id = $2`
 
 func scanTenantLAChannel(row *sql.Row, activityID string) (TenantLAChannel, error) {
 	ch := TenantLAChannel{ActivityID: activityID}
@@ -62,19 +62,33 @@ func (s *PostgresStore) MatchTenantLAChannel(ctx context.Context, tenantID uuid.
 	return existing, nil
 }
 
+func (s *PostgresStore) CheckTenantLAChannelTarget(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel) error {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM topics t JOIN provider_configs pc ON pc.tenant_id = t.tenant_id
+			WHERE t.tenant_id = $1 AND t.id = $2 AND pc.id = $3 AND pc.provider = 'apns'
+		)`, tenantID, ch.TopicID, ch.ProviderConfigID).Scan(&found)
+	if err == nil && !found {
+		return Errors.NotFound
+	}
+	return err
+}
+
 func (s *PostgresStore) ReserveTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, credentialVersion int64) (TenantLAChannel, bool, error) {
 	provisioningID, err := uuid.NewRandom()
 	if err != nil {
 		return TenantLAChannel{}, false, err
 	}
 	reserved, err := scanTenantLAChannel(s.db.QueryRowContext(ctx, `
-		INSERT INTO tenant_live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, provisioning_id, state)
+		INSERT INTO live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, provisioning_id, state)
 		SELECT $1, $2, topic.id, pc.id, $5, 'provisioning'
-		FROM tenant_topics topic
+		FROM topics topic
 		JOIN provider_configs pc ON pc.tenant_id = topic.tenant_id
 		JOIN tenants t ON t.id = pc.tenant_id
 		WHERE topic.tenant_id = $1 AND topic.id = $3 AND pc.id = $4 AND pc.provider = 'apns'
 		  AND pc.credential_version = $6 AND pc.enabled AND NOT pc.authorization_failed AND t.disabled_at IS NULL
+		FOR KEY SHARE OF topic
 		ON CONFLICT (tenant_id, activity_id) DO NOTHING
 		RETURNING `+tenantLAChannelColumns,
 		tenantID, ch.ActivityID, ch.TopicID, ch.ProviderConfigID, provisioningID, credentialVersion,
@@ -89,7 +103,7 @@ func (s *PostgresStore) ReserveTenantLAChannel(ctx context.Context, tenantID uui
 	if !errors.Is(err, Errors.NotFound) {
 		return existing, false, err
 	}
-	if _, err := s.GetTenantTopic(ctx, tenantID, ch.TopicID); err != nil {
+	if err := s.CheckTenantLAChannelTarget(ctx, tenantID, ch); err != nil {
 		return TenantLAChannel{}, false, err
 	}
 	return TenantLAChannel{}, false, ErrProviderRouteUnavailable
@@ -97,7 +111,7 @@ func (s *PostgresStore) ReserveTenantLAChannel(ctx context.Context, tenantID uui
 
 func (s *PostgresStore) RecordTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, channelID string, state TenantLAChannelState) (TenantLAChannel, error) {
 	return scanTenantLAChannel(s.db.QueryRowContext(ctx, `
-		UPDATE tenant_live_activity_channels SET state = $5, channel_id = NULLIF($4, '')
+		UPDATE live_activity_channels SET state = $5, channel_id = NULLIF($4, '')
 		WHERE tenant_id = $1 AND activity_id = $2 AND provisioning_id = $3
 		  AND (state = 'provisioning' OR (state = $5 AND channel_id IS NOT DISTINCT FROM NULLIF($4, '')))
 		RETURNING `+tenantLAChannelColumns, tenantID, ch.ActivityID, ch.ProvisioningID, channelID, state,
@@ -112,7 +126,7 @@ func (s *PostgresStore) AdmitTenantLAChannelOperation(ctx context.Context, tenan
 	var admitted bool
 	err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS (
-			SELECT 1 FROM tenant_live_activity_channels ch
+			SELECT 1 FROM live_activity_channels ch
 			JOIN provider_configs pc ON pc.tenant_id = ch.tenant_id AND pc.id = ch.provider_config_id
 			JOIN tenants t ON t.id = pc.tenant_id
 			WHERE ch.tenant_id = $1 AND ch.activity_id = $2 AND ch.provisioning_id = $3
@@ -128,7 +142,7 @@ func (s *PostgresStore) AdmitTenantLAChannelOperation(ctx context.Context, tenan
 
 func (s *PostgresStore) BeginTenantLAChannelDeletion(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, version int64) (TenantLAChannel, error) {
 	deleting, err := scanTenantLAChannel(s.db.QueryRowContext(ctx, `
-		UPDATE tenant_live_activity_channels ch
+		UPDATE live_activity_channels ch
 		SET state = 'deleting', deletion_attempt = deletion_attempt + 1
 		WHERE ch.tenant_id = $1 AND ch.activity_id = $2 AND ch.provisioning_id = $3 AND ch.channel_id = $4
 		  AND ch.state = $5 AND ch.state IN ('active', 'deleting') AND ch.deletion_attempt = $6
@@ -154,7 +168,7 @@ func (s *PostgresStore) BeginTenantLAChannelDeletion(ctx context.Context, tenant
 
 func (s *PostgresStore) RestoreTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel) error {
 	_, err := s.db.ExecContext(ctx, `
-		UPDATE tenant_live_activity_channels SET state = 'active'
+		UPDATE live_activity_channels SET state = 'active'
 		WHERE tenant_id = $1 AND activity_id = $2 AND provisioning_id = $3 AND channel_id = $4
 		  AND state = 'deleting' AND deletion_attempt = $5`,
 		tenantID, ch.ActivityID, ch.ProvisioningID, ch.ChannelID, ch.DeletionAttempt,
@@ -168,7 +182,7 @@ func (s *PostgresStore) RemoveTenantLAChannel(ctx context.Context, tenantID uuid
 
 func (s *PostgresStore) removeTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, state TenantLAChannelState) error {
 	_, err := s.db.ExecContext(ctx, `
-		DELETE FROM tenant_live_activity_channels
+		DELETE FROM live_activity_channels
 		WHERE tenant_id = $1 AND activity_id = $2 AND provisioning_id = $3 AND state = $4
 		  AND channel_id IS NOT DISTINCT FROM NULLIF($5, '')`,
 		tenantID, ch.ActivityID, ch.ProvisioningID, state, ch.ChannelID,

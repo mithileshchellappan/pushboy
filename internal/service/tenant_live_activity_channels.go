@@ -33,6 +33,9 @@ func (s *TenantLAChannels) Provision(ctx context.Context, tenantID uuid.UUID, re
 	ref := model.ProviderRef{TenantID: tenantID, RouteID: requested.ProviderConfigID}
 	client, err := s.routes.Resolve(ctx, ref)
 	if err != nil {
+		if targetErr := s.store.CheckTenantLAChannelTarget(ctx, tenantID, requested); targetErr != nil {
+			return storage.TenantLAChannel{}, false, targetErr
+		}
 		return storage.TenantLAChannel{}, false, err
 	}
 	channel, reserved, err := s.store.ReserveTenantLAChannel(ctx, tenantID, requested, client.CredentialVersion())

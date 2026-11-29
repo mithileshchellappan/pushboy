@@ -1,408 +1,178 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"database/sql"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"runtime"
+	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/mithileshchellappan/pushboy/internal/model"
-	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/config"
+	"github.com/mithileshchellappan/pushboy/internal/dispatch"
 	"github.com/mithileshchellappan/pushboy/internal/service"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
-	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
-func TestPreprovisionedLAChannelAcceptsUpdatesWithoutStartTokens(t *testing.T) {
-	databaseURL := os.Getenv("PUSHBOY_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("set PUSHBOY_TEST_DATABASE_URL to run PostgreSQL integration tests")
-	}
-	store := openLAChannelTestStores(t, databaseURL)[0]
-	db, err := sql.Open("postgres", databaseURL)
+func TestTenantLiveActivityChannelHTTP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := openTenantUserSendTestStore(t, ctx)
+	providers, err := storage.NewTenantProviderStore(store, "test-key", `{"test-key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	topicID, activityID, channelID := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	if err := store.CreateTopic(context.Background(), &storage.Topic{ID: topicID, Name: topicID}); err != nil {
+	signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if _, err := db.Exec(`DELETE FROM live_activity_channels WHERE activity_id = $1`, activityID); err != nil {
-			t.Errorf("delete channel: %v", err)
-		}
-		if err := store.DeleteTopic(context.Background(), topicID); err != nil {
-			t.Errorf("delete topic: %v", err)
-		}
-	})
-	if _, _, err := store.EnsureLAChannel(context.Background(), activityID, topicID, func(context.Context) (string, error) {
-		return channelID, nil
-	}); err != nil {
+	keyBytes, err := x509.MarshalECPrivateKey(signingKey)
+	if err != nil {
 		t.Fatal(err)
 	}
-	laPipeline := &serverLAJobPipeline{t: t}
-	router := testRouter(t, store, &serverJobPipeline{t: t}, laPipeline)
-	for _, action := range []string{"start", "update"} {
-		body := fmt.Sprintf(`{"action":%q,"activityId":%q,"payload":{"lap":1}}`, action, activityID)
-		if action == "start" {
-			body = fmt.Sprintf(`{"action":"start","activityId":%q,"activityType":"RaceAttributes","topicId":%q,"payload":{"lap":1}}`, activityID, topicID)
-		}
-		request := httptest.NewRequest(http.MethodPost, "/v1/live-activity/jobs", strings.NewReader(body))
-		recorder := httptest.NewRecorder()
-		router.ServeHTTP(recorder, request)
-		if recorder.Code != http.StatusAccepted {
-			t.Fatalf("%s status = %d; body: %s", action, recorder.Code, recorder.Body.String())
-		}
-		if action == "start" {
-			if err := store.CompleteLADispatchEnqueue(context.Background(), laPipeline.submitted[0].DispatchID, 0); err != nil {
-				t.Fatal(err)
-			}
-			job, err := store.GetLAJobByActivityID(context.Background(), activityID)
-			if err != nil || job.Status != model.LiveActivityJobStatusActive || job.ClosedAt != nil {
-				t.Fatalf("channel-backed job = %+v, %v; want ACTIVE", job, err)
-			}
-			var status string
-			if err := db.QueryRow(`SELECT status FROM live_activity_dispatches WHERE id = $1`, laPipeline.submitted[0].DispatchID).Scan(&status); err != nil || status != "COMPLETED" {
-				t.Fatalf("empty remote-start dispatch = %q, %v; want COMPLETED", status, err)
-			}
-		}
-	}
-	var tasks []model.LASendTask
-	if err := workers.FanoutLATokens(context.Background(), store, laPipeline.submitted[1], 10, func(_ context.Context, task model.LASendTask) error {
-		tasks = append(tasks, task)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(tasks) != 1 || tasks[0].ChannelID != channelID || tasks[0].Target.TokenID != "" {
-		t.Fatalf("manual activity update tasks = %+v; want one channel target", tasks)
-	}
-}
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
 
-func TestLAStartHTTPRejectsChangedOwnerAndTerminalID(t *testing.T) {
-	databaseURL := os.Getenv("PUSHBOY_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("set PUSHBOY_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	type tenantFixture struct {
+		id, route uuid.UUID
+		key       string
 	}
-	store := openLAChannelTestStores(t, databaseURL)[0]
-	users := []string{uuid.NewString(), uuid.NewString()}
-	for _, id := range users {
-		if _, err := store.CreateUser(context.Background(), &storage.User{ID: id}); err != nil {
+	bootstrap := func(name, bundle string) tenantFixture {
+		t.Helper()
+		var f tenantFixture
+		if err := store.BootstrapTenant(ctx, name, func(tenant storage.Tenant, key string) error {
+			f.id, f.key = tenant.ID, key
+			return nil
+		}); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = store.DeleteUser(context.Background(), id) })
-	}
-	laPipeline := &serverLAJobPipeline{t: t}
-	router := testRouter(t, store, &serverJobPipeline{t: t}, laPipeline)
-	activityID := uuid.NewString()
-	for _, test := range []struct {
-		name     string
-		activity string
-		user     string
-		want     int
-	}{
-		{name: "first start", activity: activityID, user: users[0], want: http.StatusAccepted},
-		{name: "different owner", activity: activityID, user: users[1], want: http.StatusConflict},
-		{name: "terminal retry", activity: activityID, user: users[0], want: http.StatusConflict},
-		{name: "new activity after failure", activity: uuid.NewString(), user: users[0], want: http.StatusAccepted},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if test.name == "terminal retry" {
-				if err := store.CompleteLADispatchEnqueue(context.Background(), laPipeline.submitted[0].DispatchID, 0); err != nil {
-					t.Fatal(err)
-				}
-			}
-			request := httptest.NewRequest(http.MethodPost, "/v1/live-activity/jobs", strings.NewReader(fmt.Sprintf(
-				`{"action":"start","activityId":%q,"activityType":"RaceAttributes","userId":%q,"payload":{"lap":1}}`, test.activity, test.user,
-			)))
-			recorder := httptest.NewRecorder()
-			router.ServeHTTP(recorder, request)
-			if recorder.Code != test.want {
-				t.Errorf("status = %d, want %d; body: %s", recorder.Code, test.want, recorder.Body.String())
-			}
+		if _, err := store.CreateTenantTopic(ctx, f.id, "race", "Race"); err != nil {
+			t.Fatal(err)
+		}
+		credentials, err := json.Marshal(storage.APNsCredentials{
+			KeyID: "AAAA000001", TeamID: "Z1Y2X3W4V5", PrivateKey: privateKey,
 		})
-	}
-	if len(laPipeline.submitted) != 2 {
-		t.Fatalf("LA submissions = %d, want first and replacement activity only", len(laPipeline.submitted))
-	}
-}
-
-func TestConcurrentLazyLAStartsAcrossInstances(t *testing.T) {
-	databaseURL := os.Getenv("PUSHBOY_TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("set PUSHBOY_TEST_DATABASE_URL to run PostgreSQL integration tests")
-	}
-
-	stores := openLAChannelTestStores(t, databaseURL)
-	db, err := sql.Open("postgres", databaseURL)
-	if err != nil {
-		t.Fatalf("open inspection database: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	topicID := "topic-" + uuid.NewString()
-	activityID := "activity-" + uuid.NewString()
-	if err := stores[0].CreateTopic(context.Background(), &storage.Topic{
-		ID: topicID, Name: topicID,
-	}); err != nil {
-		t.Fatalf("create topic: %v", err)
-	}
-	t.Cleanup(func() {
-		if _, err := db.ExecContext(
-			context.Background(),
-			`DELETE FROM live_activity_dispatches
-			 WHERE live_activity_job_id IN (
-				SELECT id FROM live_activity_jobs WHERE activity_id = $1
-			 )`,
-			activityID,
-		); err != nil {
-			t.Errorf("delete dispatches: %v", err)
-		}
-		if _, err := db.ExecContext(
-			context.Background(),
-			`DELETE FROM live_activity_jobs WHERE activity_id = $1`,
-			activityID,
-		); err != nil {
-			t.Errorf("delete job: %v", err)
-		}
-		if _, err := db.ExecContext(
-			context.Background(),
-			`DELETE FROM live_activity_channels WHERE activity_id = $1`,
-			activityID,
-		); err != nil {
-			t.Errorf("delete channel: %v", err)
-		}
-		if _, err := db.ExecContext(
-			context.Background(),
-			`DELETE FROM topics WHERE id = $1`,
-			topicID,
-		); err != nil {
-			t.Errorf("delete topic: %v", err)
-		}
-	})
-
-	provider := &countingHTTPChannelProvider{
-		channelID: "channel-" + uuid.NewString(),
-		delay:     25 * time.Millisecond,
-	}
-	laPipeline := &recordingHTTPChannelPipeline{}
-	routers := make([]http.Handler, len(stores))
-	for index, store := range stores {
-		routers[index] = New(
-			service.NewPushBoyService(store, "", provider),
-			pipeline.NewMemoryPipeline[model.JobItem](1),
-			laPipeline,
-			nil,
-		).setupRouter()
-	}
-
-	type response struct {
-		status int
-		body   []byte
-	}
-	const requestCount = 32
-	responses := make([]response, requestCount)
-	start := make(chan struct{})
-	var requests sync.WaitGroup
-	requests.Add(requestCount)
-	for index := range responses {
-		go func(index int) {
-			defer requests.Done()
-			request := httptest.NewRequest(
-				http.MethodPost,
-				"/v1/live-activity/jobs",
-				bytes.NewBufferString(fmt.Sprintf(
-					`{"action":"start","activityId":%q,"activityType":"RaceAttributes","topicId":%q,"payload":{"lap":1}}`,
-					activityID,
-					topicID,
-				)),
-			)
-			recorder := httptest.NewRecorder()
-			<-start
-			routers[index%len(routers)].ServeHTTP(recorder, request)
-			responses[index] = response{
-				status: recorder.Code,
-				body:   append([]byte(nil), recorder.Body.Bytes()...),
-			}
-		}(index)
-	}
-	close(start)
-	requests.Wait()
-
-	var (
-		started        int
-		alreadyStarted int
-		dispatchID     string
-	)
-	for index, result := range responses {
-		var body struct {
-			ActivityID string `json:"activityId"`
-			Status     string `json:"status"`
-			DispatchID string `json:"dispatchId"`
-		}
-		if err := json.Unmarshal(result.body, &body); err != nil {
-			t.Fatalf("decode response %d: %v", index, err)
-		}
-		if body.ActivityID != activityID {
-			t.Fatalf("response %d activity ID = %q, want %q", index, body.ActivityID, activityID)
-		}
-		switch {
-		case result.status == http.StatusAccepted && body.Status == "started":
-			started++
-			dispatchID = body.DispatchID
-		case result.status == http.StatusOK && body.Status == "already_started":
-			alreadyStarted++
-		default:
-			t.Fatalf(
-				"response %d status = %d, job status = %q, body = %s",
-				index,
-				result.status,
-				body.Status,
-				result.body,
-			)
-		}
-	}
-
-	if started != 1 || alreadyStarted != requestCount-1 || dispatchID == "" {
-		t.Fatalf(
-			"responses = %d started, %d already_started, dispatch ID %q",
-			started,
-			alreadyStarted,
-			dispatchID,
-		)
-	}
-	if calls := provider.calls.Load(); calls != 1 {
-		t.Fatalf("APNs create calls = %d, want 1", calls)
-	}
-
-	items := laPipeline.snapshot()
-	if len(items) != 1 {
-		t.Fatalf("LA pipeline submissions = %d, want 1", len(items))
-	}
-	if item := items[0]; item.ActivityID != activityID ||
-		item.TopicID != topicID ||
-		item.ChannelID != provider.channelID ||
-		item.DispatchID != dispatchID {
-		t.Fatalf("LA pipeline item = %+v", item)
-	}
-
-	stored, err := stores[1].GetLAChannelByActivityID(context.Background(), activityID)
-	if err != nil ||
-		stored.TopicID != topicID ||
-		stored.ChannelID != provider.channelID {
-		t.Fatalf("stored mapping = %+v, err = %v", stored, err)
-	}
-	var jobs, dispatches int
-	if err := db.QueryRowContext(
-		context.Background(),
-		`SELECT COUNT(DISTINCT jobs.id), COUNT(dispatches.id)
-		 FROM live_activity_jobs jobs
-		 LEFT JOIN live_activity_dispatches dispatches
-		   ON dispatches.live_activity_job_id = jobs.id
-		 WHERE jobs.activity_id = $1`,
-		activityID,
-	).Scan(&jobs, &dispatches); err != nil {
-		t.Fatalf("count stored start rows: %v", err)
-	}
-	if jobs != 1 || dispatches != 1 {
-		t.Fatalf("stored rows = %d jobs, %d dispatches; want 1, 1", jobs, dispatches)
-	}
-}
-
-func openLAChannelTestStores(t *testing.T, databaseURL string) []*storage.PostgresStore {
-	t.Helper()
-
-	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("resolve test filename")
-	}
-	previousDirectory, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("get working directory: %v", err)
-	}
-	repositoryRoot := filepath.Clean(filepath.Join(filepath.Dir(filename), "..", ".."))
-	if err := os.Chdir(repositoryRoot); err != nil {
-		t.Fatalf("change to repository root: %v", err)
-	}
-	defer func() {
-		if err := os.Chdir(previousDirectory); err != nil {
-			t.Fatalf("restore working directory: %v", err)
-		}
-	}()
-
-	stores := make([]*storage.PostgresStore, 2)
-	for index := range stores {
-		store, err := storage.NewPostgresStore(databaseURL)
 		if err != nil {
-			t.Fatalf("create store %d: %v", index, err)
+			t.Fatal(err)
 		}
-		stores[index] = store
-	}
-	t.Cleanup(func() {
-		for _, store := range stores {
-			store.Close()
+		route, err := providers.Create(ctx, f.id, storage.TenantProviderNamespace{
+			Provider: "apns", Environment: "production", ApplicationID: bundle,
+		}, true, credentials)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
-	return stores
-}
+		f.route = route.ID
+		return f
+	}
+	const appA = "com.example.RaceA"
+	const appB = "com.example.RaceB"
+	a, b := bootstrap("Channel A", appA), bootstrap("Channel B", appB)
 
-type countingHTTPChannelProvider struct {
-	channelID string
-	delay     time.Duration
-	calls     atomic.Int32
-}
+	var calls atomic.Int32
+	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/1/apps/"+appA+"/channels":
+			w.Header().Set("apns-channel-id", "channel-a")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPost && r.URL.Path == "/1/apps/"+appB+"/channels":
+			w.Header().Set("apns-channel-id", "channel-b")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodDelete && r.URL.Path == "/1/apps/"+appB+"/channels" &&
+			r.Header.Get("apns-channel-id") == "channel-b":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected local APNs request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(apns.Close)
+	channelService := service.NewTenantLAChannels(store, dispatch.NewTenantChannelRouter(providers, &config.Config{
+		APNSEndpoint: apns.URL, LAAPNSClientPool: 1, LAAPNSMaxConcurrent: 1,
+	}))
+	router := New(store, nil, channelService).setupRouter()
+	request := func(method, path, key, body string, want int) string {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, res.Code, want, res.Body)
+		}
+		return res.Body.String()
+	}
+	assertChannel := func(raw string, activityID, channelID string, route uuid.UUID, state storage.TenantLAChannelState) storage.TenantLAChannel {
+		t.Helper()
+		var got storage.TenantLAChannel
+		if err := json.Unmarshal([]byte(raw), &got); err != nil || got.ActivityID != activityID ||
+			got.TopicID != "race" || got.ProviderConfigID != route || got.ProvisioningID == uuid.Nil ||
+			got.State != state || got.ChannelID != channelID || got.CreatedAt.IsZero() {
+			t.Fatalf("channel response = %s, err = %v", raw, err)
+		}
+		return got
+	}
+	const pathPrefix = "/v1/live-activity/channels/"
+	const activity = "race/%week"
+	path := pathPrefix + url.PathEscape(activity)
+	body := func(route uuid.UUID, public bool) string {
+		return fmt.Sprintf(`{"topicId":"race","providerConfigId":%q,"public":%t}`, route, public)
+	}
 
-type recordingHTTPChannelPipeline struct {
-	mu    sync.Mutex
-	items []model.LAJobItem
-}
+	request(http.MethodPut, path, a.key, body(a.route, false), http.StatusBadRequest)
+	request(http.MethodPut, path, b.key, body(a.route, true), http.StatusNotFound)
+	first := assertChannel(request(http.MethodPut, path, a.key, body(a.route, true), http.StatusCreated),
+		activity, "channel-a", a.route, storage.TenantLAChannelActive)
+	replay := assertChannel(request(http.MethodPut, path, a.key, body(a.route, true), http.StatusOK),
+		activity, "channel-a", a.route, storage.TenantLAChannelActive)
+	if replay.ProvisioningID != first.ProvisioningID || !replay.CreatedAt.Equal(first.CreatedAt) || calls.Load() != 1 {
+		t.Fatalf("replayed provision changed metadata or contacted APNs: first=%+v replay=%+v calls=%d", first, replay, calls.Load())
+	}
+	request(http.MethodGet, path, b.key, "", http.StatusNotFound)
+	request(http.MethodDelete, path, b.key, "", http.StatusNotFound)
+	assertChannel(request(http.MethodPut, path, b.key, body(b.route, true), http.StatusCreated),
+		activity, "channel-b", b.route, storage.TenantLAChannelActive)
 
-func (p *recordingHTTPChannelPipeline) Submit(_ context.Context, item model.LAJobItem) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.items = append(p.items, item)
-	return nil
-}
-
-func (*recordingHTTPChannelPipeline) Receive(context.Context) (pipeline.Delivery[model.LAJobItem], error) {
-	return nil, pipeline.ErrClosed
-}
-
-func (*recordingHTTPChannelPipeline) Close(context.Context) error {
-	return nil
-}
-
-func (p *recordingHTTPChannelPipeline) snapshot() []model.LAJobItem {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]model.LAJobItem(nil), p.items...)
-}
-
-func (p *countingHTTPChannelProvider) CreateLiveActivityChannel(ctx context.Context) (string, error) {
-	p.calls.Add(1)
-	timer := time.NewTimer(p.delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-timer.C:
-		return p.channelID, nil
+	pending, _, err := store.ReserveTenantLAChannel(ctx, a.id, storage.TenantLAChannel{
+		ActivityID: "uncertain", TopicID: "race", ProviderConfigID: a.route,
+	}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordTenantLAChannel(ctx, a.id, pending, "unconfirmed-channel", storage.TenantLAChannelAmbiguous); err != nil {
+		t.Fatal(err)
+	}
+	ambiguousPath := pathPrefix + pending.ActivityID
+	assertChannel(request(http.MethodGet, ambiguousPath, a.key, "", http.StatusOK),
+		pending.ActivityID, "", a.route, storage.TenantLAChannelAmbiguous)
+	assertChannel(request(http.MethodPut, ambiguousPath, a.key, body(a.route, true), http.StatusOK),
+		pending.ActivityID, "", a.route, storage.TenantLAChannelAmbiguous)
+	request(http.MethodDelete, ambiguousPath, a.key, "", http.StatusConflict)
+	request(http.MethodDelete, path, b.key, "", http.StatusNoContent)
+	request(http.MethodGet, path, b.key, "", http.StatusNotFound)
+	assertChannel(request(http.MethodGet, path, a.key, "", http.StatusOK),
+		activity, "channel-a", a.route, storage.TenantLAChannelActive)
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("APNs calls = %d, want two provisions and one deletion", got)
 	}
 }
 
-func (*countingHTTPChannelProvider) DeleteLiveActivityChannel(context.Context, string) error {
-	return nil
+func openServerTestStore(t *testing.T, databaseURL string) *storage.PostgresStore {
+	t.Helper()
+	t.Chdir("../..")
+	store, err := storage.OpenPostgresStore(databaseURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
 }

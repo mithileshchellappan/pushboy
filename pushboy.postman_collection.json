@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "pushboy-api-collection",
 		"name": "Pushboy API",
-		"description": "Push notification service API for topic-based and user-focused notifications.\n\nFeatures:\n- Unified notification payload that works across APNs (iOS) and FCM (Android)\n- Rich notifications: images, sounds, badges, custom data\n- Silent/background notifications for app-side data sync\n- Scalable async pipeline with parallel senders\n- Notification grouping, collapsing, and priority controls",
+		"description": "Tenant-scoped user and topic management, direct notification sends, push registration metadata, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -14,17 +14,12 @@
 		{"key": "tenantServerKey", "value": "", "type": "string"},
 		{"key": "tenantUserUID", "value": "", "type": "string"},
 		{
-			"key": "userID",
-			"value": "550e8400-e29b-41d4-a716-446655440000",
-			"type": "string"
-		},
-		{
 			"key": "topicID",
-			"value": "topic:announcements",
+			"value": "announcements",
 			"type": "string"
 		},
 		{
-			"key": "tokenID",
+			"key": "registrationID",
 			"value": "",
 			"type": "string"
 		},
@@ -45,6 +40,36 @@
 		},
 		{
 			"key": "cursor",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "topicName",
+			"value": "Announcements",
+			"type": "string"
+		},
+		{
+			"key": "ownershipVersion",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "registrationVersion",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "activityID",
+			"value": "public-event-1",
+			"type": "string"
+		},
+		{
+			"key": "providerConfigID",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "receiptCursor",
 			"value": "",
 			"type": "string"
 		}
@@ -70,13 +95,15 @@
 			]
 		},
 		{
-			"name": "Users",
+			"name": "Tenant Users",
+			"description": "Set tenantServerKey to a backend key for this tenant. Copy the uid returned by creation into tenantUserUID to use the other user requests.",
 			"item": [
 				{
-					"name": "Create User",
+					"name": "Create Identified User",
 					"request": {
 						"method": "POST",
 						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
 							{
 								"key": "Content-Type",
 								"value": "application/json"
@@ -84,22 +111,23 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n    \"id\": \"550e8400-e29b-41d4-a716-446655440000\"\n}"
+							"raw": "{\n    \"identity\": {\n        \"namespace\": \"account\",\n        \"externalId\": \"abc\"\n    },\n    \"requestId\": \"32a9bc2e-22fa-4a69-9a67-a3a198984ccb\"\n}"
 						},
 						"url": {
 							"raw": "{{baseUrl}}/v1/users",
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "users"]
 						},
-						"description": "Create a new user with an optional ID. If no ID is provided, a UUID will be auto-generated."
+						"description": "Requires users:write scope. Returns the Pushboy-generated uid and kind. Repeating the same identity and requestId in the same tenant returns HTTP 201 with the original UID. Using the requestId with a different valid identity or user kind returns HTTP 409. Use a nonzero lowercase hyphenated UUID, or omit requestId or set it to null to create without replay."
 					},
 					"response": []
 				},
 				{
-					"name": "Create User (auto-generate ID)",
+					"name": "Create Anonymous User",
 					"request": {
 						"method": "POST",
 						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
 							{
 								"key": "Content-Type",
 								"value": "application/json"
@@ -114,15 +142,17 @@
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "users"]
 						},
-						"description": "Create a new user with an auto-generated UUID."
+						"description": "Requires users:write scope. Creates an anonymous tenant user and returns its Pushboy-generated uid and kind. Include a unique requestId to make repeated submissions return the same user within this tenant."
 					},
 					"response": []
 				},
 				{
-					"name": "List Users",
+					"name": "List Tenant Users",
 					"request": {
 						"method": "GET",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
 							"raw": "{{baseUrl}}/v1/users?limit={{limit}}",
 							"host": ["{{baseUrl}}"],
@@ -139,137 +169,87 @@
 								}
 							]
 						},
-						"description": "List users with keyset pagination. Responses use {\"items\": [], \"next_cursor\": \"\", \"has_more\": false}."
+						"description": "Requires read scope. Lists this tenant's users newest first. Responses use {\"items\": [], \"next_cursor\": \"\", \"has_more\": false}. When has_more is true, set cursor to next_cursor and enable the cursor parameter."
 					},
 					"response": []
 				},
 				{
-					"name": "Get User",
+					"name": "Get Tenant User",
 					"request": {
 						"method": "GET",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}",
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}"]
+							"path": ["v1", "users", "{{tenantUserUID}}"]
 						},
-						"description": "Get a user by ID"
+						"description": "Requires read scope. Fetches a tenant user by its Pushboy UID and returns its uid and kind."
 					},
 					"response": []
 				},
 				{
-					"name": "Delete User",
+					"name": "Delete Tenant User",
 					"request": {
 						"method": "DELETE",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}",
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}"]
+							"path": ["v1", "users", "{{tenantUserUID}}"]
 						},
-						"description": "Delete a user (cascades to tokens and subscriptions)"
+						"description": "Requires users:write scope. Cleans up unused tenant users and releases their creation request IDs. Returns HTTP 204 on deletion or HTTP 409 if retained installations or notification job history still reference the user."
 					},
 					"response": []
 				}
 			]
 		},
 		{
-			"name": "Tokens",
+			"name": "Push Registrations",
+			"description": "Use tenantUserUID from the user API. Copy id, ownershipVersion and registrationVersion from the same list item into registrationID, ownershipVersion and registrationVersion before invalidation.",
 			"item": [
 				{
-					"name": "Register Token (with user ID)",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"id\": \"550e8400-e29b-41d4-a716-446655440000\",\n    \"platform\": \"apns\",\n    \"token\": \"device_token_ios_123\"\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/v1/users/tokens",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "tokens"]
-						},
-						"description": "Register a device token. Creates the user if they don't exist. If user exists, adds the token as a new device."
-					},
-					"response": []
-				},
-				{
-					"name": "Register Token (auto-generate user ID)",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"platform\": \"fcm\",\n    \"token\": \"device_token_android_456\"\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/v1/users/tokens",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "tokens"]
-						},
-						"description": "Register a device token with auto-generated user ID. Returns the new user and token."
-					},
-					"response": []
-				},
-				{
-					"name": "Register Additional Device",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"id\": \"550e8400-e29b-41d4-a716-446655440000\",\n    \"platform\": \"fcm\",\n    \"token\": \"second_device_token_789\"\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/v1/users/tokens",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "tokens"]
-						},
-						"description": "Register another device for an existing user (same user ID, different token)"
-					},
-					"response": []
-				},
-				{
-					"name": "Get User Tokens",
+					"name": "List Active Push Registrations",
 					"request": {
 						"method": "GET",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}/tokens",
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/tokens",
 							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}", "tokens"]
+							"path": ["v1", "users", "{{tenantUserUID}}", "tokens"]
 						},
-						"description": "Get all tokens registered for a user"
+						"description": "Requires read scope. Returns metadata for active registrations on installations this user currently owns."
 					},
 					"response": []
 				},
 				{
-					"name": "Delete Token",
+					"name": "Invalidate Push Registration",
 					"request": {
 						"method": "DELETE",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}/tokens/{{tokenID}}",
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/tokens/{{registrationID}}?ownershipVersion={{ownershipVersion}}&registrationVersion={{registrationVersion}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}", "tokens", "{{tokenID}}"]
+							"path": ["v1", "users", "{{tenantUserUID}}", "tokens", "{{registrationID}}"],
+							"query": [
+								{
+									"key": "ownershipVersion",
+									"value": "{{ownershipVersion}}"
+								},
+								{
+									"key": "registrationVersion",
+									"value": "{{registrationVersion}}"
+								}
+							]
 						},
-						"description": "Delete a specific token"
+						"description": "Requires devices:write scope. Returns HTTP 204 on invalidation or HTTP 409 if the ownership or registration version changed."
 					},
 					"response": []
 				}
@@ -283,6 +263,7 @@
 					"request": {
 						"method": "POST",
 						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
 							{
 								"key": "Content-Type",
 								"value": "application/json"
@@ -290,14 +271,14 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n    \"id\": \"topic:announcements\",\n    \"name\": \"announcements\"\n}"
+							"raw": "{\n    \"id\": \"{{topicID}}\",\n    \"name\": \"{{topicName}}\"\n}"
 						},
 						"url": {
 							"raw": "{{baseUrl}}/v1/topics",
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "topics"]
 						},
-						"description": "Create a new topic"
+						"description": "Requires topics:write scope. Creates a topic in this tenant."
 					},
 					"response": []
 				},
@@ -305,13 +286,15 @@
 					"name": "List Topics",
 					"request": {
 						"method": "GET",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
 							"raw": "{{baseUrl}}/v1/topics",
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "topics"]
 						},
-						"description": "List all topics"
+						"description": "Requires read scope. Lists topics in this tenant."
 					},
 					"response": []
 				},
@@ -319,13 +302,15 @@
 					"name": "Get Topic by ID",
 					"request": {
 						"method": "GET",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
 							"raw": "{{baseUrl}}/v1/topics/{{topicID}}",
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "topics", "{{topicID}}"]
 						},
-						"description": "Get a topic by ID"
+						"description": "Requires read scope. Fetches this tenant’s topic by topicID."
 					},
 					"response": []
 				},
@@ -333,89 +318,20 @@
 					"name": "Delete Topic",
 					"request": {
 						"method": "DELETE",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
 							"raw": "{{baseUrl}}/v1/topics/{{topicID}}",
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "topics", "{{topicID}}"]
 						},
-						"description": "Delete a topic"
+						"description": "Requires topics:write scope. Deletes an unused topic. A retained reference returns HTTP 409."
 					},
 					"response": []
 				}
-			]
-		},
-		{
-			"name": "Subscriptions",
-			"item": [
-				{
-					"name": "Subscribe User to Topic",
-					"request": {
-						"method": "POST",
-						"header": [],
-						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}/subscriptions/{{topicID}}",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}", "subscriptions", "{{topicID}}"]
-						},
-						"description": "Subscribe a user to a topic"
-					},
-					"response": []
-				},
-				{
-					"name": "Unsubscribe User from Topic",
-					"request": {
-						"method": "DELETE",
-						"header": [],
-						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}/subscriptions/{{topicID}}",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}", "subscriptions", "{{topicID}}"]
-						},
-						"description": "Unsubscribe a user from a topic"
-					},
-					"response": []
-				},
-				{
-					"name": "Get User Subscriptions",
-					"request": {
-						"method": "GET",
-						"header": [],
-						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}/subscriptions",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}", "subscriptions"]
-						},
-						"description": "Get all topic subscriptions for a user"
-					},
-					"response": []
-				},
-				{
-					"name": "List Topic Subscribers",
-					"request": {
-						"method": "GET",
-						"header": [],
-						"url": {
-							"raw": "{{baseUrl}}/v1/topics/{{topicID}}/subscribers?limit={{limit}}",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "topics", "{{topicID}}", "subscribers"],
-							"query": [
-								{
-									"key": "limit",
-									"value": "{{limit}}"
-								},
-								{
-									"key": "cursor",
-									"value": "{{cursor}}",
-									"disabled": true
-								}
-							]
-						},
-						"description": "List current topic subscribers with keyset pagination."
-					},
-					"response": []
-				}
-			]
+			],
+			"description": "Set topicID and topicName once to create and manage a topic in this tenant."
 		},
 		{
 			"name": "Notifications",
@@ -433,14 +349,14 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n    \"title\": \"Direct Message\",\n    \"body\": \"This notification is sent directly to all your devices.\"\n}"
+							"raw": "{\n    \"title\": \"Direct Message\",\n    \"body\": \"Your order is on the way.\"\n}"
 						},
 						"url": {
 							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/send",
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "users", "{{tenantUserUID}}", "send"]
 						},
-						"description": "Queue a basic notification to be sent to all of a user's devices. Returns {\"status\": \"queued\", \"job_id\": \"...\"} immediately."
+						"description": "Requires send scope. Queues a notification for eligible installations and returns job_id."
 					},
 					"response": []
 				},
@@ -464,7 +380,7 @@
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "users", "{{tenantUserUID}}", "send"]
 						},
-						"description": "Send a rich notification with image, sound, badge, custom data, and grouping options.\n\nAvailable fields:\n- title, body: Required (unless silent)\n- image_url: URL to image (FCM native, APNs via mutable-content)\n- sound: \"default\" or custom sound filename\n- badge: App icon badge number (null = don't change, 0 = clear)\n- data: Custom key-value data passed to app\n- silent: true for background/silent notification\n- collapse_id: Replace previous notification with same ID\n- priority: \"high\" (default) or \"normal\"\n- ttl: Seconds until notification expires\n- thread_id: Group related notifications\n- category: Actionable notification category"
+						"description": "Requires send scope. Queues a notification with an image, badge, grouping and custom data."
 					},
 					"response": []
 				},
@@ -488,82 +404,7 @@
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "users", "{{tenantUserUID}}", "send"]
 						},
-						"description": "Send a silent/background notification to trigger app-side data sync without showing a visible notification."
-					},
-					"response": []
-				},
-				{
-					"name": "Publish to Topic (basic)",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"title\": \"New Announcement\",\n    \"body\": \"This is a broadcast message to all subscribers of this topic.\"\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/v1/topics/{{topicID}}/publish",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "topics", "{{topicID}}", "publish"]
-						},
-						"description": "Queue a basic notification to be published to all users subscribed to a topic. Returns {\"status\": \"queued\", \"job_id\": \"...\"} immediately."
-					},
-					"response": []
-				},
-				{
-					"name": "Publish to Topic (rich notification)",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"title\": \"🎉 Flash Sale!\",\n    \"body\": \"50% off all items for the next 2 hours\",\n    \"image_url\": \"https://example.com/sale-banner.jpg\",\n    \"sound\": \"default\",\n    \"data\": {\n        \"sale_id\": \"flash-2024\",\n        \"deep_link\": \"/sales/flash-2024\"\n    },\n    \"collapse_id\": \"sale-notification\",\n    \"priority\": \"high\",\n    \"ttl\": 7200\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/v1/topics/{{topicID}}/publish",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "topics", "{{topicID}}", "publish"]
-						},
-						"description": "Publish a rich notification with image, custom data, and time-to-live to all topic subscribers."
-					},
-					"response": []
-				},
-				{
-					"name": "List Topic Notifications",
-					"request": {
-						"method": "GET",
-						"header": [],
-						"url": {
-							"raw": "{{baseUrl}}/v1/topics/{{topicID}}/notifications?status={{status}}&limit={{limit}}",
-							"host": ["{{baseUrl}}"],
-							"path": ["v1", "topics", "{{topicID}}", "notifications"],
-							"query": [
-								{
-									"key": "status",
-									"value": "{{status}}"
-								},
-								{
-									"key": "limit",
-									"value": "{{limit}}"
-								},
-								{
-									"key": "cursor",
-									"value": "{{cursor}}",
-									"disabled": true
-								}
-							]
-						},
-						"description": "List topic notification jobs with optional exact uppercase status filtering."
+						"description": "Requires send scope. Queues a silent notification with custom data."
 					},
 					"response": []
 				},
@@ -571,11 +412,13 @@
 					"name": "List User Notifications",
 					"request": {
 						"method": "GET",
-						"header": [],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
-							"raw": "{{baseUrl}}/v1/users/{{userID}}/notifications?status={{status}}&limit={{limit}}",
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/notifications?status={{status}}&limit={{limit}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["v1", "users", "{{userID}}", "notifications"],
+							"path": ["v1", "users", "{{tenantUserUID}}", "notifications"],
 							"query": [
 								{
 									"key": "status",
@@ -592,7 +435,7 @@
 								}
 							]
 						},
-						"description": "List notifications a user is currently eligible for: direct sends plus topic sends after the user's subscription time."
+						"description": "Requires read scope. Lists direct-send jobs for this tenant user. Disable status to include every job state."
 					},
 					"response": []
 				},
@@ -600,13 +443,105 @@
 					"name": "Get Notification Job",
 					"request": {
 						"method": "GET",
-						"header": [{"key": "Authorization", "value": "Bearer {{tenantServerKey}}", "disabled": true}],
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
 						"url": {
 							"raw": "{{baseUrl}}/v1/notifications/{{jobID}}",
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "notifications", "{{jobID}}"]
 						},
-						"description": "Enable the Authorization header with a read-scoped tenant key to get a tenant job. Leave the header disabled for an unscoped job.\n\nStatus values:\n- QUEUED\n- SCHEDULED\n- IN_PROGRESS\n- DISPATCHED\n- COMPLETED\n- FAILED\n\nAlso returns total_count, success_count, failure_count for delivery stats."
+						"description": "Requires read scope. Returns this tenant’s job status and counts. Use the receipts request for per-registration outcomes."
+					},
+					"response": []
+				},
+				{
+					"name": "List Notification Receipts",
+					"request": {
+						"method": "GET",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/notifications/{{jobID}}/receipts?limit={{limit}}",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "notifications", "{{jobID}}", "receipts"],
+							"query": [
+								{
+									"key": "limit",
+									"value": "{{limit}}"
+								},
+								{
+									"key": "cursor",
+									"value": "{{receiptCursor}}",
+									"disabled": true
+								}
+							]
+						},
+						"description": "Requires read scope. Lists receipt states for this tenant’s job. Enable cursor and set receiptCursor to next_cursor for another page."
+					},
+					"response": []
+				}
+			],
+			"description": "Set tenantUserUID to the target user. Copy job_id from a send response into jobID to inspect the job and receipts."
+		},
+		{
+			"name": "Public Live Activity Channels",
+			"description": "Set activityID and providerConfigID for the public activity and APNs route. The route and topicID must belong to the same tenant as the key.",
+			"item": [
+				{
+					"name": "Provision Public Channel",
+					"request": {
+						"method": "PUT",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"topicId\": \"{{topicID}}\",\n    \"providerConfigId\": \"{{providerConfigID}}\",\n    \"public\": true\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/live-activity/channels/{{activityID}}",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "live-activity", "channels", "{{activityID}}"]
+						},
+						"description": "Requires providers:manage scope. An identical request returns the existing mapping and its state."
+					},
+					"response": []
+				},
+				{
+					"name": "Get Public Channel",
+					"request": {
+						"method": "GET",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/live-activity/channels/{{activityID}}",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "live-activity", "channels", "{{activityID}}"]
+						},
+						"description": "Requires read scope. Returns the mapping and state for this tenant’s activity."
+					},
+					"response": []
+				},
+				{
+					"name": "Delete Public Channel",
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/live-activity/channels/{{activityID}}",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "live-activity", "channels", "{{activityID}}"]
+						},
+						"description": "Requires providers:manage scope. Deletes the public APNs channel and its mapping."
 					},
 					"response": []
 				}

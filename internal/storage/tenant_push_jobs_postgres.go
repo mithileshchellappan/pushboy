@@ -53,8 +53,9 @@ func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userU
 		INSERT INTO publish_jobs (id, tenant_id, user_uid, payload, status, total_count, success_count,
 			failure_count, created_at, scheduled_at)
 		SELECT $3, u.tenant_id, u.uid, $4, $5, 0, 0, 0, clock_timestamp(), $6
-		FROM tenant_users u JOIN tenants a ON a.id = u.tenant_id
-		WHERE u.tenant_id = $1 AND u.uid = $2 AND a.disabled_at IS NULL`,
+		FROM users u JOIN tenants a ON a.id = u.tenant_id
+		WHERE u.tenant_id = $1 AND u.uid = $2 AND a.disabled_at IS NULL
+		FOR KEY SHARE OF u`,
 		tenantID, userUID, jobID, payloadJSON, status, optionalTime(scheduledAt))
 	if err != nil {
 		return nil, fmt.Errorf("create tenant push job: %w", err)
@@ -107,6 +108,33 @@ func (s *PostgresStore) GetTenantUserJob(ctx context.Context, tenantID uuid.UUID
 		return nil, fmt.Errorf("read tenant push job: %w", err)
 	}
 	return job, nil
+}
+
+func (s *PostgresStore) ListTenantUserNotifications(ctx context.Context, tenantID, uid uuid.UUID, query NotificationListQuery) ([]PublishJob, error) {
+	if _, err := s.GetTenantUser(ctx, tenantID, uid); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, '', user_uid::text, payload, status, total_count, success_count, failure_count,
+			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+		FROM publish_jobs
+		WHERE tenant_id = $1 AND user_uid = $2 AND ($3 = '' OR status = $3)
+			AND ($4::timestamptz IS NULL OR (COALESCE(scheduled_at, created_at), id) < ($4, $5))
+		ORDER BY COALESCE(scheduled_at, created_at) DESC, id DESC LIMIT $6`,
+		tenantID, uid, query.Status, cursorTimeArg(query.Cursor.SortValue), query.Cursor.ID, query.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []PublishJob
+	for rows.Next() {
+		job, err := scanPublishJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, *job)
+	}
+	return jobs, rows.Err()
 }
 
 func (s *PostgresStore) ListTenantUserJobReceipts(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, limit int) ([]TenantJobReceipt, error) {
