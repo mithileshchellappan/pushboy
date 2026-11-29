@@ -165,7 +165,59 @@ Deletion returns HTTP 204, or HTTP 409 if retained installations or notification
 
 Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. It skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
 
-Tenant installation setup, push registration, and encrypted provider provisioning use the backend storage layer.
+## Installation API
+
+Generate and persist a random UUID for each app installation. Set `PUSHBOY_INSTALLATION_ID` to that UUID. Use a trusted backend key with `devices:write` to enroll or refresh the installation.
+
+```bash
+device_url="http://localhost:8080/v1/devices/$PUSHBOY_INSTALLATION_ID"
+curl -fsS -X PUT "$device_url" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"os":"iOS","notificationPermission":"authorized"}'
+```
+
+First enrollment returns HTTP 201 with an anonymous `uid` and its `ownershipVersion`. A refresh returns HTTP 200 and the current owner. For the account examples, set `PUSHBOY_OWNERSHIP_VERSION` to the version from the latest response. Set `PUSHBOY_OPERATION_ID` to a fresh UUID for each new change. To retry after a lost response, reuse the operation ID and the original body.
+
+To identify the installation, verify the account in your backend and use a key with both `devices:write` and `users:write`. Set `PUSHBOY_USER_UID` to the verified account's existing Pushboy UID. You can also send its `identity` with `namespace` and `externalId` in place of `uid`.
+
+```bash
+curl -fsS -X POST "$device_url/identify" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg operationId "$PUSHBOY_OPERATION_ID" --arg uid "$PUSHBOY_USER_UID" \
+    --argjson expectedOwnershipVersion "$PUSHBOY_OWNERSHIP_VERSION" \
+    '{$operationId, $expectedOwnershipVersion, $uid}')"
+```
+
+For logout, update the ownership version and operation ID first. Use a key with `devices:write`.
+
+```bash
+curl -fsS -X POST "$device_url/logout" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg operationId "$PUSHBOY_OPERATION_ID" \
+    --argjson expectedOwnershipVersion "$PUSHBOY_OWNERSHIP_VERSION" \
+    '{$operationId, $expectedOwnershipVersion}')"
+```
+
+Logging out an identified installation gives it a fresh anonymous UID. A new logout on an already-anonymous installation keeps its UID and advances the ownership version. An identical retry of the latest logout returns the same UID and version. The push registration stays with the installation.
+
+To register a normal push token, set `PUSHBOY_PROVIDER_CONFIG_ID` to the provider route provisioned for this tenant in the backend and set `PUSHBOY_PUSH_TOKEN` to the token issued to the installation. Use a fresh `PUSHBOY_OPERATION_ID` and a key with `devices:write`.
+
+```bash
+curl -fsS -X PUT "$device_url/push-registration" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg operationId "$PUSHBOY_OPERATION_ID" \
+    --arg providerConfigId "$PUSHBOY_PROVIDER_CONFIG_ID" --arg token "$PUSHBOY_PUSH_TOKEN" \
+    '{$operationId, $providerConfigId, $token, expectedRegistrationVersion: 0}')"
+
+curl -fsS "$device_url/push-registration" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
+```
+
+The GET request requires `read` and returns the current registration's ID, version, and validity. For later confirmation or rotation, supply its ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale ownership or registration version returns HTTP 409.
 
 ## Tenant provider credentials
 

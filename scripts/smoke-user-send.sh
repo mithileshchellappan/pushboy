@@ -28,6 +28,32 @@ curl -fsS "${tenant[@]}" "$api/users/$uid" | jq -e --arg uid "$uid" '.uid == $ui
 curl -fsS "${tenant[@]}" "$api/users/$uid/tokens" | jq -e '. == []' >/dev/null
 expect_status 404 GET "users/$uid/tokens" "${other[@]}"
 
+installation_id=$(uuidgen | tr '[:upper:]' '[:lower:]')
+device="devices/$installation_id"
+expect_status 201 PUT "$device" "${tenant[@]}" --json '{"os":"iOS"}'
+anonymous_uid=$(curl -fsS "${tenant[@]}" -X PUT --json '{}' "$api/$device" |
+  jq -er --arg id "$installation_id" 'select(.id == $id and .ownershipVersion == 1) | .uid | strings')
+[[ "$anonymous_uid" != "$uid" ]]
+
+identify=$(jq -nc --arg id "$request_id" '
+  {operationId:$id,expectedOwnershipVersion:1,identity:{namespace:"smoke",externalId:$id}}
+')
+expect_status 404 POST "$device/identify" "${other[@]}" --json "$identify"
+for _ in 1 2; do
+  curl -fsS "${tenant[@]}" --json "$identify" "$api/$device/identify" |
+    jq -e --arg uid "$uid" '.uid == $uid and .ownershipVersion == 2' >/dev/null
+done
+
+logout_id=$(uuidgen | tr '[:upper:]' '[:lower:]')
+logout=$(jq -nc --arg id "$logout_id" '{operationId:$id,expectedOwnershipVersion:2}')
+logout_uid=$(curl -fsS "${tenant[@]}" --json "$logout" "$api/$device/logout" |
+  jq -er 'select(.ownershipVersion == 3) | .uid | strings')
+[[ "$logout_uid" != "$uid" && "$logout_uid" != "$anonymous_uid" ]]
+curl -fsS "${tenant[@]}" --json "$logout" "$api/$device/logout" |
+  jq -e --arg uid "$logout_uid" '.uid == $uid and .ownershipVersion == 3' >/dev/null
+curl -fsS "${tenant[@]}" "$api/users/$logout_uid" | jq -e '.kind == "anonymous"' >/dev/null
+expect_status 409 POST "$device/identify" "${tenant[@]}" --json "$identify"
+
 topic="smoke-$request_id"
 for app in A B; do
   name="Smoke $app $request_id"
@@ -68,4 +94,4 @@ done
 expect_status 401 GET "notifications/$job"
 expect_status 404 POST "users/$uid/send" "${other[@]}" --json "$payload"
 expect_status 409 DELETE "users/$uid" "${tenant[@]}"
-echo "Verified tenant-scoped users, topics, and an HTTP job that completed with zero recipients."
+echo "Verified tenant-scoped users, installation ownership, topics, and an HTTP job that completed with zero recipients."
