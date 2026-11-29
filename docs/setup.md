@@ -163,7 +163,9 @@ curl -fsS -X DELETE "http://localhost:8080/v1/users/$PUSHBOY_USER_UID" \
 
 Deletion returns HTTP 204, or HTTP 409 if retained installations or notification job history still reference the user. Fetch and delete return HTTP 404 for an invalid UID or a user outside the authenticated tenant. A missing or invalid bearer key returns HTTP 401. A valid key without the required scope returns HTTP 403. [Full account retirement is tracked in issue #49](https://github.com/mithileshchellappan/pushboy/issues/49).
 
-Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. It skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
+Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
+
+Pushboy skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
 
 ## Installation API
 
@@ -203,7 +205,7 @@ curl -fsS -X POST "$device_url/logout" \
 
 Logging out an identified installation gives it a fresh anonymous UID. A new logout on an already-anonymous installation keeps its UID and advances the ownership version. An identical retry of the latest logout returns the same UID and version. The push registration stays with the installation.
 
-To register a normal push token, set `PUSHBOY_PROVIDER_CONFIG_ID` to the provider route provisioned for this tenant in the backend and set `PUSHBOY_PUSH_TOKEN` to the token issued to the installation. Use a fresh `PUSHBOY_OPERATION_ID` and a key with `devices:write`.
+To register a normal push token, set `PUSHBOY_PROVIDER_CONFIG_ID` to the provider route returned by the [provider API](#tenant-provider-credentials) and set `PUSHBOY_PUSH_TOKEN` to the token issued to the installation. Use a fresh `PUSHBOY_OPERATION_ID` and a key with `devices:write`.
 
 ```bash
 curl -fsS -X PUT "$device_url/push-registration" \
@@ -223,7 +225,55 @@ The GET request requires `read` and returns the current registration's ID, versi
 
 Set `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` to the key ID for new credentials and `PROVIDER_ENCRYPTION_KEYS` to a JSON object mapping IDs to standard-base64-encoded 32-byte keys. Inject both from the deployment secret store. Keep keys needed to decrypt current routes and backups.
 
-Provision routes through the backend storage layer. An APNs route uses the app's bundle ID, sandbox or production environment, Apple key ID, team ID, and private key. An FCM route uses a service account for its Firebase project. A provider route applies to one tenant. Global `APNS_KEY_PATH` and `FCM_KEY_PATH` settings belong to [v0.1.0](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md#provider-credentials).
+Use a key with `providers:manage` for create and update, and `read` for list and get. The examples use the tenant key from bootstrap and stream credentials from local files. The complete JSON request must fit within 16 KiB. Larger requests return HTTP 400.
+
+For APNs, set `PUSHBOY_APNS_ENVIRONMENT` to `sandbox` or `production` and supply the app's bundle ID, Apple key ID, and team ID.
+
+```bash
+api=http://localhost:8080/v1
+jq -n --arg environment "$PUSHBOY_APNS_ENVIRONMENT" --arg applicationId "$PUSHBOY_APNS_BUNDLE_ID" \
+  --arg keyId "$PUSHBOY_APNS_KEY_ID" --arg teamId "$PUSHBOY_APNS_TEAM_ID" \
+  --rawfile privateKey "$PUSHBOY_APNS_P8_FILE" \
+  '{provider:"apns",$environment,$applicationId,credentials:{$keyId,$teamId,$privateKey}}' |
+  curl -fsS "$api/providers" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+For FCM, set `PUSHBOY_FCM_TARGET_PROJECT` to the project that receives the send request. The IAM-authorized service account can belong to a different sender project. [Firebase cross-project authorization](https://firebase.google.com/docs/cloud-messaging/send/v1-api#authorize_a_service_account_from_a_different_project)
+
+```bash
+api=http://localhost:8080/v1
+jq --arg applicationId "$PUSHBOY_FCM_TARGET_PROJECT" \
+  '{provider:"fcm",environment:"production",$applicationId,credentials:.}' "$PUSHBOY_FCM_SERVICE_ACCOUNT_FILE" |
+  curl -fsS "$api/providers" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+New routes default to enabled. Copy the returned `id` into `PUSHBOY_PROVIDER_CONFIG_ID` and set `route` using the commands below. Responses contain metadata and readiness. Readiness reflects local checks and recorded provider authorization failures. These requests make no live provider probe.
+
+```bash
+route="$api/providers/$PUSHBOY_PROVIDER_CONFIG_ID"
+curl -fsS "$api/providers" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
+curl -fsS "$route" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
+```
+
+Set `PUSHBOY_CREDENTIAL_VERSION` to the route's current `credentialVersion` before either update. The first request disables the route and keeps its version. The second example replaces the FCM credentials, re-enables the route, and returns the next version. For APNs, build the replacement credentials with the same `jq --rawfile` fields as create. A stale version returns HTTP 409.
+
+Rotation affects queued and scheduled sends. A recipient still waiting to send under the previous credential version receives a `SKIPPED` receipt with reason `recipient_stale`. New sends use the replacement credentials with the existing device registration.
+
+```bash
+jq -n --argjson credentialVersion "$PUSHBOY_CREDENTIAL_VERSION" \
+  '{$credentialVersion,enabled:false}' |
+  curl -fsS -X PUT "$route" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+    -H 'Content-Type: application/json' --data-binary @-
+
+jq --argjson credentialVersion "$PUSHBOY_CREDENTIAL_VERSION" \
+  '{$credentialVersion,enabled:true,credentials:.}' "$PUSHBOY_FCM_SERVICE_ACCOUNT_FILE" |
+  curl -fsS -X PUT "$route" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+Global `APNS_KEY_PATH` and `FCM_KEY_PATH` settings belong to [v0.1.0](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md#provider-credentials).
 
 To manage public broadcast channels, use a tenant key with `providers:manage` and that tenant's APNs provider route. Allow outbound HTTP/2 and TLS to the APNs channel-management endpoint for the route's environment.
 

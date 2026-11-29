@@ -70,22 +70,31 @@ func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userU
 
 	job, err := scanPublishJob(tx.QueryRowContext(ctx, `
 		WITH recipients AS (
-			INSERT INTO delivery_receipts (id, job_id, token_id, status, tenant_id, device_id,
+			INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
 				ownership_version, registration_id, registration_version, provider_config_id, credential_version)
-			SELECT gen_random_uuid()::text, $3, t.id, 'PENDING', d.tenant_id, d.id,
-				d.ownership_version, t.registration_id, t.registration_version, p.id, p.credential_version
+			SELECT gen_random_uuid()::text, $3, t.id,
+				CASE WHEN route.skip_reason IS NULL THEN 'PENDING' ELSE 'SKIPPED' END,
+				route.skip_reason, CASE WHEN route.skip_reason IS NOT NULL THEN statement_timestamp() END,
+				d.tenant_id, d.id, d.ownership_version, t.registration_id, t.registration_version, p.id, p.credential_version
 			FROM tenant_devices d
 			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
+			CROSS JOIN LATERAL (
+				SELECT CASE WHEN NOT p.enabled THEN $4::text WHEN p.authorization_failed THEN $5::text END AS skip_reason
+			) route
 			WHERE d.tenant_id = $1 AND d.user_uid = $2 AND d.origin = 'registered' AND d.retired_at IS NULL
-				AND t.superseded_at IS NULL AND NOT t.is_deleted AND p.enabled AND NOT p.authorization_failed
-			RETURNING id
+				AND t.superseded_at IS NULL AND NOT t.is_deleted
+			RETURNING status
+		), counts AS (
+			SELECT count(*) AS total, count(*) FILTER (WHERE status = 'SKIPPED') AS skipped FROM recipients
 		)
 		UPDATE publish_jobs
-		SET total_count = (SELECT count(*) FROM recipients)
+		SET total_count = counts.total, skipped_count = counts.skipped
+		FROM counts
 		WHERE tenant_id = $1 AND id = $3
 		RETURNING id, '', user_uid::text, payload, status, total_count, success_count, failure_count,
-			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`, tenantID, userUID, jobID))
+			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`,
+		tenantID, userUID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed))
 	if err != nil {
 		return nil, fmt.Errorf("snapshot tenant push recipients: %w", err)
 	}

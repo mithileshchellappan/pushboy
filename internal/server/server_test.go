@@ -12,7 +12,7 @@ import (
 )
 
 func TestRouterRequiresTenantKeyForEveryDataRoute(t *testing.T) {
-	router := New(nil, nil, nil).setupRouter()
+	router := New(nil, nil, nil, nil).setupRouter()
 	parameter := regexp.MustCompile(`\{[^}]+\}`)
 	routes := 0
 	if err := chi.Walk(router, func(method, pattern string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {

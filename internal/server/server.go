@@ -20,14 +20,15 @@ import (
 type Server struct {
 	store       tenantStore
 	channels    *service.TenantLAChannels
+	providers   *storage.TenantProviderStore
 	jobPipeline pipeline.Pipeline[model.JobItem]
 	httpServer  *http.Server
 }
 
 const immediateEnqueueTimeout = 2 * time.Second
 
-func New(store tenantStore, jobs pipeline.Pipeline[model.JobItem], channels *service.TenantLAChannels) *Server {
-	return &Server{store: store, jobPipeline: jobs, channels: channels}
+func New(store tenantStore, jobs pipeline.Pipeline[model.JobItem], channels *service.TenantLAChannels, providers *storage.TenantProviderStore) *Server {
+	return &Server{store: store, jobPipeline: jobs, channels: channels, providers: providers}
 }
 
 func (s *Server) Start(addr string) error {
@@ -75,6 +76,13 @@ func (s *Server) setupRouter() chi.Router {
 			r.Post("/", s.tenantRoute("topics:write", s.handleCreateTopic))
 			r.Get("/{topicID}", s.tenantRoute("read", s.handleGetTopicByID))
 			r.Delete("/{topicID}", s.tenantRoute("topics:write", s.handleDeleteTopic))
+		})
+
+		r.Route("/providers", func(r chi.Router) {
+			r.Post("/", s.tenantRoute("providers:manage", s.handleCreateTenantProvider))
+			r.Get("/", s.tenantRoute("read", s.handleListTenantProviders))
+			r.Get("/{providerID}", s.tenantRoute("read", s.handleGetTenantProvider))
+			r.Put("/{providerID}", s.tenantRoute("providers:manage", s.handleUpdateTenantProvider))
 		})
 
 		r.Route("/live-activity/channels/{activityID}", func(r chi.Router) {
