@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "pushboy-api-collection",
 		"name": "Pushboy API",
-		"description": "Tenant-scoped user and topic management, direct notification sends, push registration metadata, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
+		"description": "Tenant-scoped users, installation and push registration lifecycle, topics, direct notification sends, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -70,6 +70,21 @@
 		},
 		{
 			"key": "receiptCursor",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "installationUUID",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "operationID",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "pushToken",
 			"value": "",
 			"type": "string"
 		}
@@ -202,6 +217,124 @@
 							"path": ["v1", "users", "{{tenantUserUID}}"]
 						},
 						"description": "Requires users:write scope. Cleans up unused tenant users and releases their creation request IDs. Returns HTTP 204 on deletion or HTTP 409 if retained installations or notification job history still reference the user."
+					},
+					"response": []
+				}
+			]
+		},
+		{
+			"name": "Installations",
+			"description": "Keep the same installationUUID for this app installation. Use the tenant backend key. Copy ownershipVersion from the latest response and set operationID to a fresh UUID for each new mutation. Keep the same ID and body for an exact retry.",
+			"item": [
+				{
+					"name": "Enroll or Refresh Installation",
+					"request": {
+						"method": "PUT",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"os\": \"iOS\",\n    \"notificationPermission\": \"authorized\"\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/devices/{{installationUUID}}",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "devices", "{{installationUUID}}"]
+						},
+						"description": "Requires devices:write. First enrollment returns HTTP 201 with an anonymous user. Refresh returns the current owner with HTTP 200."
+					},
+					"response": []
+				},
+				{
+					"name": "Identify Installation",
+					"request": {
+						"method": "POST",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"operationId\": \"{{operationID}}\",\n    \"expectedOwnershipVersion\": {{ownershipVersion}},\n    \"uid\": \"{{tenantUserUID}}\"\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/devices/{{installationUUID}}/identify",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "devices", "{{installationUUID}}", "identify"]
+						},
+						"description": "Requires devices:write and users:write. Use tenantUserUID from a verified existing account, or replace uid with identity using namespace and externalId."
+					},
+					"response": []
+				},
+				{
+					"name": "Log Out Installation",
+					"request": {
+						"method": "POST",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"operationId\": \"{{operationID}}\",\n    \"expectedOwnershipVersion\": {{ownershipVersion}}\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/devices/{{installationUUID}}/logout",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "devices", "{{installationUUID}}", "logout"]
+						},
+						"description": "Requires devices:write. A new logout on an already-anonymous installation keeps its UID and advances the ownership version. An exact retry of the latest logout keeps both values."
+					},
+					"response": []
+				},
+				{
+					"name": "Register Push Token",
+					"request": {
+						"method": "PUT",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"operationId\": \"{{operationID}}\",\n    \"providerConfigId\": \"{{providerConfigID}}\",\n    \"token\": \"{{pushToken}}\",\n    \"expectedRegistrationVersion\": 0\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/devices/{{installationUUID}}/push-registration",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "devices", "{{installationUUID}}", "push-registration"]
+						},
+						"description": "Requires devices:write. Set providerConfigID to the route provisioned in the backend and pushToken to the token from this installation. For confirmation or rotation, replace version 0 with the current registration version and add expectedRegistrationId from the GET response."
+					},
+					"response": []
+				},
+				{
+					"name": "Get Push Registration",
+					"request": {
+						"method": "GET",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/devices/{{installationUUID}}/push-registration",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "devices", "{{installationUUID}}", "push-registration"]
+						},
+						"description": "Requires read. Returns the current registration ID, version, and validity. An invalidated registration still returns its ID and version."
 					},
 					"response": []
 				}

@@ -15,6 +15,11 @@ import (
 )
 
 type tenantStore interface {
+	EnrollInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationObservations) (storage.TenantInstallation, bool, error)
+	IdentifyInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange, storage.InstallationIdentification) (storage.TenantInstallation, error)
+	LogoutInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange) (storage.TenantInstallation, error)
+	GetPushRegistration(context.Context, uuid.UUID, uuid.UUID) (storage.TenantPushRegistration, error)
+	RegisterPush(context.Context, uuid.UUID, uuid.UUID, storage.TenantPushRegistrationChange) (storage.TenantPushRegistration, error)
 	CreateTenantTopic(context.Context, uuid.UUID, string, string) (storage.Topic, error)
 	ListTenantTopics(context.Context, uuid.UUID) ([]storage.Topic, error)
 	GetTenantTopic(context.Context, uuid.UUID, string) (storage.Topic, error)
@@ -33,7 +38,8 @@ type tenantStore interface {
 	FailTenantJobDispatch(context.Context, uuid.UUID, string) error
 }
 
-func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *http.Request, uuid.UUID)) http.HandlerFunc {
+func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *http.Request, uuid.UUID), additionalScopes ...string) http.HandlerFunc {
+	scopes := append([]string{scope}, additionalScopes...)
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		headers := r.Header.Values("Authorization")
@@ -43,9 +49,11 @@ func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *ht
 				actor, err := s.store.AuthenticateServerKey(r.Context(), fields[1])
 				switch {
 				case err == nil:
-					if !slices.Contains(actor.Scopes, scope) {
-						http.Error(w, "Forbidden", http.StatusForbidden)
-						return
+					for _, scope := range scopes {
+						if !slices.Contains(actor.Scopes, scope) {
+							http.Error(w, "Forbidden", http.StatusForbidden)
+							return
+						}
 					}
 					handler(w, r, actor.TenantID)
 					return

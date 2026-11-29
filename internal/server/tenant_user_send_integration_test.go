@@ -42,17 +42,29 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	router := New(store, jobs, nil).setupRouter()
 
 	var secrets []string
-	request := func(method, path, bearer, body string, want int, response any) {
-		t.Helper()
-		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
+	var routeIDs []string
+	requestRouter := func(reqCtx context.Context, method, path, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(reqCtx, method, path, strings.NewReader(body))
 		if bearer != "" {
 			req.Header.Set("Authorization", "Bearer "+bearer)
 		}
 		res := httptest.NewRecorder()
 		router.ServeHTTP(res, req)
+		return res
+	}
+	request := func(method, path, bearer, body string, want int, response any) {
+		t.Helper()
+		res := requestRouter(ctx, method, path, bearer, body)
 		for _, secret := range secrets {
 			if strings.Contains(res.Body.String(), secret) {
 				t.Fatalf("%s %s leaked provider or key material", method, path)
+			}
+		}
+		if !strings.HasSuffix(path, "/push-registration") {
+			for _, routeID := range routeIDs {
+				if strings.Contains(res.Body.String(), routeID) {
+					t.Fatalf("%s %s exposed a provider route ID", method, path)
+				}
 			}
 		}
 		if res.Code != want {
@@ -72,6 +84,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	const bundle = "com.example.shared"
 	const lostTitle = "received-without-reply"
 	const retryTitle = "ownership-changed-before-retry"
+	const movedTitle = "existing second account"
 	type tenantFixture struct {
 		id, uid, routeID uuid.UUID
 		bearer, kid      string
@@ -125,7 +138,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.routeID = route.ID
-		secrets = append(secrets, route.ID.String())
+		routeIDs = append(routeIDs, route.ID.String())
 		return f
 	}
 	a := createTenant("user-send-a", "AAAA000001")
@@ -175,7 +188,11 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets = append(secrets, readKey, writeKey)
+	_, devicesKey, err := store.IssueServerKey(ctx, actor, []string{"devices:write"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets = append(secrets, readKey, writeKey, devicesKey)
 	request(http.MethodGet, aUserPath, readKey, "", http.StatusOK, nil)
 	request(http.MethodGet, aUserPath, writeKey, "", http.StatusForbidden, nil)
 	request(http.MethodGet, usersPath, writeKey, "", http.StatusForbidden, nil)
@@ -227,44 +244,88 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodGet, nextUsers, b.bearer, "", http.StatusBadRequest, nil)
 	request(http.MethodGet, usersPath+"?cursor=not-a-cursor", readKey, "", http.StatusBadRequest, nil)
 
-	enroll := func(f tenantFixture, deviceID uuid.UUID, token string) (storage.TenantInstallation, storage.TenantPushRegistration) {
+	var secondUser storage.TenantUser
+	request(http.MethodPost, usersPath, a.bearer, `{"identity":{"namespace":"account","externalId":"second-account"}}`, http.StatusCreated, &secondUser)
+	secondAccount := a
+	secondAccount.uid = secondUser.UID
+
+	devicePath := func(id uuid.UUID) string { return "/v1/devices/" + id.String() }
+	ownershipBody := func(version int64, uid uuid.UUID) string {
+		fields := fmt.Sprintf(`"operationId":%q,"expectedOwnershipVersion":%d`, uuid.New(), version)
+		if uid != uuid.Nil {
+			fields += fmt.Sprintf(`,"uid":%q`, uid)
+		}
+		return "{" + fields + "}"
+	}
+	registrationBody := func(routeID uuid.UUID, token string, previous storage.TenantPushRegistration) string {
+		fields := fmt.Sprintf(`"operationId":%q,"providerConfigId":%q,"token":%q,"expectedRegistrationVersion":%d`,
+			uuid.New(), routeID, token, previous.RegistrationVersion)
+		if previous.ID != uuid.Nil {
+			fields += fmt.Sprintf(`,"expectedRegistrationId":%q`, previous.ID)
+		}
+		return "{" + fields + "}"
+	}
+	replaceRegistration := func(f tenantFixture, id uuid.UUID, token string, previous storage.TenantPushRegistration) storage.TenantPushRegistration {
 		t.Helper()
-		os := "iOS"
-		device, _, err := store.EnrollInstallation(ctx, f.id, deviceID, storage.InstallationObservations{OS: &os})
-		if err != nil {
-			t.Fatal(err)
+		var registration storage.TenantPushRegistration
+		request(http.MethodPut, devicePath(id)+"/push-registration", f.bearer,
+			registrationBody(f.routeID, token, previous), http.StatusOK, &registration)
+		if !registration.Valid || registration.ID == uuid.Nil || registration.ProviderConfigID != f.routeID ||
+			registration.Provider != model.APNS || registration.RegistrationVersion != previous.RegistrationVersion+1 {
+			t.Fatalf("unexpected push registration: %+v", registration)
 		}
-		device, err = store.IdentifyInstallation(ctx, f.id, deviceID, storage.InstallationOwnershipChange{
-			OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
-		}, storage.InstallationIdentification{UID: &f.uid})
-		if err != nil {
-			t.Fatal(err)
+		return registration
+	}
+	getRegistration := func(f tenantFixture, id uuid.UUID) storage.TenantPushRegistration {
+		t.Helper()
+		var registration storage.TenantPushRegistration
+		request(http.MethodGet, devicePath(id)+"/push-registration", f.bearer, "", http.StatusOK, &registration)
+		return registration
+	}
+	enroll := func(f tenantFixture, id uuid.UUID, token string) (storage.TenantInstallation, storage.TenantPushRegistration) {
+		t.Helper()
+		path := devicePath(id)
+		var device, refreshed storage.TenantInstallation
+		request(http.MethodPut, path, f.bearer, `{"os":"iOS"}`, http.StatusCreated, &device)
+		if device.ID != id || device.UID == uuid.Nil || device.UID == f.uid || device.OwnershipVersion != 1 {
+			t.Fatalf("unexpected enrolled installation: %+v", device)
 		}
-		registration, err := store.RegisterPush(ctx, f.id, deviceID, storage.TenantPushRegistrationChange{
-			OperationID: uuid.New(), ProviderConfigID: f.routeID, Token: token,
-		})
-		if err != nil {
-			t.Fatal(err)
+		request(http.MethodPut, path, f.bearer, `{"osVersion":"26.2"}`, http.StatusOK, &refreshed)
+		if refreshed != device {
+			t.Fatalf("metadata refresh changed owner or version: before=%+v after=%+v", device, refreshed)
 		}
-		return device, registration
+		request(http.MethodGet, path+"/push-registration", f.bearer, "", http.StatusNotFound, nil)
+		request(http.MethodPost, path+"/identify", f.bearer, ownershipBody(device.OwnershipVersion, f.uid), http.StatusOK, &device)
+		if device.ID != id || device.UID != f.uid || device.OwnershipVersion != 2 {
+			t.Fatalf("installation did not identify to existing user: %+v", device)
+		}
+		return device, replaceRegistration(f, id, token, storage.TenantPushRegistration{})
 	}
 	phoneID, tabletID := uuid.New(), uuid.New()
 	aPhoneToken, aTabletToken, bPhoneToken := strings.Repeat("a1", 32), strings.Repeat("a2", 32), strings.Repeat("b1", 32)
+	secrets = append(secrets, aPhoneToken, aTabletToken, bPhoneToken)
 	aPhone, aPhoneReg := enroll(a, phoneID, aPhoneToken)
 	aTablet, aTabletReg := enroll(a, tabletID, aTabletToken)
-	_, bPhoneReg := enroll(b, phoneID, bPhoneToken)
-	secrets = append(secrets, aPhoneToken, aTabletToken, bPhoneToken)
+	bPhone, bPhoneReg := enroll(b, phoneID, bPhoneToken)
+	if bPhone.UID == aPhone.UID || bPhoneReg.ID == aPhoneReg.ID {
+		t.Fatal("tenants with the same installation UUID share an owner or registration")
+	}
+	phonePath, tabletPath := devicePath(phoneID), devicePath(tabletID)
 	request(http.MethodDelete, aUserPath, writeKey, "", http.StatusConflict, nil)
 
-	switchOwner := func(ctx context.Context, device storage.TenantInstallation) error {
-		_, err := store.IdentifyInstallation(ctx, a.id, device.ID, storage.InstallationOwnershipChange{
-			OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
-		}, storage.InstallationIdentification{Identity: &storage.TenantUserIdentity{
-			Namespace: "account", ExternalID: "new-owner",
-		}})
-		return err
-	}
+	identifyTablet := ownershipBody(aTablet.OwnershipVersion, a.uid)
+	request(http.MethodPost, tabletPath+"/identify", devicesKey, identifyTablet, http.StatusForbidden, nil)
+	request(http.MethodPost, tabletPath+"/identify", writeKey, identifyTablet, http.StatusForbidden, nil)
+	request(http.MethodPost, tabletPath+"/identify", a.bearer, ownershipBody(aTablet.OwnershipVersion, b.uid), http.StatusNotFound, nil)
+	request(http.MethodPost, tabletPath+"/identify", b.bearer, ownershipBody(aTablet.OwnershipVersion, b.uid), http.StatusNotFound, nil)
+	request(http.MethodPost, tabletPath+"/logout", b.bearer, ownershipBody(aTablet.OwnershipVersion, uuid.Nil), http.StatusNotFound, nil)
+	request(http.MethodGet, tabletPath+"/push-registration", b.bearer, "", http.StatusNotFound, nil)
+	request(http.MethodPut, tabletPath+"/push-registration", b.bearer,
+		registrationBody(b.routeID, bPhoneToken, storage.TenantPushRegistration{}), http.StatusNotFound, nil)
+	request(http.MethodGet, phonePath+"/push-registration", devicesKey, "", http.StatusForbidden, nil)
+
 	deliveryKeys := map[string]tenantFixture{
+		"/3/device/" + aPhoneToken:  a,
 		"/3/device/" + aTabletToken: a,
 		"/3/device/" + bPhoneToken:  b,
 	}
@@ -311,10 +372,12 @@ func TestTenantUserSendIsolation(t *testing.T) {
 				fmt.Fprint(w, `{"reason":"Unregistered"}`)
 			}
 			return
-		case expected.id == a.id && payload.APS.Alert != nil && payload.APS.Alert.Title == "tenant A":
+		case r.URL.Path == "/3/device/"+aTabletToken && payload.APS.Alert != nil && payload.APS.Alert.Title == "tenant A":
 			call = "tenant A tablet"
-		case expected.id == a.id && payload.APS.Alert != nil && payload.APS.Alert.Title == retryTitle:
+		case r.URL.Path == "/3/device/"+aTabletToken && payload.APS.Alert != nil && payload.APS.Alert.Title == retryTitle:
 			call = "rate-limited tablet"
+		case r.URL.Path == "/3/device/"+aPhoneToken && payload.APS.Alert != nil && payload.APS.Alert.Title == movedTitle:
+			call = "second account phone"
 		case expected.id == b.id && payload.APS.Alert == nil && payload.APS.ContentAvailable == 1 && r.Header.Get("apns-push-type") == "background":
 			call = "tenant B phone"
 		case expected.id == b.id && payload.APS.Alert != nil && payload.APS.Alert.Title == lostTitle:
@@ -333,8 +396,9 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		case "lost reply":
 			panic(http.ErrAbortHandler)
 		case "rate-limited tablet":
-			if err := switchOwner(r.Context(), aTablet); err != nil {
-				t.Errorf("switch tablet owner before returning 429: %v", err)
+			res := requestRouter(r.Context(), http.MethodPost, tabletPath+"/logout", devicesKey, ownershipBody(aTablet.OwnershipVersion, uuid.Nil))
+			if res.Code != http.StatusOK {
+				t.Errorf("log out tablet before returning 429: got %d, want 200", res.Code)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -423,15 +487,44 @@ func TestTenantUserSendIsolation(t *testing.T) {
 
 	aJob := submit(a, validBody, 2)
 	bJob := submit(b, `{"silent":true,"data":{"event":"refresh"}}`, 1)
-	aTasks, bTasks := fanout(aJob, 2), fanout(bJob, 1)
-	if err := switchOwner(ctx, aPhone); err != nil {
-		t.Fatal(err)
+	var loggedOut, moved, refreshed, returned storage.TenantInstallation
+	logoutPhone := ownershipBody(aPhone.OwnershipVersion, uuid.Nil)
+	request(http.MethodPost, phonePath+"/logout", devicesKey, logoutPhone, http.StatusOK, &loggedOut)
+	if loggedOut.ID != phoneID || loggedOut.UID == uuid.Nil || loggedOut.UID == a.uid ||
+		loggedOut.UID == secondAccount.uid || loggedOut.OwnershipVersion != aPhone.OwnershipVersion+1 {
+		t.Fatalf("logout did not put installation under a new anonymous owner: %+v", loggedOut)
 	}
-	dispatchTasks(append(aTasks, bTasks...))
+	identifySecond := ownershipBody(loggedOut.OwnershipVersion, secondAccount.uid)
+	request(http.MethodPost, phonePath+"/identify", a.bearer, identifySecond, http.StatusOK, &moved)
+	if moved.ID != phoneID || moved.UID != secondAccount.uid || moved.OwnershipVersion != loggedOut.OwnershipVersion+1 {
+		t.Fatalf("identify did not move the phone to the existing account: %+v", moved)
+	}
+	dispatchTasks(append(fanout(aJob, 2), fanout(bJob, 1)...))
+	confirmedPhone := replaceRegistration(a, phoneID, aPhoneToken, aPhoneReg)
+	if confirmedPhone.ID != aPhoneReg.ID {
+		t.Fatalf("refresh changed the registration ID: before=%s after=%s", aPhoneReg.ID, confirmedPhone.ID)
+	}
+	request(http.MethodPut, phonePath, devicesKey, `{"appVersion":"2.0"}`, http.StatusOK, &refreshed)
+	if refreshed != moved {
+		t.Fatalf("registration and metadata refresh changed the current owner: before=%+v after=%+v", moved, refreshed)
+	}
+	movedJob := submit(secondAccount, fmt.Sprintf(`{"title":%q}`, movedTitle), 1)
+	dispatchTasks(fanout(movedJob, 1))
 	lostJob := submit(b, fmt.Sprintf(`{"title":%q}`, lostTitle), 1)
 	dispatchTasks(fanout(lostJob, 1))
 	retryJob := submit(a, fmt.Sprintf(`{"title":%q}`, retryTitle), 1)
 	dispatchTasks(fanout(retryJob, 1))
+
+	request(http.MethodPost, phonePath+"/identify", a.bearer, ownershipBody(moved.OwnershipVersion, a.uid), http.StatusOK, &returned)
+	if returned.ID != phoneID || returned.UID != a.uid || returned.OwnershipVersion != moved.OwnershipVersion+1 {
+		t.Fatalf("phone did not move back to first user: %+v", returned)
+	}
+	request(http.MethodPost, phonePath+"/identify", a.bearer, identifySecond, http.StatusConflict, nil)
+	request(http.MethodPost, phonePath+"/logout", devicesKey, logoutPhone, http.StatusConflict, nil)
+	request(http.MethodPut, phonePath, devicesKey, `{}`, http.StatusOK, &refreshed)
+	if refreshed != returned {
+		t.Fatalf("stale ownership replay changed the phone: before=%+v after=%+v", returned, refreshed)
+	}
 
 	request(http.MethodDelete, aUserPath, writeKey, "", http.StatusConflict, nil)
 	request(http.MethodGet, aUserPath, readKey, "", http.StatusOK, nil)
@@ -440,7 +533,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	for len(calls) > 0 {
 		counts[<-calls]++
 	}
-	for _, want := range []string{"tenant A tablet", "tenant B phone", "lost reply", "rate-limited tablet"} {
+	for _, want := range []string{"tenant A tablet", "tenant B phone", "second account phone", "lost reply", "rate-limited tablet"} {
 		if counts[want] != 1 {
 			t.Errorf("APNs saw %d requests for %s, want one", counts[want], want)
 		}
@@ -453,6 +546,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}{
 		{aJob, a.bearer, 1, 1, 0},
 		{bJob, b.bearer, 1, 0, 0},
+		{movedJob, secondAccount.bearer, 1, 0, 0},
 		{lostJob, b.bearer, 0, 0, 1},
 		{retryJob, a.bearer, 0, 1, 0},
 	} {
@@ -493,41 +587,37 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	assertReceipt(retryReceipts.Items[0], tabletID, aTabletReg.ID, model.DeliveryStatusSkipped, model.TenantPushReasonRecipientStale)
 	for _, check := range []struct {
-		id     string
-		status model.DeliveryStatus
-		reason string
+		jobID, bearer string
+		registration  uuid.UUID
+		status        model.DeliveryStatus
+		reason        string
 	}{
-		{bJob.ID, model.DeliveryStatusSuccess, ""},
-		{lostJob.ID, model.DeliveryStatusUnknown, model.TenantPushReasonDeliveryUnknown},
+		{bJob.ID, b.bearer, bPhoneReg.ID, model.DeliveryStatusSuccess, ""},
+		{movedJob.ID, secondAccount.bearer, confirmedPhone.ID, model.DeliveryStatusSuccess, ""},
+		{lostJob.ID, b.bearer, bPhoneReg.ID, model.DeliveryStatusUnknown, model.TenantPushReasonDeliveryUnknown},
 	} {
 		var page listResponse[storage.TenantJobReceipt]
-		request(http.MethodGet, jobPath(check.id)+"/receipts", b.bearer, "", http.StatusOK, &page)
+		request(http.MethodGet, jobPath(check.jobID)+"/receipts", check.bearer, "", http.StatusOK, &page)
 		if len(page.Items) != 1 {
-			t.Fatalf("unexpected tenant B receipt count: %d", len(page.Items))
+			t.Fatalf("unexpected receipt count for %s: %d", check.jobID, len(page.Items))
 		}
-		assertReceipt(page.Items[0], phoneID, bPhoneReg.ID, check.status, check.reason)
+		assertReceipt(page.Items[0], phoneID, check.registration, check.status, check.reason)
 	}
-	if registration, err := store.GetPushRegistration(ctx, b.id, phoneID); err != nil || !registration.Valid {
-		t.Fatalf("unknown outcome changed tenant B registration validity: %v", err)
+	if registration := getRegistration(b, phoneID); registration != bPhoneReg {
+		t.Fatalf("unknown outcome changed tenant B registration: %+v", registration)
 	}
 
 	priorInvalidation := time.Now().UnixMilli()
-	_, err = store.RegisterPush(ctx, b.id, phoneID, storage.TenantPushRegistrationChange{
-		OperationID: uuid.New(), ProviderConfigID: b.routeID, Token: bPhoneToken,
-		ExpectedRegistrationID: &bPhoneReg.ID, ExpectedRegistrationVersion: bPhoneReg.RegistrationVersion,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	replaceRegistration(b, phoneID, bPhoneToken, bPhoneReg)
 	confirmedBy := time.Now()
 	assertGone := func(ts int64, preserve bool) {
 		t.Helper()
 		invalidSince.Store(ts)
 		job := submit(b, `{"title":"expired"}`, 1)
 		dispatchTasks(fanout(job, 1))
-		current, err := store.GetPushRegistration(ctx, b.id, phoneID)
-		if err != nil || current.Valid != preserve || diagnoseJob(job.ID, b.bearer).FailureCount != 1 {
-			t.Fatalf("APNs 410 timestamp %d: valid=%t, want %t, err=%v", ts, current.Valid, preserve, err)
+		current := getRegistration(b, phoneID)
+		if current.Valid != preserve || diagnoseJob(job.ID, b.bearer).FailureCount != 1 {
+			t.Fatalf("APNs 410 timestamp %d: valid=%t, want %t", ts, current.Valid, preserve)
 		}
 	}
 	assertGone(priorInvalidation, true)

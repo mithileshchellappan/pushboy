@@ -7,15 +7,16 @@ info:
     name: MIT
     url: https://opensource.org/license/mit/
   description: |
-    Use a tenant backend bearer key to manage users, read and invalidate push
-    registrations, manage topics and public APNs channels, and send direct
-    user notifications. The liveness check is public.
+    Use a tenant backend bearer key to manage users, installations, normal push
+    registrations, topics and public APNs channels, and send direct user
+    notifications. The liveness check is public.
 servers:
   - url: http://localhost:8080
     description: Local development
 tags:
   - name: Health
   - name: Users
+  - name: Devices
   - name: Tokens
   - name: Topics
   - name: Notifications
@@ -185,7 +186,13 @@ paths:
               schema:
                 type: array
                 items:
-                  $ref: "#/components/schemas/PushRegistration"
+                  allOf:
+                    - $ref: "#/components/schemas/PushRegistration"
+                    - type: object
+                      required: [ownershipVersion]
+                      properties:
+                        ownershipVersion: {type: integer, format: int64, minimum: 1}
+                        valid: {const: true}
         "401":
           $ref: "#/components/responses/TextError"
         "403":
@@ -304,6 +311,205 @@ paths:
           $ref: "#/components/responses/TextError"
         "503":
           $ref: "#/components/responses/TextError"
+
+  /v1/devices/{installationUUID}:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    put:
+      tags: [Devices]
+      operationId: enrollInstallation
+      summary: Enroll an installation or refresh its observations
+      description: |
+        Requires devices:write on a trusted backend key. Generate a random UUID per
+        installation and reuse it on refresh. First enrollment creates an anonymous
+        Pushboy user. An empty object returns the current owner and records a heartbeat.
+        Omitted observations are preserved. Location is updated only by a newer observation.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                os: {type: string, minLength: 1, maxLength: 64}
+                osVersion: {type: string, minLength: 1, maxLength: 64}
+                appVersion: {type: string, minLength: 1, maxLength: 64}
+                locale: {type: string, minLength: 1, maxLength: 64}
+                timezone: {type: string, minLength: 1, maxLength: 128}
+                notificationPermission: {type: string, enum: [notDetermined, denied, authorized, provisional, ephemeral]}
+                location:
+                  type: object
+                  additionalProperties: false
+                  required: [latitude, longitude, source, observedAt]
+                  properties:
+                    latitude: {type: number, minimum: -90, maximum: 90}
+                    longitude: {type: number, minimum: -180, maximum: 180}
+                    source: {type: string, minLength: 1, maxLength: 64}
+                    observedAt: {type: string, format: date-time, description: At most five minutes ahead of the server clock.}
+      responses:
+        "200": {$ref: "#/components/responses/InstallationOwner"}
+        "201":
+          description: A new installation and its anonymous user.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Installation"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/identify:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    post:
+      tags: [Devices]
+      operationId: identifyInstallation
+      summary: Set the account on one installation
+      description: |
+        Requires both devices:write and users:write. The backend verifies the account
+        before supplying its identified Pushboy UID or its namespaced external identity.
+        A new identity promotes the installation's anonymous UID. An existing identity
+        switches this installation to its existing account. Other installations keep their owners.
+        Retry the same operation ID and input after a lost response. An overtaken operation
+        or a stale ownership version returns 409.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operationId, expectedOwnershipVersion]
+              oneOf:
+                - required: [uid]
+                - required: [identity]
+              properties:
+                operationId: {$ref: "#/components/schemas/NonzeroUUID"}
+                expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
+                uid: {$ref: "#/components/schemas/NonzeroUUID"}
+                identity:
+                  type: object
+                  additionalProperties: false
+                  required: [namespace, externalId]
+                  properties:
+                    namespace: {type: string, minLength: 1, maxLength: 128, description: The legacy namespace is reserved.}
+                    externalId: {type: string, minLength: 1, maxLength: 512}
+      responses:
+        "200": {$ref: "#/components/responses/InstallationOwner"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/logout:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    post:
+      tags: [Devices]
+      operationId: logoutInstallation
+      summary: Log one installation out of its current account
+      description: |
+        Requires devices:write. A new logout from an identified account assigns a fresh
+        anonymous UID. If the installation is already anonymous, a new logout keeps that
+        UID and advances its ownership version. An exact retry of the latest logout returns
+        the same UID and version. The push registration stays with the installation.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operationId, expectedOwnershipVersion]
+              properties:
+                operationId: {$ref: "#/components/schemas/NonzeroUUID"}
+                expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
+      responses:
+        "200": {$ref: "#/components/responses/InstallationOwner"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/push-registration:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    get:
+      tags: [Devices]
+      operationId: getInstallationPushRegistration
+      summary: Get the current normal push registration
+      description: Requires read scope. An invalidated current registration returns its ID and version with valid set to false.
+      security: [{TenantKey: []}]
+      responses:
+        "200": {$ref: "#/components/responses/InstallationRegistration"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+    put:
+      tags: [Devices]
+      operationId: registerInstallationPush
+      summary: Register or rotate a normal push token
+      description: |
+        Requires devices:write. Use a provider configuration belonging to this app.
+        On first registration, omit expectedRegistrationId and send version 0. Later
+        confirmations and rotations require the current ID and version. An identical
+        retry of the latest accepted operation returns its result. The registration
+        advances on a new operation and rotation returns a new ID. An endpoint already
+        active on another installation in the same app and provider route returns 409.
+        Registration leaves the installation's account unchanged.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operationId, providerConfigId, token, expectedRegistrationVersion]
+              properties:
+                operationId: {$ref: "#/components/schemas/NonzeroUUID"}
+                providerConfigId: {$ref: "#/components/schemas/NonzeroUUID"}
+                token:
+                  type: string
+                  writeOnly: true
+                  minLength: 1
+                  maxLength: 4096
+                  description: Up to 4096 UTF-8 bytes after JSON decoding. APNs tokens contain an even number of hexadecimal digits.
+                expectedRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
+                expectedRegistrationVersion: {type: integer, format: int64, minimum: 0}
+              oneOf:
+                - properties: {expectedRegistrationVersion: {const: 0}, expectedRegistrationId: false}
+                - required: [expectedRegistrationId]
+                  properties: {expectedRegistrationVersion: {minimum: 1}}
+      responses:
+        "200": {$ref: "#/components/responses/InstallationRegistration"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
 
   /v1/topics:
     get:
@@ -598,6 +804,12 @@ components:
       type: http
       scheme: bearer
   parameters:
+    InstallationUUID:
+      name: installationUUID
+      in: path
+      required: true
+      description: Random, installation-scoped UUID supplied by the trusted backend.
+      schema: {$ref: "#/components/schemas/NonzeroUUID"}
     UserID:
       name: userID
       in: path
@@ -659,6 +871,16 @@ components:
         enum: [QUEUED, SCHEDULED, IN_PROGRESS, DISPATCHED, COMPLETED, FAILED]
 
   responses:
+    InstallationOwner:
+      description: Current installation, owner UID, and ownership version.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Installation"}
+    InstallationRegistration:
+      description: Current registration metadata, including its version.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/PushRegistration"}
     TextError:
       description: Plain text error response.
       content:
@@ -825,17 +1047,29 @@ components:
           type: boolean
           example: false
 
+    NonzeroUUID:
+      type: string
+      format: uuid
+      not: {const: "00000000-0000-0000-0000-000000000000"}
+
+    Installation:
+      type: object
+      required: [id, uid, ownershipVersion]
+      properties:
+        id: {$ref: "#/components/schemas/NonzeroUUID"}
+        uid: {$ref: "#/components/schemas/NonzeroUUID"}
+        ownershipVersion: {type: integer, format: int64, minimum: 1}
+
     PushRegistration:
       type: object
-      required: [id, providerConfigId, provider, registrationVersion, ownershipVersion, valid]
+      required: [id, providerConfigId, provider, registrationVersion, valid]
       properties:
         id: {type: string, format: uuid}
         providerConfigId: {type: string, format: uuid}
         provider:
           $ref: "#/components/schemas/Platform"
         registrationVersion: {type: integer, format: int64, minimum: 1}
-        ownershipVersion: {type: integer, format: int64, minimum: 1}
-        valid: {type: boolean, const: true}
+        valid: {type: boolean}
 
     Topic:
       type: object
