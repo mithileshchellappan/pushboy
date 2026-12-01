@@ -357,6 +357,69 @@ paths:
         "503":
           $ref: "#/components/responses/TextError"
 
+  /v1/users/{userID}/topics:
+    parameters:
+      - $ref: "#/components/parameters/UserID"
+    get:
+      tags: [Topics]
+      operationId: listUserTopicMemberships
+      summary: List a tenant user's topic memberships
+      description: Requires read scope. A membership appears while either lane is subscribed.
+      security: [{TenantKey: []}]
+      responses:
+        "200":
+          description: Topic memberships. An existing user with no memberships returns an empty array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TopicMembership"
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/users/{userID}/topics/{topicID}:
+    parameters:
+      - $ref: "#/components/parameters/UserID"
+      - $ref: "#/components/parameters/TopicID"
+      - name: lane
+        in: query
+        description: Omit or pass all to update both lanes. Pass lane at most once. Other query parameters and request bodies are rejected.
+        schema: {type: string, enum: [normal, liveActivity, all], default: all}
+    put:
+      tags: [Topics]
+      operationId: subscribeUserToTopic
+      summary: Subscribe a tenant user to a topic
+      description: Requires topics:write scope. Repeated subscriptions preserve each lane's existing timestamp.
+      security: [{TenantKey: []}]
+      responses:
+        "204":
+          description: The user is subscribed to the requested lanes.
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+    delete:
+      tags: [Topics]
+      operationId: unsubscribeUserFromTopic
+      summary: Unsubscribe a tenant user from a topic
+      description: Requires topics:write scope. Repeated unsubscriptions succeed while the user and topic exist.
+      security: [{TenantKey: []}]
+      responses:
+        "204":
+          description: The user is unsubscribed from the requested lanes.
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
   /v1/users/{userID}/tokens:
     parameters:
       - $ref: "#/components/parameters/UserID"
@@ -1541,6 +1604,20 @@ components:
         Name:
           type: string
           example: Broadcast
+
+    TopicMembership:
+      type: object
+      required: [topicId, normalSubscribedAt, liveActivitySubscribedAt]
+      properties:
+        topicId: {type: string, example: broadcast}
+        normalSubscribedAt:
+          type: [string, "null"]
+          format: date-time
+          description: Normal push subscription time, or null when unsubscribed from this lane.
+        liveActivitySubscribedAt:
+          type: [string, "null"]
+          format: date-time
+          description: Live Activity subscription time, or null when unsubscribed from this lane.
 
     PublishJob:
       type: object

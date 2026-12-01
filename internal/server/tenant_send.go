@@ -25,6 +25,8 @@ type tenantStore interface {
 	ListTenantTopics(context.Context, uuid.UUID) ([]storage.Topic, error)
 	GetTenantTopic(context.Context, uuid.UUID, string) (storage.Topic, error)
 	DeleteTenantTopic(context.Context, uuid.UUID, string) error
+	ListTenantTopicMemberships(context.Context, uuid.UUID, uuid.UUID) ([]storage.TenantTopicMembership, error)
+	SetTenantTopicMembership(context.Context, uuid.UUID, uuid.UUID, string, string, bool) error
 	ListTenantUserNotifications(context.Context, uuid.UUID, uuid.UUID, storage.NotificationListQuery) ([]storage.PublishJob, error)
 	ListTenantUserPushRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]storage.TenantUserPushRegistration, error)
 	InvalidateTenantUserPushRegistration(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, int64, int64) error

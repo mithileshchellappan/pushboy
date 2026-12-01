@@ -451,7 +451,7 @@ func (c *liveActivityFanoutConn) QueryContext(ctx context.Context, query string,
 		if strings.Contains(query, "live_activity_token_activities") {
 			wantArgs = 5
 			queryKind = "activity_user"
-			if strings.Contains(query, "live_activity_user_topic_subscriptions") {
+			if strings.Contains(query, "sub.legacy_la_topic_id") {
 				queryKind = "activity_topic"
 			} else if !strings.Contains(query, "lat.user_id = $2") {
 				return nil, fmt.Errorf("activity token query is missing user/topic scope: %s", query)
@@ -459,7 +459,7 @@ func (c *liveActivityFanoutConn) QueryContext(ctx context.Context, query string,
 			if c.scenario.nextStartDispatchPending() {
 				queryKind = strings.TrimPrefix(queryKind, "activity_")
 			}
-		} else if strings.Contains(query, "live_activity_user_topic_subscriptions") {
+		} else if strings.Contains(query, "sub.legacy_la_topic_id") {
 			queryKind = "topic"
 		}
 		if len(args) != wantArgs {

@@ -254,11 +254,13 @@ func (s *PostgresStore) SubscribeUserToLATopic(ctx context.Context, sub *LiveAct
 
 	row := s.db.QueryRowContext(
 		ctx,
-		`INSERT INTO live_activity_user_topic_subscriptions(id, user_id, topic_id, created_at)
+		`INSERT INTO user_topic_subscriptions(legacy_la_subscription_id, user_id, topic_id, la_subscribed_at)
 		VALUES($1, $2, $3, $4)
 		ON CONFLICT (user_id, topic_id)
-		DO UPDATE SET created_at = EXCLUDED.created_at
-		RETURNING id, user_id, topic_id, created_at`,
+		DO UPDATE SET
+			legacy_la_subscription_id = COALESCE(user_topic_subscriptions.legacy_la_subscription_id, EXCLUDED.legacy_la_subscription_id),
+			la_subscribed_at = COALESCE(user_topic_subscriptions.la_subscribed_at, EXCLUDED.la_subscribed_at)
+		RETURNING legacy_la_subscription_id, user_id, topic_id, la_subscribed_at`,
 		sub.ID,
 		sub.UserID,
 		sub.TopicID,
@@ -1268,8 +1270,8 @@ WITH pending_start AS MATERIALIZED (
        SELECT lat.id, lat.user_id, lat.platform, lat.token_type, lat.token, lat.supports_broadcast_channels,
               lat.created_at, lat.last_seen_at, lat.expires_at, lat.invalidated_at
        FROM live_activity_tokens lat
-       JOIN live_activity_user_topic_subscriptions sub
-         ON sub.user_id = lat.user_id AND sub.topic_id = $2
+       JOIN user_topic_subscriptions sub
+         ON sub.user_id = lat.user_id AND sub.legacy_la_topic_id = $2
        WHERE lat.id > $3
          AND lat.invalidated_at IS NULL
          AND (lat.expires_at IS NULL OR lat.expires_at > NOW())
@@ -1282,8 +1284,8 @@ WITH pending_start AS MATERIALIZED (
               lat.created_at, lat.last_seen_at, lat.expires_at, lat.invalidated_at
        FROM live_activity_token_activities lata
        JOIN live_activity_tokens lat ON lat.id = lata.token_id
-       JOIN live_activity_user_topic_subscriptions sub
-         ON sub.user_id = lat.user_id AND sub.topic_id = $2
+       JOIN user_topic_subscriptions sub
+         ON sub.user_id = lat.user_id AND sub.legacy_la_topic_id = $2
        WHERE lata.activity_id = $1
          AND lata.token_id > $3
          AND lat.invalidated_at IS NULL
@@ -1315,9 +1317,9 @@ const laTokenBatchByTopicQuery = `
        SELECT lat.id, lat.user_id, lat.platform, lat.token_type, lat.token, lat.supports_broadcast_channels,
               lat.created_at, lat.last_seen_at, lat.expires_at, lat.invalidated_at
        FROM live_activity_tokens lat
-       JOIN live_activity_user_topic_subscriptions sub
+       JOIN user_topic_subscriptions sub
          ON sub.user_id = lat.user_id
-         AND sub.topic_id = $1
+         AND sub.legacy_la_topic_id = $1
        WHERE lat.id > $2
          AND lat.invalidated_at IS NULL
          AND (lat.expires_at IS NULL OR lat.expires_at > NOW())

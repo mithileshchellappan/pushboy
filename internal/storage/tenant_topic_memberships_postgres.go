@@ -1,0 +1,109 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+)
+
+func (s *PostgresStore) SetTenantTopicMembership(ctx context.Context, tenantID, uid uuid.UUID, topicID, lane string, subscribed bool) error {
+	normal := lane == TopicMembershipLaneAll || lane == TopicMembershipLaneNormal
+	liveActivity := lane == TopicMembershipLaneAll || lane == TopicMembershipLaneLiveActivity
+	if !normal && !liveActivity {
+		return ErrInvalidTenantResource
+	}
+	if !validTenantResourceText(topicID, 128) || topicID == "." || topicID == ".." {
+		return Errors.NotFound
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return fmt.Errorf("begin tenant topic membership change: %w", err)
+	}
+	defer tx.Rollback()
+
+	var parent int
+	err = tx.QueryRowContext(ctx, `
+		SELECT 1
+		FROM users u JOIN topics t ON t.tenant_id = u.tenant_id AND t.id = $3
+		WHERE u.tenant_id = $1 AND u.uid = $2 AND u.deleted_at IS NULL
+		FOR NO KEY UPDATE OF u FOR KEY SHARE OF t
+	`, tenantID, uid, topicID).Scan(&parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Errors.NotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock tenant topic membership parents: %w", err)
+	}
+
+	if subscribed {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO user_topic_subscriptions (tenant_id, user_uid, topic_id, normal_subscribed_at, la_subscribed_at)
+			VALUES ($1, $2, $3, CASE WHEN $4 THEN statement_timestamp() END, CASE WHEN $5 THEN statement_timestamp() END)
+			ON CONFLICT (tenant_id, user_uid, topic_id) DO UPDATE
+			SET normal_subscribed_at = COALESCE(user_topic_subscriptions.normal_subscribed_at, EXCLUDED.normal_subscribed_at),
+			    la_subscribed_at = COALESCE(user_topic_subscriptions.la_subscribed_at, EXCLUDED.la_subscribed_at)
+			WHERE (user_topic_subscriptions.normal_subscribed_at IS NULL AND $4)
+			   OR (user_topic_subscriptions.la_subscribed_at IS NULL AND $5)
+		`, tenantID, uid, topicID, normal, liveActivity)
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			WITH removed AS (
+				DELETE FROM user_topic_subscriptions
+				WHERE tenant_id = $1 AND user_uid = $2 AND topic_id = $3
+				  AND (($4 AND $5) OR ($4 AND la_subscribed_at IS NULL) OR ($5 AND normal_subscribed_at IS NULL))
+			)
+			UPDATE user_topic_subscriptions
+			SET normal_subscribed_at = CASE WHEN $4 THEN NULL ELSE normal_subscribed_at END,
+			    la_subscribed_at = CASE WHEN $5 THEN NULL ELSE la_subscribed_at END
+			WHERE tenant_id = $1 AND user_uid = $2 AND topic_id = $3 AND NOT ($4 AND $5)
+			  AND normal_subscribed_at IS NOT NULL AND la_subscribed_at IS NOT NULL
+		`, tenantID, uid, topicID, normal, liveActivity)
+	}
+	if err != nil {
+		return fmt.Errorf("change tenant topic membership: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tenant topic membership change: %w", err)
+	}
+	return nil
+}
+
+func (s *PostgresStore) ListTenantTopicMemberships(ctx context.Context, tenantID, uid uuid.UUID) ([]TenantTopicMembership, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.topic_id, s.normal_subscribed_at, s.la_subscribed_at
+		FROM users u
+		LEFT JOIN user_topic_subscriptions s ON s.tenant_id = u.tenant_id AND s.user_uid = u.uid
+		WHERE u.tenant_id = $1 AND u.uid = $2 AND u.deleted_at IS NULL
+		ORDER BY s.topic_id
+	`, tenantID, uid)
+	if err != nil {
+		return nil, fmt.Errorf("list tenant topic memberships: %w", err)
+	}
+	defer rows.Close()
+
+	memberships := []TenantTopicMembership{}
+	foundUser := false
+	for rows.Next() {
+		foundUser = true
+		var topicID sql.NullString
+		var membership TenantTopicMembership
+		if err := rows.Scan(&topicID, &membership.NormalSubscribedAt, &membership.LiveActivitySubscribedAt); err != nil {
+			return nil, fmt.Errorf("scan tenant topic membership: %w", err)
+		}
+		if topicID.Valid {
+			membership.TopicID = topicID.String
+			memberships = append(memberships, membership)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !foundUser {
+		return nil, Errors.NotFound
+	}
+	return memberships, nil
+}
