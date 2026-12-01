@@ -115,10 +115,13 @@ Migration 26 is forward-only. To return to an older release, stop Pushboy, resto
 
 If a 29 → 28 rollback fails with `cannot roll back push invalidation diagnostics while invalidation metadata exists` (SQLSTATE `55000`), PostgreSQL leaves the schema at 29 and golang-migrate records version 28 as dirty. Keep all Pushboy processes stopped. From the release directory for schema 29, export `DATABASE_URL` for the affected database and schema, using the same target as the failed rollback.
 
-For the inspection, set `PUSHBOY_PSQL_URL` to a libpq-compatible URL for the same database and schema. Reuse `DATABASE_URL` if it is already compatible. If it has a `search_path` query parameter, move that setting into `options`, appending it to any existing options and preserving the other connection settings. For example, replace `?sslmode=require&search_path=pushboy&options=-c%20statement_timeout%3D5s` with `?sslmode=require&options=-c%20statement_timeout%3D5s%20-c%20search_path%3Dpushboy`. Quote the full URL when assigning it in the shell.
+For the inspection, set `PUSHBOY_PSQL_URL` to a libpq-compatible URL for the same database. Omit the Go driver's `search_path` query parameter and preserve the applicable connection and TLS settings. Set `PUSHBOY_MIGRATION_SCHEMA` to the exact schema the failed rollback used. For example, with `search_path` set to `pushboy, public` and `current_schema()` equal to `pushboy`, use `pushboy`. Quote both values when assigning them in the shell.
 
 ```bash
-psql -X -v ON_ERROR_STOP=1 "${PUSHBOY_PSQL_URL:?Set PUSHBOY_PSQL_URL for the affected database and schema}" <<'SQL'
+psql -X -v ON_ERROR_STOP=1 -v migration_schema="${PUSHBOY_MIGRATION_SCHEMA:?Set the exact migration schema}" \
+  "${PUSHBOY_PSQL_URL:?Set the inspection database URL}" <<'SQL'
+BEGIN READ ONLY;
+SET LOCAL search_path TO :"migration_schema";
 SELECT current_database(), current_schema();
 SELECT version, dirty FROM schema_migrations;
 SELECT column_name, data_type, is_nullable
@@ -129,6 +132,7 @@ SELECT pg_get_constraintdef(oid)
 FROM pg_constraint
 WHERE conrelid = 'tokens'::regclass AND conname = 'tokens_tenant_invalidation_check'
   AND contype = 'c' AND convalidated;
+COMMIT;
 SQL
 ```
 
