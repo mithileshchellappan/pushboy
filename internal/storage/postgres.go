@@ -846,44 +846,31 @@ func (s *PostgresStore) ListUserNotifications(ctx context.Context, userID string
 	rows, err := s.db.QueryContext(
 		ctx,
 		`WITH eligible_jobs AS (
-			SELECT
-				pj.id,
-				pj.topic_id,
-				pj.user_id,
-				pj.payload,
-				pj.status,
-				pj.total_count,
-				pj.success_count,
-				pj.failure_count,
-				pj.created_at,
-				pj.completed_at,
-				pj.scheduled_at,
-				COALESCE(pj.scheduled_at, pj.created_at) AS effective_at
-			FROM publish_jobs pj
-			WHERE pj.user_id = $1 AND pj.tenant_id IS NULL
-
+			(
+				SELECT pj.*
+				FROM publish_jobs pj
+				WHERE pj.user_id = $1 AND pj.tenant_id IS NULL
+					AND ($2 = '' OR pj.status = $2)
+					AND ($3::timestamptz IS NULL
+						OR (COALESCE(pj.scheduled_at, pj.created_at), pj.id) < ($3::timestamptz, $4))
+				ORDER BY COALESCE(pj.scheduled_at, pj.created_at) DESC, pj.id DESC
+				LIMIT $5
+			)
 			UNION ALL
-
-			SELECT
-				pj.id,
-				pj.topic_id,
-				pj.user_id,
-				pj.payload,
-				pj.status,
-				pj.total_count,
-				pj.success_count,
-				pj.failure_count,
-				pj.created_at,
-				pj.completed_at,
-				pj.scheduled_at,
-				COALESCE(pj.scheduled_at, pj.created_at) AS effective_at
-			FROM publish_jobs pj
-			INNER JOIN user_topic_subscriptions sub
-				ON sub.topic_id = pj.topic_id
-				AND sub.user_id = $1
-				AND sub.tenant_id IS NULL
-			WHERE pj.topic_id IS NOT NULL AND pj.tenant_id IS NULL
-				AND COALESCE(pj.scheduled_at, pj.created_at) >= sub.normal_subscribed_at
+			SELECT pj.*
+			FROM user_topic_subscriptions sub
+			CROSS JOIN LATERAL (
+				SELECT pj.*
+				FROM publish_jobs pj
+				WHERE pj.topic_id = sub.topic_id AND pj.tenant_id IS NULL
+					AND COALESCE(pj.scheduled_at, pj.created_at) >= sub.normal_subscribed_at
+					AND ($2 = '' OR pj.status = $2)
+					AND ($3::timestamptz IS NULL
+						OR (COALESCE(pj.scheduled_at, pj.created_at), pj.id) < ($3::timestamptz, $4))
+				ORDER BY COALESCE(pj.scheduled_at, pj.created_at) DESC, pj.id DESC
+				LIMIT $5
+			) pj
+			WHERE sub.user_id = $1 AND sub.tenant_id IS NULL AND sub.normal_subscribed_at IS NOT NULL
 		)
 		SELECT
 			id,
@@ -901,12 +888,7 @@ func (s *PostgresStore) ListUserNotifications(ctx context.Context, userID string
 			0,
 			0
 		FROM eligible_jobs
-		WHERE ($2 = '' OR status = $2)
-			AND (
-				$3::timestamptz IS NULL
-				OR (effective_at, id) < ($3::timestamptz, $4)
-			)
-		ORDER BY effective_at DESC, id DESC
+		ORDER BY COALESCE(scheduled_at, created_at) DESC, id DESC
 		LIMIT $5`,
 		userID,
 		string(query.Status),
