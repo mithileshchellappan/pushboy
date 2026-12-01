@@ -108,6 +108,57 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request, tenantID 
 	}
 }
 
+func (s *Server) handleGetUserProperties(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	uid, ok := tenantUserUID(r)
+	if !ok {
+		http.Error(w, "User not found", http.StatusNotFound)
+		return
+	}
+
+	properties, err := s.store.GetTenantUserProperties(r.Context(), tenantID, uid)
+	switch {
+	case errors.Is(err, storage.Errors.NotFound):
+		http.Error(w, "User not found", http.StatusNotFound)
+	case err != nil:
+		http.Error(w, "Error getting user properties", http.StatusInternalServerError)
+		log.Printf("Error getting tenant user properties: %v", err)
+	default:
+		s.respond(w, r, properties, http.StatusOK)
+	}
+}
+
+func (s *Server) handleUpdateUserProperties(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	uid, ok := tenantUserUID(r)
+	if !ok {
+		http.Error(w, "User not found", http.StatusNotFound)
+		return
+	}
+
+	var properties storage.TenantUserProperties
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+		"traits":      &properties.Traits,
+		"preferences": &properties.Preferences,
+	}) ||
+		(len(properties.Traits) != 0 && properties.Traits[0] != '{') ||
+		(len(properties.Preferences) != 0 && properties.Preferences[0] != '{') {
+		http.Error(w, "Invalid user properties", http.StatusBadRequest)
+		return
+	}
+
+	err := s.store.UpdateTenantUserProperties(r.Context(), tenantID, uid, properties)
+	switch {
+	case errors.Is(err, storage.ErrInvalidTenantResource):
+		http.Error(w, "Invalid user properties", http.StatusBadRequest)
+	case errors.Is(err, storage.Errors.NotFound):
+		http.Error(w, "User not found", http.StatusNotFound)
+	case err != nil:
+		http.Error(w, "Error updating user properties", http.StatusInternalServerError)
+		log.Printf("Error updating tenant user properties: %v", err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func (s *Server) handleLinkUserIdentity(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	uid, ok := tenantUserUID(r)
 	if !ok {

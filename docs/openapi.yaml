@@ -281,6 +281,81 @@ paths:
         "503":
           $ref: "#/components/responses/TextError"
 
+  /v1/users/{userID}/properties:
+    parameters:
+      - $ref: "#/components/parameters/UserID"
+    get:
+      tags: [Users]
+      summary: Get a tenant user's traits and preferences
+      description: |
+        Requires a backend key with read scope. Returns both JSON objects, with an
+        empty object for each field that has never been set. The objects belong to
+        the Pushboy UID and stay with that UID when an installation changes owner.
+        An invalid, unknown, or foreign-tenant UID returns 404.
+      security:
+        - TenantKey: []
+      responses:
+        "200":
+          description: The user's traits and preferences.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantUserProperties"
+        "401":
+          $ref: "#/components/responses/TextError"
+        "403":
+          $ref: "#/components/responses/TextError"
+        "404":
+          $ref: "#/components/responses/TextError"
+        "500":
+          $ref: "#/components/responses/TextError"
+        "503":
+          $ref: "#/components/responses/TextError"
+    patch:
+      tags: [Users]
+      summary: Replace a tenant user's traits or preferences
+      description: |
+        Requires a backend key with users:write scope. Send traits, preferences,
+        or both. Each field can appear once and must be a non-null JSON object.
+        Each supplied object replaces the entire previous object. Omitted fields
+        keep their current values. Send {} as a field value to clear it.
+        Pushboy stores these as opaque data. Updating them leaves account identities,
+        installation ownership, push registrations, and notification consent unchanged.
+        The request body is limited to 16 KiB, and each object's normalized
+        PostgreSQL jsonb text is limited to 8192 bytes. The same per-object
+        budget limits exponent expansion across submitted numbers before normalization.
+        An invalid, unknown, or foreign-tenant UID returns 404.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTenantUserPropertiesRequest"
+            example:
+              traits: {subscriptionLevel: premium}
+              preferences: {theme: dark}
+      responses:
+        "204":
+          description: User properties updated.
+        "400":
+          description: Invalid JSON body or size limit exceeded.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/TextError"
+        "403":
+          $ref: "#/components/responses/TextError"
+        "404":
+          $ref: "#/components/responses/TextError"
+        "500":
+          $ref: "#/components/responses/TextError"
+        "503":
+          $ref: "#/components/responses/TextError"
+
   /v1/users/{userID}/tokens:
     parameters:
       - $ref: "#/components/parameters/UserID"
@@ -1215,6 +1290,22 @@ components:
           maxLength: 512
           description: Non-blank external account identifier.
           example: abc
+
+    TenantUserProperties:
+      type: object
+      additionalProperties: false
+      required: [traits, preferences]
+      properties:
+        traits: {type: object, additionalProperties: true}
+        preferences: {type: object, additionalProperties: true}
+
+    UpdateTenantUserPropertiesRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        traits: {type: object, additionalProperties: true}
+        preferences: {type: object, additionalProperties: true}
 
     CreateTopicRequest:
       type: object
