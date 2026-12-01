@@ -31,6 +31,7 @@ type tenantStore interface {
 	IssueServerKey(context.Context, storage.ServerKeyAccess, []string, *time.Time) (uuid.UUID, string, error)
 	RevokeServerKey(context.Context, storage.ServerKeyAccess, uuid.UUID) error
 	CreateTenantUser(context.Context, uuid.UUID, *storage.TenantUserIdentity, *uuid.UUID) (storage.TenantUser, error)
+	LinkTenantUserIdentity(context.Context, uuid.UUID, uuid.UUID, storage.TenantUserIdentity) error
 	ListTenantUsers(context.Context, uuid.UUID, storage.PageQuery) ([]storage.TenantUserListItem, error)
 	GetTenantUser(context.Context, uuid.UUID, uuid.UUID) (storage.TenantUser, error)
 	DeleteTenantUser(context.Context, uuid.UUID, uuid.UUID) error

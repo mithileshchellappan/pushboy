@@ -108,6 +108,39 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request, tenantID 
 	}
 }
 
+func (s *Server) handleLinkUserIdentity(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	uid, ok := tenantUserUID(r)
+	if !ok {
+		http.Error(w, "User not found", http.StatusNotFound)
+		return
+	}
+
+	var identity storage.TenantUserIdentity
+	fields := map[string]any{
+		"namespace":  &identity.Namespace,
+		"externalId": &identity.ExternalID,
+	}
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, fields) || len(fields) != 0 {
+		http.Error(w, "Invalid user identity", http.StatusBadRequest)
+		return
+	}
+
+	err := s.store.LinkTenantUserIdentity(r.Context(), tenantID, uid, identity)
+	switch {
+	case errors.Is(err, storage.ErrInvalidTenantResource):
+		http.Error(w, "Invalid user identity", http.StatusBadRequest)
+	case errors.Is(err, storage.Errors.NotFound):
+		http.Error(w, "User not found", http.StatusNotFound)
+	case errors.Is(err, storage.Errors.Conflict):
+		http.Error(w, "Identity already belongs to another user or target user has no external identity", http.StatusConflict)
+	case err != nil:
+		http.Error(w, "Error linking user identity", http.StatusInternalServerError)
+		log.Printf("Error linking tenant user identity: %v", err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	uid, ok := tenantUserUID(r)
 	if !ok {

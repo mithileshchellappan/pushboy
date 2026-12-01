@@ -154,6 +154,83 @@ func TestConcurrentTenantUserCreationRollsBackDuplicateIdentities(t *testing.T) 
 	}
 }
 
+func TestConcurrentTenantUserIdentityLinks(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := createTenantResourceTestTenant(t, store)
+	var users [2]TenantUser
+	for i := range users {
+		identity := TenantUserIdentity{Namespace: "account", ExternalID: strconv.Itoa(i)}
+		var err error
+		users[i], err = store.CreateTenantUser(ctx, tenant, &identity, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alias := TenantUserIdentity{Namespace: "other", ExternalID: " Reused ID "}
+	var results [8]error
+	runLAChannelConcurrent(len(results), func(i int) {
+		results[i] = store.LinkTenantUserIdentity(ctx, tenant, users[i%len(users)].UID, alias)
+	})
+	var owner uuid.UUID
+	err := store.db.QueryRowContext(ctx, `
+		SELECT user_uid FROM tenant_user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3
+	`, tenant, alias.Namespace, alias.ExternalID).Scan(&owner)
+	if err != nil || (owner != users[0].UID && owner != users[1].UID) {
+		t.Fatalf("stored identity owner = %s, %v", owner, err)
+	}
+	for i, err := range results {
+		if users[i%len(users)].UID == owner {
+			if err != nil {
+				t.Fatalf("winning owner's link = %v, want success", err)
+			}
+		} else if !errors.Is(err, Errors.Conflict) {
+			t.Fatalf("other owner's link = %v, want Conflict", err)
+		}
+	}
+}
+
+func TestTenantUserIdentityLinkScope(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := createTenantResourceTestTenant(t, store)
+	otherTenant := createTenantResourceTestTenant(t, store)
+	primary := TenantUserIdentity{Namespace: "account", ExternalID: "id"}
+	user, err := store.CreateTenantUser(ctx, tenant, &primary, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherUser, err := store.CreateTenantUser(ctx, otherTenant, &primary, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anonymous, err := store.CreateTenantUser(ctx, tenant, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.LinkTenantUserIdentity(ctx, tenant, otherUser.UID, primary); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("foreign user with a locally bound identity = %v, want NotFound", err)
+	}
+	alias := TenantUserIdentity{Namespace: "external", ExternalID: primary.ExternalID}
+	if err := store.LinkTenantUserIdentity(ctx, tenant, anonymous.UID, alias); !errors.Is(err, Errors.Conflict) {
+		t.Fatalf("first identity link on an anonymous user = %v, want Conflict", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, 'identified')`, tenant, otherUser.UID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LinkTenantUserIdentity(ctx, tenant, otherUser.UID, alias); !errors.Is(err, Errors.Conflict) {
+		t.Fatalf("first identity link on an identified user with a mapping in another tenant only = %v, want Conflict", err)
+	}
+	if err := store.LinkTenantUserIdentity(ctx, tenant, user.UID, alias); err != nil {
+		t.Fatalf("same external ID under a different namespace = %v", err)
+	}
+	if err := store.LinkTenantUserIdentity(ctx, otherTenant, otherUser.UID, alias); err != nil {
+		t.Fatalf("same identity under another tenant = %v", err)
+	}
+}
+
 func TestTenantUserCreationReplay(t *testing.T) {
 	ctx := t.Context()
 	store := tenantKeyManagementStore(t)
@@ -294,6 +371,14 @@ func TestTenantResourceCreateRejectsInvalidFields(t *testing.T) {
 	} {
 		if _, err := store.CreateTenantUser(ctx, tenantID, &identity, nil); !errors.Is(err, ErrInvalidTenantResource) {
 			t.Fatalf("invalid tenant user create = %v, want ErrInvalidTenantResource", err)
+		}
+		if err := store.LinkTenantUserIdentity(ctx, tenantID, uuid.New(), identity); !errors.Is(err, ErrInvalidTenantResource) {
+			t.Fatalf("invalid tenant user identity link = %v, want ErrInvalidTenantResource", err)
+		}
+		if _, err := store.IdentifyInstallation(ctx, tenantID, uuid.New(), InstallationOwnershipChange{
+			OperationID: uuid.New(), ExpectedOwnershipVersion: 1,
+		}, InstallationIdentification{Identity: &identity}); err != ErrInvalidTenantResource {
+			t.Fatalf("invalid installation identity = %v, want ErrInvalidTenantResource", err)
 		}
 	}
 	for _, topic := range []Topic{

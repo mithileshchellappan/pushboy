@@ -62,6 +62,7 @@ func (s *Server) setupRouter() chi.Router {
 			r.Post("/", s.tenantRoute("users:write", s.handleCreateUser))
 			r.Get("/{userID}", s.tenantRoute("read", s.handleGetUser))
 			r.Delete("/{userID}", s.tenantRoute("users:write", s.handleDeleteUser))
+			r.Post("/{userID}/identities", s.tenantRoute("users:write", s.handleLinkUserIdentity))
 			r.Get("/{userID}/tokens", s.tenantRoute("read", s.handleGetUserTokens))
 			r.Delete("/{userID}/tokens/{tokenID}", s.tenantRoute("devices:write", s.handleDeleteToken))
 			r.Get("/{userID}/notifications", s.tenantRoute("read", s.handleListUserNotifications))
