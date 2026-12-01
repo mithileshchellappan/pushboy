@@ -115,8 +115,10 @@ Migration 26 is forward-only. To return to an older release, stop Pushboy, resto
 
 If a 29 → 28 rollback fails with `cannot roll back push invalidation diagnostics while invalidation metadata exists` (SQLSTATE `55000`), PostgreSQL leaves the schema at 29 and golang-migrate records version 28 as dirty. Keep all Pushboy processes stopped. From the release directory for schema 29, export `DATABASE_URL` for the affected database and schema, using the same target as the failed rollback.
 
+For the inspection, set `PUSHBOY_PSQL_URL` to a libpq-compatible URL for the same database and schema. Reuse `DATABASE_URL` if it is already compatible. If it has a `search_path` query parameter, move that setting into `options`, appending it to any existing options and preserving the other connection settings. For example, replace `?sslmode=require&search_path=pushboy&options=-c%20statement_timeout%3D5s` with `?sslmode=require&options=-c%20statement_timeout%3D5s%20-c%20search_path%3Dpushboy`. Quote the full URL when assigning it in the shell.
+
 ```bash
-psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" <<'SQL'
+psql -X -v ON_ERROR_STOP=1 "${PUSHBOY_PSQL_URL:?Set PUSHBOY_PSQL_URL for the affected database and schema}" <<'SQL'
 SELECT current_database(), current_schema();
 SELECT version, dirty FROM schema_migrations;
 SELECT column_name, data_type, is_nullable
