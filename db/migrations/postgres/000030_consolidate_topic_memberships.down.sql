@@ -52,5 +52,7 @@ ALTER TABLE user_topic_subscriptions RENAME COLUMN normal_subscribed_at TO creat
 
 CREATE INDEX idx_user_topic_subscriptions_topic_id ON user_topic_subscriptions(topic_id);
 CREATE INDEX idx_user_topic_subscriptions_topic_user ON user_topic_subscriptions(topic_id, user_id);
+CREATE INDEX idx_user_topic_subscriptions_topic_created_user
+    ON user_topic_subscriptions(topic_id, created_at DESC, user_id DESC);
 
 COMMIT;

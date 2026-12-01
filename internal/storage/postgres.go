@@ -609,9 +609,7 @@ func (s *PostgresStore) ListTopicSubscribers(ctx context.Context, topicID string
 		`SELECT u.id, u.created_at, sub.normal_subscribed_at
 		FROM user_topic_subscriptions sub
 		INNER JOIN users u ON u.id = sub.user_id AND u.tenant_id IS NULL
-		WHERE sub.topic_id = $1
-			AND sub.tenant_id IS NULL
-			AND sub.normal_subscribed_at IS NOT NULL
+		WHERE sub.legacy_normal_topic_id = $1
 			AND (
 				$2::timestamptz IS NULL
 				OR (sub.normal_subscribed_at, sub.user_id) < ($2::timestamptz, $3)

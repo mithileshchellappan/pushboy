@@ -51,7 +51,8 @@ ON CONFLICT (user_id, topic_id) DO UPDATE SET
     la_subscribed_at = EXCLUDED.la_subscribed_at;
 
 DROP TABLE live_activity_user_topic_subscriptions;
-DROP INDEX idx_user_topic_subscriptions_topic_id, idx_user_topic_subscriptions_topic_user;
+DROP INDEX idx_user_topic_subscriptions_topic_id, idx_user_topic_subscriptions_topic_user,
+    idx_user_topic_subscriptions_topic_created_user;
 
 CREATE INDEX user_topic_subscriptions_normal_fanout_idx
     ON user_topic_subscriptions (legacy_normal_topic_id, user_id)
@@ -59,6 +60,9 @@ CREATE INDEX user_topic_subscriptions_normal_fanout_idx
 CREATE INDEX user_topic_subscriptions_la_fanout_idx
     ON user_topic_subscriptions (legacy_la_topic_id, user_id)
     WHERE legacy_la_topic_id IS NOT NULL;
+CREATE INDEX user_topic_subscriptions_legacy_subscribers_idx
+    ON user_topic_subscriptions (legacy_normal_topic_id, normal_subscribed_at DESC, user_id DESC)
+    WHERE legacy_normal_topic_id IS NOT NULL;
 
 CREATE INDEX user_topic_subscriptions_tenant_topic_idx
     ON user_topic_subscriptions (tenant_id, topic_id) WHERE tenant_id IS NOT NULL;
