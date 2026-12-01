@@ -38,8 +38,8 @@ type InstallationLocation struct {
 	ObservedAt time.Time
 }
 
-func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uuid.UUID, observations InstallationObservations) (TenantInstallation, bool, error) {
-	if id == uuid.Nil {
+func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uuid.UUID, observations InstallationObservations, owner *uuid.UUID) (TenantInstallation, bool, error) {
+	if id == uuid.Nil || owner != nil && *owner == uuid.Nil {
 		return TenantInstallation{}, false, ErrInvalidTenantResource
 	}
 	for _, field := range []*string{observations.OS, observations.OSVersion, observations.AppVersion, observations.Locale} {
@@ -79,6 +79,17 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 	}
 
 	device := TenantInstallation{ID: id}
+	if owner != nil {
+		err := tx.QueryRowContext(ctx, `
+			SELECT uid FROM users WHERE tenant_id = $1 AND uid = $2 AND kind = 'identified' AND deleted_at IS NULL
+			FOR SHARE`, tenantID, *owner).Scan(&device.UID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TenantInstallation{}, false, Errors.NotFound
+		}
+		if err != nil {
+			return TenantInstallation{}, false, fmt.Errorf("lock enrollment owner: %w", err)
+		}
+	}
 	args := []any{tenantID, id, observations.OS, observations.OSVersion, observations.AppVersion, observations.Locale,
 		observations.Timezone, observations.NotificationPermission, latitude, longitude, source, observedAt}
 
@@ -100,16 +111,16 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 					(d.location_observed_at IS NULL OR $12 > d.location_observed_at) AS is_newer) incoming
 			)
 		WHERE d.tenant_id = $1 AND d.id = $2 AND d.retired_at IS NULL AND d.origin = 'registered'
-		RETURNING d.user_uid, d.ownership_version`, args...).Scan(&device.UID, &device.OwnershipVersion)
+		  AND ($13::uuid IS NULL OR d.user_uid = $13)
+		RETURNING d.user_uid, d.ownership_version`, append(args, owner)...).Scan(&device.UID, &device.OwnershipVersion)
 
 	created := errors.Is(err, sql.ErrNoRows)
 	if created {
-		device.UID, err = uuid.NewRandom()
-		if err != nil {
-			return TenantInstallation{}, false, fmt.Errorf("generate anonymous user UID: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, 'anonymous')`, tenantID, device.UID); err != nil {
-			return TenantInstallation{}, false, fmt.Errorf("create installation owner: %w", err)
+		if owner == nil {
+			device.UID, err = createInstallationOwner(ctx, tx, tenantID, "anonymous")
+			if err != nil {
+				return TenantInstallation{}, false, err
+			}
 		}
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO tenant_devices (tenant_id, id, os, os_version, app_version, locale, timezone,
@@ -120,14 +131,18 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 			RETURNING ownership_version`, append(args, device.UID)...).Scan(&device.OwnershipVersion)
 		if errors.Is(err, sql.ErrNoRows) {
 			var retired bool
+			var origin string
 			err := tx.QueryRowContext(ctx, `
-				SELECT retired_at IS NOT NULL FROM tenant_devices WHERE tenant_id = $1 AND id = $2`,
-				tenantID, id).Scan(&retired)
+				SELECT retired_at IS NOT NULL, origin FROM tenant_devices WHERE tenant_id = $1 AND id = $2`,
+				tenantID, id).Scan(&retired, &origin)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return TenantInstallation{}, false, fmt.Errorf("check unavailable installation: %w", err)
 			}
 			if retired {
 				return TenantInstallation{}, false, ErrTenantInstallationRetired
+			}
+			if owner != nil && origin == "registered" {
+				return TenantInstallation{}, false, ErrInstallationOwnershipConflict
 			}
 			return TenantInstallation{}, false, Errors.NotFound
 		}
