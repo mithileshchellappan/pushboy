@@ -49,7 +49,10 @@ func (s *Server) setupRouter() chi.Router {
 	r.Use(middleware.Recoverer)
 
 	r.Route("/v1", func(r chi.Router) {
+		r.Use(redactKeyRequestURI)
 		r.Use(middleware.Logger)
+		r.Post("/keys", s.actorRoute("keys:manage", s.handleIssueServerKey))
+		r.Delete("/keys/{keyID}", s.actorRoute("keys:manage", s.handleRevokeServerKey))
 		r.Get("/ping", s.handlePing)
 		r.Get("/notifications/{jobID}", s.tenantRoute("read", s.handleGetJobStatus))
 		r.Get("/notifications/{jobID}/receipts", s.tenantRoute("read", s.handleUserJobReceipts))

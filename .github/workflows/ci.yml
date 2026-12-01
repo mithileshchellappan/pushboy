@@ -74,6 +74,7 @@ jobs:
                   ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
                   ["server", "TestTenantUserSendIsolation"],
                   ["server", "TestTenantTopicCRUD"],
+                  ["server", "TestTenantServerKeyManagement"],
                   ["server", "TestTenantLiveActivityChannelHTTP"]
                 ][]; . as [$package, $test] |
                   any($events[]; .Action == "pass" and

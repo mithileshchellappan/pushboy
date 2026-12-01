@@ -28,6 +28,8 @@ type tenantStore interface {
 	ListTenantUserPushRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]storage.TenantUserPushRegistration, error)
 	InvalidateTenantUserPushRegistration(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, int64, int64) error
 	AuthenticateServerKey(context.Context, string) (storage.ServerKeyAccess, error)
+	IssueServerKey(context.Context, storage.ServerKeyAccess, []string, *time.Time) (uuid.UUID, string, error)
+	RevokeServerKey(context.Context, storage.ServerKeyAccess, uuid.UUID) error
 	CreateTenantUser(context.Context, uuid.UUID, *storage.TenantUserIdentity, *uuid.UUID) (storage.TenantUser, error)
 	ListTenantUsers(context.Context, uuid.UUID, storage.PageQuery) ([]storage.TenantUserListItem, error)
 	GetTenantUser(context.Context, uuid.UUID, uuid.UUID) (storage.TenantUser, error)
@@ -39,6 +41,12 @@ type tenantStore interface {
 }
 
 func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *http.Request, uuid.UUID), additionalScopes ...string) http.HandlerFunc {
+	return s.actorRoute(scope, func(w http.ResponseWriter, r *http.Request, actor storage.ServerKeyAccess) {
+		handler(w, r, actor.TenantID)
+	}, additionalScopes...)
+}
+
+func (s *Server) actorRoute(scope string, handler func(http.ResponseWriter, *http.Request, storage.ServerKeyAccess), additionalScopes ...string) http.HandlerFunc {
 	scopes := append([]string{scope}, additionalScopes...)
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -55,7 +63,7 @@ func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *ht
 							return
 						}
 					}
-					handler(w, r, actor.TenantID)
+					handler(w, r, actor)
 					return
 				case !errors.Is(err, storage.ErrInvalidServerKey):
 					http.Error(w, "Key verification unavailable", http.StatusServiceUnavailable)
@@ -63,9 +71,13 @@ func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *ht
 				}
 			}
 		}
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		writeUnauthorizedServerKey(w)
 	}
+}
+
+func writeUnauthorizedServerKey(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	http.Error(w, "Unauthorized", http.StatusUnauthorized)
 }
 
 func (s *Server) handleUserJobReceipts(w http.ResponseWriter, r *http.Request, tid uuid.UUID) {
