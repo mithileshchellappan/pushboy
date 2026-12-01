@@ -77,7 +77,7 @@ npx --yes @redocly/cli@2.30.6 lint docs/openapi.yaml
 git diff --check
 ```
 
-Add a regression test that fails for the reported behavior. After changing a workflow that spans API routes, build and start Pushboy against disposable PostgreSQL and call those routes over HTTP. Pass the ID returned by one call into the next. Check both the result and what another tenant can see.
+Add a regression test that fails for the reported behavior. Build the Docker image or run a Compose smoke test when deployment files change.
 
 For the user send flow, set `PUSHBOY_SMOKE_KEY` and `PUSHBOY_SMOKE_OTHER_KEY` to backend keys from two different disposable tenants. Run `bash scripts/smoke-user-send.sh http://127.0.0.1:8080/v1`. It retries anonymous user creation, sends to the returned UID, and checks job completion, receipts, and tenant isolation. CI runs the same script against the built container.
 
@@ -103,16 +103,14 @@ Migration expectations:
 - Keep migrations readable by the non-root Docker user.
 - Test migrations through `docker compose up --build` from a clean volume.
 
-## Pull Request Checklist
+## Pull Request Workflow
 
-Before requesting review:
-
-- The change is scoped to one clear problem.
-- Documentation and OpenAPI updates are included when public behavior changes.
-- Verification commands and results are listed in the PR description.
-- No secrets or real user data are present.
-- Docker still builds if deployment files changed.
-- Known limitations are documented instead of hidden.
+1. Open a PR for the implementation and link its issue or describe the agreed plan. Have an independent reviewer compare the diff against the PR’s base branch and check it against the agreed scope. Fix any deviations and summarize the scope check in the PR.
+2. Get a completed Codex code review on GitHub for the current PR head. Use an existing completed review for that commit or comment `@codex review` and wait for the review. Address actionable findings.
+3. Exercise the changed behavior with dummy data. For API changes, start Pushboy against disposable PostgreSQL, call the affected routes over HTTP and pass returned IDs into subsequent calls where the workflow uses them. Check tenant isolation where relevant and rehearse changed migrations against a populated disposable database. For docs-only PRs, check the changed instructions and links. Record what you ran and what happened in the PR.
+4. Read the diff line by line and remove redundancy, unnecessary helpers, and unnecessary comments. Re-test affected paths after any changes and update the PR with the results.
+5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the final review link and commit SHA in the PR.
+6. Merge only the reviewed head once all required CI checks pass and all actionable review findings are resolved.
 
 ## Good First Contributions
 
