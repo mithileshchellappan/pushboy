@@ -308,9 +308,8 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		if resp.StatusCode == http.StatusOK {
 			return nil
 		}
-		if retries < c.maxRetries && (resp.StatusCode == http.StatusTooManyRequests ||
-			resp.StatusCode == http.StatusServiceUnavailable ||
-			resp.StatusCode == http.StatusInternalServerError) {
+		transientRefusal := providerhttp.IsTransientRefusal(resp.StatusCode)
+		if retries < c.maxRetries && transientRefusal {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -319,6 +318,9 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 			backoff *= 2
 			retries++
 			continue
+		}
+		if admit != nil && transientRefusal {
+			return model.ErrProviderTransientRefusal
 		}
 		err = parseFCMError(body, resp.StatusCode)
 		if err != errBearerRejected {

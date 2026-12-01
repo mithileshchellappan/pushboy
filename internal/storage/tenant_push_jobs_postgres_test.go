@@ -413,7 +413,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "push-project")
 	token := "example-unredacted-fcm-token"
 
-	register := func(prior *TenantPushRegistration) TenantPushRegistration {
+	register := func(prior *TenantPushRegistration) (TenantPushRegistration, TenantPushRegistrationChange) {
 		t.Helper()
 		request := TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: token}
 		if prior != nil {
@@ -424,9 +424,9 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return registration
+		return registration, request
 	}
-	first := register(nil)
+	first, _ := register(nil)
 	createJob := func() (string, string) {
 		t.Helper()
 		job, err := store.CreateTenantUserJob(ctx, tenant, device.UID, &model.NotificationPayload{Title: "Scoped"}, nil)
@@ -485,7 +485,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("outcome from foreign claim settled the receipt: %v", err)
 	}
 
-	refreshed := register(&first)
+	refreshed, confirmation := register(&first)
 	if refreshed.ID != first.ID || refreshed.RegistrationVersion != first.RegistrationVersion+1 {
 		t.Fatalf("expected same registration with a new version: %+v", refreshed)
 	}
@@ -533,11 +533,39 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("new provider route not used: %+v, %v", attempt, err)
 	}
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
+	staleSince := refreshed.ConfirmedAt.Add(-time.Millisecond)
+	invalid.TokenInvalidSince = &staleSince
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
 		t.Fatal(err)
 	}
-	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current.ID != refreshed.ID || current.Valid {
+	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current != refreshed {
+		t.Fatalf("obsolete provider timestamp changed registration: %+v, %v", current, err)
+	}
+
+	jobID, receiptID = createJob()
+	claimID = uuid.New()
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID); err != nil {
+		t.Fatal(err)
+	}
+	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
+	invalid.TokenInvalidSince = nil
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.GetPushRegistration(ctx, tenant, device.ID)
+	expected := refreshed
+	expected.Valid = false
+	expected.InvalidatedAt = current.InvalidatedAt
+	expected.InvalidationReason = "provider_invalid_token"
+	if err != nil || current != expected || current.InvalidatedAt.IsZero() || current.InvalidatedAt.Location() != time.UTC ||
+		!current.InvalidatedAt.After(refreshed.ConfirmedAt) {
 		t.Fatalf("current registration was not invalidated: %+v, %v", current, err)
+	}
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := store.RegisterPush(ctx, tenant, device.ID, confirmation); err != nil || replay != current {
+		t.Fatalf("replay changed provider invalidation evidence: %+v, %v", replay, err)
 	}
 
 	job, err := store.CreateTenantUserJob(ctx, tenant, device.UID, &model.NotificationPayload{Title: "Empty"}, nil)
@@ -550,6 +578,11 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	if finished, err := store.GetTenantUserJob(ctx, tenant, job.ID); err != nil ||
 		finished.Status != model.NotificationJobStatusCompleted || finished.CompletedAt == nil {
 		t.Fatalf("empty job did not finish: %+v, %v", finished, err)
+	}
+	reconfirmed, _ := register(&current)
+	if !reconfirmed.Valid || reconfirmed.ID != current.ID || reconfirmed.RegistrationVersion != current.RegistrationVersion+1 ||
+		!reconfirmed.ConfirmedAt.After(current.ConfirmedAt) || !reconfirmed.InvalidatedAt.IsZero() || reconfirmed.InvalidationReason != "" {
+		t.Fatalf("reconfirmation did not clear invalidation evidence: %+v", reconfirmed)
 	}
 }
 

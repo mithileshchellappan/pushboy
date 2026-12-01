@@ -258,7 +258,11 @@ curl -fsS "$device_url/push-registration" \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```
 
-The GET request requires `read` and returns the current registration's ID, version, and validity. For later confirmation or rotation, supply its ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale ownership or registration version returns HTTP 409.
+The GET request requires `read` and returns the current registration's ID, version, and validity. Pushboy uses `confirmedAt` as the cutoff for dated provider rejections. It normally records the last accepted registration or confirmation. For registrations with incomplete history before migration 25, it can record that upgrade's time. For later confirmation or rotation, supply the current ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale ownership or registration version returns HTTP 409.
+
+An invalid registration can also include `invalidatedAt` and `invalidationReason`. The reason is `provider_invalid_token` for a definitive provider rejection, `backend_request` for an explicit invalidation, or `endpoint_claimed` after a reinstall claim. Older invalid registrations keep their original state and may lack these details. A new accepted confirmation makes the registration valid again and clears its invalidation details. Replaying a previous confirmation preserves the current state.
+
+If APNs or FCM ends a normal push attempt with HTTP 429, 500, or 503, the receipt records `FAILED` with reason `provider_unavailable`. The registration stays eligible for future sends.
 
 After a reinstall, enroll the new installation and point `device_url` at its UUID. If PUT returns HTTP 409 with a JSON `source`, copy that object into `PUSHBOY_CLAIM_SOURCE`. Use `curl --fail-with-body -sS` to see the response. Set `PUSHBOY_OWNERSHIP_VERSION` to the new installation's current version and use a fresh operation ID.
 

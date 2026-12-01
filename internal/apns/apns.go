@@ -454,7 +454,12 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 				}
 				continue
 			}
-			return fmt.Errorf("APNs rate limited after %d retries", c.maxRetries)
+			if admit == nil {
+				return fmt.Errorf("APNs rate limited after %d retries", c.maxRetries)
+			}
+		}
+		if admit != nil && providerhttp.IsTransientRefusal(resp.StatusCode) {
+			return model.ErrProviderTransientRefusal
 		}
 
 		providerErr := newResponseError(resp.StatusCode, body)

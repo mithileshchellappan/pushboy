@@ -104,6 +104,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 		}
 	case errors.Is(err, model.ErrProviderRouteUnavailable), errors.Is(err, model.ErrProviderAuthorization),
 		errors.Is(err, model.ErrProviderAdmissionCheck), errors.Is(err, model.ErrProviderUnavailable),
+		errors.Is(err, model.ErrProviderTransientRefusal),
 		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		receipt.StatusReason = model.TenantPushReasonProviderUnavailable
 	default:

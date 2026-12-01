@@ -294,6 +294,55 @@ func TestAPNsCanceledAdmissionIsProviderUnavailable(t *testing.T) {
 	}
 }
 
+func TestAPNsTenantPushClassifiesFinalProviderRefusal(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		first int
+		last  int
+		want  error
+	}{
+		{"rate limit retry exhausted", http.StatusTooManyRequests, http.StatusTooManyRequests, model.ErrProviderTransientRefusal},
+		{"internal server error", http.StatusInternalServerError, 0, model.ErrProviderTransientRefusal},
+		{"service unavailable", http.StatusServiceUnavailable, 0, model.ErrProviderTransientRefusal},
+		{"permanent refusal on retry", http.StatusTooManyRequests, http.StatusBadRequest, model.ErrProviderFailed},
+		{"lost reply on retry", http.StatusTooManyRequests, 0, model.ErrProviderOutcomeUnknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 1)
+			client.cachedJWT = "synthetic"
+			client.jwtExpiry = time.Now().Add(time.Hour)
+			attempts, checks := 0, 0
+			client.httpClients[0].Transport = apnsTestRoundTripper(func(*http.Request) (*http.Response, error) {
+				attempts++
+				status := test.first
+				if attempts > 1 {
+					status = test.last
+				}
+				if status == 0 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Retry-After": []string{"0"}},
+					Body:       io.NopCloser(strings.NewReader("unstructured provider response")),
+				}, nil
+			})
+			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error {
+				checks++
+				return nil
+			})
+			wantAttempts := 1
+			if test.first == http.StatusTooManyRequests {
+				wantAttempts++
+			}
+			if err != test.want || attempts != wantAttempts || checks != wantAttempts {
+				t.Fatalf("send returned %v with %d attempts and %d admission checks, want %v and %d each",
+					err, attempts, checks, test.want, wantAttempts)
+			}
+		})
+	}
+}
+
 func TestAPNsInvalidationRequiresRecognizedStatusAndReason(t *testing.T) {
 	for _, test := range []struct {
 		status  int

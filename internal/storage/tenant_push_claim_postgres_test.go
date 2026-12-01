@@ -52,7 +52,8 @@ func TestPostgresCompetingPushClaims(t *testing.T) {
 	}
 	registered, targetChange := registrations[winner], changes[winner]
 	if errs[winner] != nil || !registered.Valid || registered.ID == uuid.Nil || registered.ID == prior.ID ||
-		registered.RegistrationVersion != 1 || !errors.Is(errs[loser], ErrPushRegistrationConflict) {
+		registered.RegistrationVersion != 1 || !errors.Is(errs[loser], ErrPushRegistrationConflict) ||
+		!registered.ConfirmedAt.After(prior.ConfirmedAt) || !registered.InvalidatedAt.IsZero() || registered.InvalidationReason != "" {
 		t.Fatalf("competing claims: %+v, %v", registrations, errs)
 	}
 	if _, err := store.GetPushRegistration(ctx, tenant, targets[loser].ID); !errors.Is(err, Errors.NotFound) {
@@ -60,7 +61,10 @@ func TestPostgresCompetingPushClaims(t *testing.T) {
 	}
 	prior.Valid = false
 	prior.RegistrationVersion++
-	if current, err := store.GetPushRegistration(ctx, tenant, source.ID); err != nil || current != prior {
+	current, err := store.GetPushRegistration(ctx, tenant, source.ID)
+	prior.InvalidatedAt = current.InvalidatedAt
+	prior.InvalidationReason = "endpoint_claimed"
+	if err != nil || current != prior || current.InvalidatedAt.IsZero() || current.InvalidatedAt.Before(current.ConfirmedAt) {
 		t.Fatalf("displaced source registration: %+v, %v", current, err)
 	}
 	if _, err := store.RegisterPush(ctx, tenant, source.ID, original); !errors.Is(err, ErrPushRegistrationConflict) {

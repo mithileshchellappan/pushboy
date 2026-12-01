@@ -52,3 +52,8 @@ func ReadResponseBody(body io.ReadCloser) []byte {
 	}
 	return data
 }
+
+func IsTransientRefusal(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusInternalServerError ||
+		status == http.StatusServiceUnavailable
+}
