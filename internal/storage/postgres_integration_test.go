@@ -17,6 +17,34 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
+func TestPostgresLegacyUserListIndex(t *testing.T) {
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Migrate(31); err != nil {
+		t.Fatalf("prepare source schema: %v", err)
+	}
+	indexDefinition := func() string {
+		t.Helper()
+		var definition string
+		if err := db.QueryRowContext(t.Context(), `SELECT pg_get_indexdef('idx_users_created_id'::regclass)`).Scan(&definition); err != nil {
+			t.Fatalf("read legacy user list index: %v", err)
+		}
+		return definition
+	}
+	original := indexDefinition()
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("narrow legacy user list index: %v", err)
+	}
+	if got, want := indexDefinition(), original+" WHERE (tenant_id IS NULL)"; got != want {
+		t.Fatalf("legacy user list index = %q, want %q", got, want)
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("restore legacy user list index: %v", err)
+	}
+	if got := indexDefinition(); got != original {
+		t.Fatalf("restored legacy user list index = %q, want %q", got, original)
+	}
+}
+
 func TestPostgresLegacyPublishJob(t *testing.T) {
 	databaseURL := os.Getenv("PUSHBOY_TEST_DATABASE_URL")
 	if databaseURL == "" {
