@@ -260,6 +260,23 @@ curl -fsS "$device_url/push-registration" \
 
 The GET request requires `read` and returns the current registration's ID, version, and validity. For later confirmation or rotation, supply its ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale ownership or registration version returns HTTP 409.
 
+After a reinstall, enroll the new installation and point `device_url` at its UUID. If PUT returns HTTP 409 with a JSON `source`, copy that object into `PUSHBOY_CLAIM_SOURCE`. Use `curl --fail-with-body -sS` to see the response. Set `PUSHBOY_OWNERSHIP_VERSION` to the new installation's current version and use a fresh operation ID.
+
+If concurrent first registrations produce a plain 409, retry the same PUT with its original operation ID to get the committed source, or refresh the target state if its registration version has changed.
+
+```bash
+curl -fsS -X POST "$device_url/push-registration/claim" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg operationId "$PUSHBOY_OPERATION_ID" \
+    --arg providerConfigId "$PUSHBOY_PROVIDER_CONFIG_ID" --arg token "$PUSHBOY_PUSH_TOKEN" \
+    --argjson expectedOwnershipVersion "$PUSHBOY_OWNERSHIP_VERSION" \
+    --argjson source "$PUSHBOY_CLAIM_SOURCE" \
+    '{$operationId, $providerConfigId, $token, $expectedOwnershipVersion, $source, expectedRegistrationVersion: 0}')"
+```
+
+Use the same provider route and token as the PUT. If the target has a registration, supply its current ID and version. A claim invalidates the source registration and advances both registration versions. The target keeps its registration ID if it already holds the same endpoint. Both installations keep their owners, and other installations keep their registrations. Retry the latest claim with the same operation ID and body while the target ownership and registration remain current.
+
 ## Tenant provider credentials
 
 Set `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` to the key ID for new credentials and `PROVIDER_ENCRYPTION_KEYS` to a JSON object mapping IDs to standard-base64-encoded 32-byte keys. Inject both from the deployment secret store. Keep keys needed to decrypt current routes and backups.

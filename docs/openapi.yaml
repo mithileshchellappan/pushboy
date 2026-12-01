@@ -660,8 +660,9 @@ paths:
         On first registration, omit expectedRegistrationId and send version 0. Later
         confirmations and rotations require the current ID and version. An identical
         retry of the latest accepted operation returns its result. The registration
-        advances on a new operation and rotation returns a new ID. An endpoint already
-        active on another installation in the same app and provider route returns 409.
+        advances on a new operation and rotation returns a new ID. If this exact endpoint
+        is active on another installation in the same app and provider route, the
+        409 response supplies the source for a reinstall claim.
         Registration leaves the installation's account unchanged.
       security: [{TenantKey: []}]
       requestBody:
@@ -669,24 +670,59 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [operationId, providerConfigId, token, expectedRegistrationVersion]
+              $ref: "#/components/schemas/PushRegistrationChange"
+              unevaluatedProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/InstallationRegistration"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409":
+          description: The exact endpoint is already bound to another installation, or the requested registration change conflicts with current state. Only the bound-endpoint response contains a claim source.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [source]
+                properties:
+                  source: {$ref: "#/components/schemas/PushClaimSource"}
+            text/plain:
+              schema: {type: string}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/push-registration/claim:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    post:
+      tags: [Devices]
+      operationId: claimInstallationPush
+      summary: Claim a normal push endpoint after reinstall
+      description: |
+        Requires devices:write. Use the same provider route and token as the PUT that
+        returned a claim source. Send a new operation ID, that source, and the target
+        installation's current ownership and registration versions. Omit
+        expectedRegistrationId and send registration version 0 for an empty target slot.
+        A successful claim invalidates the source registration and advances its version.
+        The target's registration version advances, with a new ID unless its slot already
+        holds the same endpoint. Both installations keep their owners, and registrations
+        on other installations stay active. An identical retry of the latest accepted claim
+        returns its result while the target ownership and registration remain current.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PushRegistrationChange"
+              unevaluatedProperties: false
+              required: [expectedOwnershipVersion, source]
               properties:
-                operationId: {$ref: "#/components/schemas/NonzeroUUID"}
-                providerConfigId: {$ref: "#/components/schemas/NonzeroUUID"}
-                token:
-                  type: string
-                  writeOnly: true
-                  minLength: 1
-                  maxLength: 4096
-                  description: Up to 4096 UTF-8 bytes after JSON decoding. APNs tokens contain an even number of hexadecimal digits.
-                expectedRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
-                expectedRegistrationVersion: {type: integer, format: int64, minimum: 0}
-              oneOf:
-                - properties: {expectedRegistrationVersion: {const: 0}, expectedRegistrationId: false}
-                - required: [expectedRegistrationId]
-                  properties: {expectedRegistrationVersion: {minimum: 1}}
+                expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
+                source: {$ref: "#/components/schemas/PushClaimSource"}
       responses:
         "200": {$ref: "#/components/responses/InstallationRegistration"}
         "400": {$ref: "#/components/responses/TextError"}
@@ -1454,6 +1490,34 @@ components:
           $ref: "#/components/schemas/Platform"
         registrationVersion: {type: integer, format: int64, minimum: 1}
         valid: {type: boolean}
+
+    PushRegistrationChange:
+      type: object
+      required: [operationId, providerConfigId, token, expectedRegistrationVersion]
+      properties:
+        operationId: {$ref: "#/components/schemas/NonzeroUUID"}
+        providerConfigId: {$ref: "#/components/schemas/NonzeroUUID"}
+        token:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 4096
+          description: Up to 4096 UTF-8 bytes after JSON decoding. APNs tokens contain an even number of hexadecimal digits.
+        expectedRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
+        expectedRegistrationVersion: {type: integer, format: int64, minimum: 0}
+      oneOf:
+        - properties: {expectedRegistrationVersion: {const: 0}, expectedRegistrationId: false}
+        - required: [expectedRegistrationId]
+          properties: {expectedRegistrationVersion: {minimum: 1}}
+
+    PushClaimSource:
+      type: object
+      additionalProperties: false
+      required: [registrationId, registrationVersion, ownershipVersion]
+      properties:
+        registrationId: {$ref: "#/components/schemas/NonzeroUUID"}
+        registrationVersion: {type: integer, format: int64, minimum: 1}
+        ownershipVersion: {type: integer, format: int64, minimum: 1}
 
     Topic:
       type: object

@@ -159,6 +159,10 @@ func (s *PostgresStore) InvalidateTenantUserPushRegistration(ctx context.Context
 }
 
 func (s *PostgresStore) RegisterPush(ctx context.Context, tenantID, deviceID uuid.UUID, change TenantPushRegistrationChange) (TenantPushRegistration, error) {
+	return s.registerPush(ctx, tenantID, deviceID, change, nil)
+}
+
+func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uuid.UUID, change TenantPushRegistrationChange, claim *TenantPushClaim) (TenantPushRegistration, error) {
 	if deviceID == uuid.Nil || change.OperationID == uuid.Nil || change.ProviderConfigID == uuid.Nil ||
 		change.ExpectedRegistrationVersion < 0 ||
 		(change.ExpectedRegistrationID == nil) != (change.ExpectedRegistrationVersion == 0) ||
@@ -172,13 +176,21 @@ func (s *PostgresStore) RegisterPush(ctx context.Context, tenantID, deviceID uui
 	}
 	defer tx.Rollback()
 
-	var origin string
-	var retired bool
-	err = tx.QueryRowContext(ctx, `
-		SELECT origin, retired_at IS NOT NULL FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE
-	`, tenantID, deviceID).Scan(&origin, &retired)
-	if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
-		return TenantPushRegistration{}, err
+	var sourceDeviceID uuid.UUID
+	if claim == nil {
+		var origin string
+		var retired bool
+		err = tx.QueryRowContext(ctx, `
+			SELECT origin, retired_at IS NOT NULL FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE
+		`, tenantID, deviceID).Scan(&origin, &retired)
+		if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
+			return TenantPushRegistration{}, err
+		}
+	} else {
+		sourceDeviceID, err = lockPushClaimInstallations(ctx, tx, tenantID, deviceID, change.ProviderConfigID, *claim)
+		if err != nil {
+			return TenantPushRegistration{}, err
+		}
 	}
 
 	registration := TenantPushRegistration{ProviderConfigID: change.ProviderConfigID, Valid: true}
@@ -204,6 +216,11 @@ func (s *PostgresStore) RegisterPush(ctx context.Context, tenantID, deviceID uui
 	}
 	digest := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%s\x00%s",
 		expectedID, change.ExpectedRegistrationVersion, change.ProviderConfigID, token))
+	if claim != nil {
+		digest = sha256.Sum256(fmt.Appendf(nil, "claim\x00%x\x00%d\x00%s\x00%d\x00%d",
+			digest, claim.ExpectedOwnershipVersion, claim.Source.RegistrationID,
+			claim.Source.RegistrationVersion, claim.Source.OwnershipVersion))
+	}
 
 	var current TenantPushRegistration
 	var currentOperation uuid.UUID
@@ -225,7 +242,8 @@ func (s *PostgresStore) RegisterPush(ctx context.Context, tenantID, deviceID uui
 		WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
 	`, tenantID, deviceID, change.OperationID).Scan(&priorDigest)
 	if err == nil {
-		if currentOperation == change.OperationID && bytes.Equal(priorDigest, digest[:]) {
+		if currentOperation == change.OperationID && current.RegistrationVersion-1 == change.ExpectedRegistrationVersion &&
+			bytes.Equal(priorDigest, digest[:]) {
 			return current, nil
 		}
 		return TenantPushRegistration{}, ErrPushRegistrationConflict
@@ -238,17 +256,16 @@ func (s *PostgresStore) RegisterPush(ctx context.Context, tenantID, deviceID uui
 		return TenantPushRegistration{}, ErrPushRegistrationConflict
 	}
 
-	var otherDevice bool
-	err = tx.QueryRowContext(ctx, `
-		SELECT EXISTS (SELECT 1 FROM tokens WHERE tenant_id = $1 AND provider_config_id = $2
-		  AND token_fingerprint = $3 AND device_id <> $4 AND superseded_at IS NULL AND NOT is_deleted)
-	`, tenantID, change.ProviderConfigID, fingerprint[:], deviceID).Scan(&otherDevice)
-	if err != nil {
-		return TenantPushRegistration{}, fmt.Errorf("check active push endpoint: %w", err)
-	}
 	sameEndpoint := current.ProviderConfigID == change.ProviderConfigID && bytes.Equal(currentFingerprint, fingerprint[:])
-	if otherDevice || sameEndpoint && currentToken != token {
+	if sameEndpoint && currentToken != token {
 		return TenantPushRegistration{}, ErrPushRegistrationConflict
+	}
+	if claim == nil {
+		if err := checkPushEndpointBinding(ctx, tx, tenantID, deviceID, change.ProviderConfigID, fingerprint[:], token); err != nil {
+			return TenantPushRegistration{}, err
+		}
+	} else if err := invalidatePushClaimSource(ctx, tx, tenantID, sourceDeviceID, change.ProviderConfigID, claim.Source, fingerprint[:], token); err != nil {
+		return TenantPushRegistration{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)

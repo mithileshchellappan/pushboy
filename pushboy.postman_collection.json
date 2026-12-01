@@ -14,6 +14,7 @@
 		{"key": "tenantServerKey", "value": "", "type": "string"},
 		{"key": "serverKeyID", "value": "", "type": "string"},
 		{"key": "tenantUserUID", "value": "", "type": "string"},
+		{"key": "claimSource", "value": "", "type": "string"},
 		{
 			"key": "topicID",
 			"value": "announcements",
@@ -412,7 +413,28 @@
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "devices", "{{installationUUID}}", "push-registration"]
 						},
-						"description": "Requires devices:write. Set providerConfigID to the route provisioned in the backend and pushToken to the token from this installation. For confirmation or rotation, replace version 0 with the current registration version and add expectedRegistrationId from the GET response."
+						"description": "Requires devices:write. Set providerConfigID to the route provisioned in the backend and pushToken to the token from this installation. For confirmation or rotation, replace version 0 with the current registration version and add expectedRegistrationId from the GET response. A JSON 409 includes the source for Claim Push Endpoint."
+					},
+					"response": []
+				},
+				{
+					"name": "Claim Push Endpoint",
+					"request": {
+						"method": "POST",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{"key": "Content-Type", "value": "application/json"}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"operationId\": \"{{operationID}}\",\n    \"providerConfigId\": \"{{providerConfigID}}\",\n    \"token\": \"{{pushToken}}\",\n    \"expectedRegistrationVersion\": 0,\n    \"expectedOwnershipVersion\": {{ownershipVersion}},\n    \"source\": {{claimSource}}\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/devices/{{installationUUID}}/push-registration/claim",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "devices", "{{installationUUID}}", "push-registration", "claim"]
+						},
+						"description": "Requires devices:write. Copy the source object from the registration PUT conflict into claimSource. Keep the provider route and token, set ownershipVersion from the target installation, and use a new operationID. For a populated target, replace version 0 with the current registration version and add expectedRegistrationId."
 					},
 					"response": []
 				},
