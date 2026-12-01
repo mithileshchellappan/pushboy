@@ -227,7 +227,7 @@ func validTenantUserPropertyNumberExpansion(document json.RawMessage) bool {
 			continue
 		}
 		exponent, err := strconv.Atoi(string(number[marker+1:]))
-		if err != nil || exponent < -remaining {
+		if err != nil {
 			return false
 		}
 		switch {
@@ -235,9 +235,9 @@ func validTenantUserPropertyNumberExpansion(document json.RawMessage) bool {
 			remaining += exponent
 		case exponent > marker && strings.Trim(string(number[:marker]), "-0.") != "":
 			remaining -= exponent - marker
-			if remaining < 0 {
-				return false
-			}
+		}
+		if remaining < 0 {
+			return false
 		}
 	}
 }

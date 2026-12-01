@@ -63,7 +63,9 @@ func TestTenantUserProperties(t *testing.T) {
 		}
 	}
 
-	atLimit := `{"v": "` + strings.Repeat("é", 4091) + `x"}`
+	propertyText := strings.Repeat("é", 4091)
+	atLimit := `{"v": "` + propertyText + `x"}`
+	overLimit := `{"v": "` + propertyText + `xx"}`
 	invalidUpdates := []TenantUserProperties{
 		{},
 		{Traits: json.RawMessage{}},
@@ -76,7 +78,7 @@ func TestTenantUserProperties(t *testing.T) {
 		{Traits: json.RawMessage(`{"v":"\uD800"}`)},
 		{Traits: json.RawMessage("{\"v\":\"\xff\"}")},
 		{Traits: json.RawMessage("{\"v\":\"test\"}\x00")},
-		{Traits: json.RawMessage(atLimit + ` `), Preferences: json.RawMessage(`{"v":1e8190}`)},
+		{Traits: json.RawMessage(`{}`), Preferences: json.RawMessage(overLimit)},
 		{Traits: json.RawMessage(`{"mustNotPersist":true}`), Preferences: json.RawMessage(`{"v":[1e4097,1E-4097]}`)},
 	}
 	for i, update := range invalidUpdates {

@@ -135,11 +135,10 @@ func (s *Server) handleUpdateUserProperties(w http.ResponseWriter, r *http.Reque
 	}
 
 	var properties storage.TenantUserProperties
-	fields := map[string]any{
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
 		"traits":      &properties.Traits,
 		"preferences": &properties.Preferences,
-	}
-	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, fields) || len(fields) == 2 ||
+	}) ||
 		(len(properties.Traits) != 0 && properties.Traits[0] != '{') ||
 		(len(properties.Preferences) != 0 && properties.Preferences[0] != '{') {
 		http.Error(w, "Invalid user properties", http.StatusBadRequest)
@@ -156,7 +155,7 @@ func (s *Server) handleUpdateUserProperties(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "Error updating user properties", http.StatusInternalServerError)
 		log.Printf("Error updating tenant user properties: %v", err)
 	default:
-		s.respond(w, r, nil, http.StatusNoContent)
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 

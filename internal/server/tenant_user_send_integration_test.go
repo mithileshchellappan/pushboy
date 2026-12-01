@@ -571,7 +571,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 
 	firstProperties := aUserPath + "/properties"
 	secondProperties := usersPath + "/" + secondAccount.uid.String() + "/properties"
-	const firstUpdate = `{"traits":{"subscriptionLevel":"basic"},"preferences":{"theme":"light"}}`
+	const firstUpdate = `{"traits":{"subscriptionLevel":"basic","onboardingComplete":true},"preferences":{"theme":"light"}}`
 	const secondUpdate = `{"traits":{"subscriptionLevel":"trial"},"preferences":{"theme":"dark"}}`
 	assertProperties := func(path, traits, preferences string) {
 		t.Helper()
@@ -586,6 +586,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPatch, firstProperties, readKey, firstUpdate, http.StatusForbidden, nil)
 	request(http.MethodGet, firstProperties, b.bearer, "", http.StatusNotFound, nil)
 	request(http.MethodPatch, firstProperties, b.bearer, firstUpdate, http.StatusNotFound, nil)
+	request(http.MethodPatch, firstProperties, writeKey, `{}`, http.StatusBadRequest, nil)
 	request(http.MethodPatch, firstProperties, writeKey, `{"traits":{},"preferences":null}`, http.StatusBadRequest, nil)
 	request(http.MethodPatch, firstProperties, writeKey, firstUpdate, http.StatusNoContent, nil)
 	request(http.MethodPatch, secondProperties, writeKey, secondUpdate, http.StatusNoContent, nil)
@@ -604,8 +605,6 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		t.Fatalf("identify did not move the phone to the existing account: %+v", moved)
 	}
 	request(http.MethodPatch, firstProperties, writeKey, `{"traits":{"subscriptionLevel":"premium"}}`, http.StatusNoContent, nil)
-	assertProperties(firstProperties, `{"subscriptionLevel":"premium"}`, `{"theme":"light"}`)
-	assertProperties(secondProperties, `{"subscriptionLevel":"trial"}`, `{"theme":"dark"}`)
 
 	dispatchTasks(append(fanout(aJob, 2), fanout(bJob, 1)...))
 	confirmedPhone := replaceRegistration(a, phoneID, aPhoneToken, aPhoneReg)
@@ -616,6 +615,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if refreshed != moved {
 		t.Fatalf("registration and metadata refresh changed the current owner: before=%+v after=%+v", moved, refreshed)
 	}
+	assertProperties(firstProperties, `{"subscriptionLevel":"premium"}`, `{"theme":"light"}`)
+	assertProperties(secondProperties, `{"subscriptionLevel":"trial"}`, `{"theme":"dark"}`)
 	movedJob := submit(secondAccount, fmt.Sprintf(`{"title":%q}`, movedTitle), 1)
 	dispatchTasks(fanout(movedJob, 1))
 	lostJob := submit(b, fmt.Sprintf(`{"title":%q}`, lostTitle), 1)
