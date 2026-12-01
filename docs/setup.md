@@ -111,6 +111,37 @@ The command applies migrations without starting the API, scheduler, or workers. 
 
 Migration 26 is forward-only. To return to an older release, stop Pushboy, restore the pre-upgrade database backup, and start the matching release. Restoring the backup discards writes made after the backup. Keep the provider encryption keys referenced by your backups.
 
+### Recover from a refused migration 29 rollback
+
+If a 29 → 28 rollback fails with `cannot roll back push invalidation diagnostics while invalidation metadata exists` (SQLSTATE `55000`), PostgreSQL leaves the schema at 29 and golang-migrate records version 28 as dirty. Keep all Pushboy processes stopped. From the release directory for schema 29, export `DATABASE_URL` for the affected database and schema, using the same target as the failed rollback.
+
+```bash
+psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" <<'SQL'
+SELECT current_database(), current_schema();
+SELECT version, dirty FROM schema_migrations;
+SELECT column_name, data_type, is_nullable
+FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = 'tokens'
+  AND column_name IN ('invalidated_at', 'invalidation_reason');
+SELECT pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE conrelid = 'tokens'::regclass AND conname = 'tokens_tenant_invalidation_check'
+  AND contype = 'c' AND convalidated;
+SQL
+```
+
+Confirm the database and schema, a single migration row with `28 | t`, both nullable columns (`invalidated_at` as `timestamp with time zone` and `invalidation_reason` as `text`), and the validated check constraint defined in `db/migrations/postgres/000029_add_tenant_push_invalidation_diagnostics.up.sql`. If any check differs, keep Pushboy stopped and investigate before changing the version.
+
+Use the golang-migrate CLI to restore the version marker, then verify it with the matching Pushboy binary.
+
+```bash
+migrate -path db/migrations/postgres -database "$DATABASE_URL" force 29 &&
+  migrate -path db/migrations/postgres -database "$DATABASE_URL" version &&
+  ./pushboy migrate
+```
+
+Restart the schema 29 release once the version is reported as clean 29 and `./pushboy migrate` succeeds.
+
 ## Tenant bootstrap
 
 Set `DATABASE_URL` to the intended PostgreSQL database before creating the app and its first key.
