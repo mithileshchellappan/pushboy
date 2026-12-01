@@ -16,6 +16,7 @@ import (
 	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 func newTenantMigrationFixture(t *testing.T) (*migrate.Migrate, *sql.DB) {
@@ -558,5 +559,68 @@ func TestPostgresResourceConsolidation(t *testing.T) {
 			verify(`SELECT (SELECT count(*) FROM users WHERE uid = $1) = 2
 			        AND (SELECT count(*) FROM live_activity_channels WHERE activity_id = 'shared-activity') = 3`, sharedUID)
 		})
+	}
+}
+
+func TestPostgresPushRegistrationInvalidationMigration(t *testing.T) {
+	ctx := t.Context()
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Migrate(28); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
+	tenant := pushRegistrationTestTenant(t, store)
+	device := enrollPushRegistrationTestDevice(t, store, tenant)
+	provider := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "test-project")
+	registrationID := uuid.New()
+	const endpoint = "historical-endpoint"
+	fingerprint := sha256.Sum256([]byte(endpoint))
+	confirmedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if _, err := db.ExecContext(ctx, `
+		WITH op AS (
+			INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+			VALUES ($1, $2, gen_random_uuid(), decode(repeat('00', 32), 'hex')) RETURNING *
+		)
+		INSERT INTO tokens (id, tenant_id, device_id, provider_config_id, registration_id, platform, token,
+		    token_fingerprint, registration_version, registration_operation_id, created_at, registration_confirmed_at, is_deleted)
+		SELECT gen_random_uuid()::text, tenant_id, device_id, $3, $4, 'fcm', $6,
+		    $7, 1, operation_id, $5, $5, TRUE FROM op`,
+		tenant, device.ID, provider, registrationID, confirmedAt, endpoint, fingerprint[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("upgrade populated migration 28: %v", err)
+	}
+	want := TenantPushRegistration{
+		ID: registrationID, ProviderConfigID: provider, Provider: model.FCM, RegistrationVersion: 1, ConfirmedAt: confirmedAt,
+	}
+	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current != want {
+		t.Fatalf("historically invalid registration after upgrade: %+v, %v", current, err)
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("rollback with unknown invalidation evidence: %v", err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("reapply migration 29: %v", err)
+	}
+	confirmed, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: provider, Token: endpoint,
+		ExpectedRegistrationID: &registrationID, ExpectedRegistrationVersion: 1,
+	})
+	if err != nil || !confirmed.Valid || confirmed.ID != registrationID {
+		t.Fatalf("reconfirm historical registration: %+v, %v", confirmed, err)
+	}
+	if err := store.InvalidateTenantUserPushRegistration(ctx, tenant, device.UID, registrationID,
+		device.OwnershipVersion, confirmed.RegistrationVersion); err != nil {
+		t.Fatal(err)
+	}
+	var migrationErr database.Error
+	var pgErr *pq.Error
+	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
+		t.Fatalf("rollback with known invalidation evidence: %v", err)
+	}
+	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil ||
+		current.Valid || current.InvalidationReason != "backend_request" || current.InvalidatedAt.IsZero() {
+		t.Fatalf("invalidation evidence after blocked rollback: %+v, %v", current, err)
 	}
 }

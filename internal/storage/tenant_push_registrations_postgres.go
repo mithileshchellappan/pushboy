@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -25,6 +26,9 @@ type TenantPushRegistration struct {
 	Provider            model.Platform `json:"provider"`
 	RegistrationVersion int64          `json:"registrationVersion"`
 	Valid               bool           `json:"valid"`
+	ConfirmedAt         time.Time      `json:"confirmedAt,omitzero"`
+	InvalidatedAt       time.Time      `json:"invalidatedAt,omitzero"`
+	InvalidationReason  string         `json:"invalidationReason,omitempty"`
 }
 
 type TenantUserPushRegistration struct {
@@ -47,14 +51,17 @@ func (s *PostgresStore) GetPushRegistration(ctx context.Context, tenantID, devic
 	var origin string
 	var retired bool
 	var id, providerConfigID uuid.NullUUID
+	var confirmedAt, invalidatedAt sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
 		SELECT d.origin, d.retired_at IS NOT NULL, t.registration_id, t.provider_config_id,
-		       COALESCE(t.platform, ''), COALESCE(t.registration_version, 0), COALESCE(NOT t.is_deleted, false)
+		       COALESCE(t.platform, ''), COALESCE(t.registration_version, 0), COALESCE(NOT t.is_deleted, false),
+		       t.registration_confirmed_at, t.invalidated_at, COALESCE(t.invalidation_reason, '')
 		FROM tenant_devices d
 		LEFT JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id AND t.superseded_at IS NULL
 		WHERE d.tenant_id = $1 AND d.id = $2
 	`, tenantID, deviceID).Scan(&origin, &retired, &id, &providerConfigID,
-		&registration.Provider, &registration.RegistrationVersion, &registration.Valid)
+		&registration.Provider, &registration.RegistrationVersion, &registration.Valid,
+		&confirmedAt, &invalidatedAt, &registration.InvalidationReason)
 	if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
 		return TenantPushRegistration{}, err
 	}
@@ -62,13 +69,14 @@ func (s *PostgresStore) GetPushRegistration(ctx context.Context, tenantID, devic
 		return TenantPushRegistration{}, Errors.NotFound
 	}
 	registration.ID, registration.ProviderConfigID = id.UUID, providerConfigID.UUID
+	registration.ConfirmedAt, registration.InvalidatedAt = confirmedAt.Time.UTC(), invalidatedAt.Time.UTC()
 	return registration, nil
 }
 
 func (s *PostgresStore) ListTenantUserPushRegistrations(ctx context.Context, tenantID, userUID uuid.UUID) ([]TenantUserPushRegistration, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT t.registration_id, t.provider_config_id, COALESCE(t.platform, ''), COALESCE(t.registration_version, 0),
-		       COALESCE(d.ownership_version, 0)
+		       COALESCE(d.ownership_version, 0), t.registration_confirmed_at
 		FROM users u
 		LEFT JOIN (tenant_devices d
 			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
@@ -87,14 +95,16 @@ func (s *PostgresStore) ListTenantUserPushRegistrations(ctx context.Context, ten
 	for rows.Next() {
 		foundUser = true
 		var id, providerConfigID uuid.NullUUID
+		var confirmedAt sql.NullTime
 		var registration TenantUserPushRegistration
 		if err := rows.Scan(&id, &providerConfigID, &registration.Provider, &registration.RegistrationVersion,
-			&registration.OwnershipVersion); err != nil {
+			&registration.OwnershipVersion, &confirmedAt); err != nil {
 			return nil, fmt.Errorf("scan tenant user push registration: %w", err)
 		}
 		if id.Valid {
 			registration.ID, registration.ProviderConfigID = id.UUID, providerConfigID.UUID
 			registration.Valid = true
+			registration.ConfirmedAt = confirmedAt.Time.UTC()
 			registrations = append(registrations, registration)
 		}
 	}
@@ -148,7 +158,8 @@ func (s *PostgresStore) InvalidateTenantUserPushRegistration(ctx context.Context
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE tokens SET is_deleted = true WHERE tenant_id = $1 AND device_id = $2 AND registration_id = $3
+		UPDATE tokens SET is_deleted = true, invalidated_at = clock_timestamp(), invalidation_reason = 'backend_request'
+		WHERE tenant_id = $1 AND device_id = $2 AND registration_id = $3
 	`, tenantID, deviceID, registrationID); err != nil {
 		return fmt.Errorf("invalidate tenant push registration: %w", err)
 	}
@@ -226,12 +237,15 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 	var currentOperation uuid.UUID
 	var currentFingerprint []byte
 	var currentToken string
+	var confirmedAt, invalidatedAt sql.NullTime
 	err = tx.QueryRowContext(ctx, `
 		SELECT registration_id, provider_config_id, platform, registration_version, NOT is_deleted,
-		       registration_operation_id, token_fingerprint, token
+		       registration_operation_id, token_fingerprint, token,
+		       registration_confirmed_at, invalidated_at, COALESCE(invalidation_reason, '')
 		FROM tokens WHERE tenant_id = $1 AND device_id = $2 AND superseded_at IS NULL FOR UPDATE
 	`, tenantID, deviceID).Scan(&current.ID, &current.ProviderConfigID, &current.Provider, &current.RegistrationVersion,
-		&current.Valid, &currentOperation, &currentFingerprint, &currentToken)
+		&current.Valid, &currentOperation, &currentFingerprint, &currentToken,
+		&confirmedAt, &invalidatedAt, &current.InvalidationReason)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return TenantPushRegistration{}, fmt.Errorf("lock current push registration: %w", err)
 	}
@@ -244,6 +258,7 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 	if err == nil {
 		if currentOperation == change.OperationID && current.RegistrationVersion-1 == change.ExpectedRegistrationVersion &&
 			bytes.Equal(priorDigest, digest[:]) {
+			current.ConfirmedAt, current.InvalidatedAt = confirmedAt.Time.UTC(), invalidatedAt.Time.UTC()
 			return current, nil
 		}
 		return TenantPushRegistration{}, ErrPushRegistrationConflict
@@ -276,11 +291,12 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 	registration.RegistrationVersion = current.RegistrationVersion + 1
 	if sameEndpoint {
 		registration.ID = current.ID
-		_, err = tx.ExecContext(ctx, `
+		err = tx.QueryRowContext(ctx, `
 			UPDATE tokens SET registration_version = $3, registration_operation_id = $4, is_deleted = false,
-			    registration_confirmed_at = clock_timestamp()
+			    registration_confirmed_at = clock_timestamp(), invalidated_at = NULL, invalidation_reason = NULL
 			WHERE tenant_id = $1 AND registration_id = $2
-		`, tenantID, registration.ID, registration.RegistrationVersion, change.OperationID)
+			RETURNING registration_confirmed_at
+		`, tenantID, registration.ID, registration.RegistrationVersion, change.OperationID).Scan(&registration.ConfirmedAt)
 	} else {
 		if current.ID != uuid.Nil {
 			if _, err := tx.ExecContext(ctx, `
@@ -297,12 +313,13 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 		if idErr != nil {
 			return TenantPushRegistration{}, fmt.Errorf("generate push token ID: %w", idErr)
 		}
-		_, err = tx.ExecContext(ctx, `
+		err = tx.QueryRowContext(ctx, `
 			INSERT INTO tokens (id, tenant_id, device_id, provider_config_id, registration_id, platform, token,
 			    token_fingerprint, registration_version, registration_operation_id, created_at, registration_confirmed_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, statement_timestamp(), statement_timestamp())
+			RETURNING registration_confirmed_at
 		`, tokenID.String(), tenantID, deviceID, change.ProviderConfigID, registration.ID, registration.Provider, token,
-			fingerprint[:], registration.RegistrationVersion, change.OperationID)
+			fingerprint[:], registration.RegistrationVersion, change.OperationID).Scan(&registration.ConfirmedAt)
 	}
 	if err != nil {
 		var pgErr *pq.Error
@@ -314,6 +331,7 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 	if err := tx.Commit(); err != nil {
 		return TenantPushRegistration{}, fmt.Errorf("commit push registration: %w", err)
 	}
+	registration.ConfirmedAt = registration.ConfirmedAt.UTC()
 	return registration, nil
 }
 

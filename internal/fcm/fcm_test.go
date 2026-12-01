@@ -124,6 +124,55 @@ func TestSendWithAdmissionRunsAfterCapacityAndCredentialsAndBeforeRetry(t *testi
 	}
 }
 
+func TestFCMTenantPushClassifiesFinalProviderRefusal(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		want   error
+	}{
+		{http.StatusTooManyRequests, model.ErrProviderTransientRefusal},
+		{http.StatusInternalServerError, model.ErrProviderTransientRefusal},
+		{http.StatusServiceUnavailable, model.ErrProviderTransientRefusal},
+		{http.StatusBadRequest, model.ErrProviderFailed},
+		{0, model.ErrProviderOutcomeUnknown},
+	} {
+		t.Run(fmt.Sprint(test.status), func(t *testing.T) {
+			t.Parallel()
+			attempts, checks := 0, 0
+			client := &Client{
+				httpClients: []*http.Client{{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					attempts++
+					status := http.StatusServiceUnavailable
+					if attempts > 1 {
+						status = test.status
+					}
+					if status == 0 {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return &http.Response{
+						StatusCode: status,
+						Body:       io.NopCloser(strings.NewReader("unstructured provider response")),
+					}, nil
+				})}},
+				oauthGate: make(chan struct{}, 1),
+				loadToken: func(context.Context) (*oauth2.Token, error) {
+					return &oauth2.Token{AccessToken: "synthetic"}, nil
+				},
+				sem:        make(chan struct{}, 1),
+				projectID:  "configured-project",
+				maxRetries: 1,
+			}
+			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error {
+				checks++
+				return nil
+			})
+			if err != test.want || attempts != 2 || checks != 2 {
+				t.Fatalf("send returned %v with %d attempts and %d admission checks, want %v and 2 each",
+					err, attempts, checks, test.want)
+			}
+		})
+	}
+}
+
 func TestFCMRejectedBearerRefresh(t *testing.T) {
 	const rejectedBody = `{"error":{"status":"UNAUTHENTICATED","message":"secret-provider-sentinel"}}`
 	const permissionDenied = `{"error":{"status":"PERMISSION_DENIED","message":"secret-provider-sentinel"}}`

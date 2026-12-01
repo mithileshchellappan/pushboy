@@ -1490,6 +1490,18 @@ components:
           $ref: "#/components/schemas/Platform"
         registrationVersion: {type: integer, format: int64, minimum: 1}
         valid: {type: boolean}
+        confirmedAt:
+          type: string
+          format: date-time
+          description: Confirmation cutoff used to evaluate dated provider rejections. Normally the last accepted registration or confirmation time. Registrations with incomplete history before migration 25 can have that migration's timestamp.
+        invalidatedAt:
+          type: string
+          format: date-time
+          description: Time Pushboy marked this registration invalid. Present when an invalidation was recorded with a reason.
+        invalidationReason:
+          type: string
+          enum: [provider_invalid_token, backend_request, endpoint_claimed]
+          description: Why Pushboy marked this registration invalid. Older invalid registrations may have no recorded reason.
 
     PushRegistrationChange:
       type: object

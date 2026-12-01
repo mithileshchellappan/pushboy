@@ -131,7 +131,8 @@ func invalidatePushClaimSource(ctx context.Context, tx *sql.Tx, tenantID, device
 		return ErrPushRegistrationConflict
 	}
 	result, err := tx.ExecContext(ctx, `
-		UPDATE tokens SET is_deleted = true, registration_version = registration_version + 1
+		UPDATE tokens SET is_deleted = true, registration_version = registration_version + 1,
+		    invalidated_at = clock_timestamp(), invalidation_reason = 'endpoint_claimed'
 		WHERE tenant_id = $1 AND device_id = $2 AND provider_config_id = $3
 		  AND registration_id = $4 AND registration_version = $5
 		  AND token_fingerprint = $6 AND token COLLATE "C" = $7 AND superseded_at IS NULL AND NOT is_deleted

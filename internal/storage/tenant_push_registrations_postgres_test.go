@@ -174,7 +174,10 @@ func TestPostgresUserPushRegistrationInvalidationWaitsForOwnership(t *testing.T)
 		t.Fatalf("invalidated registrations = %+v, err = %v", registrations, err)
 	}
 	confirmed.Valid = false
-	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current != confirmed {
+	current, err := store.GetPushRegistration(ctx, tenant, device.ID)
+	confirmed.InvalidatedAt = current.InvalidatedAt
+	confirmed.InvalidationReason = "backend_request"
+	if err != nil || current != confirmed || current.InvalidatedAt.IsZero() || current.InvalidatedAt.Before(current.ConfirmedAt) {
 		t.Fatalf("invalidated registration record = %+v, err = %v", current, err)
 	}
 }
@@ -190,7 +193,8 @@ func TestPostgresPushRegistrationRotationAndReplay(t *testing.T) {
 	}
 	first := TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: provider, Token: strings.Repeat("Ab", 32)}
 	initial, err := store.RegisterPush(ctx, tenant, device.ID, first)
-	if err != nil || !initial.Valid || initial.ID == uuid.Nil || initial.RegistrationVersion != 1 || initial.Provider != model.APNS {
+	if err != nil || !initial.Valid || initial.ID == uuid.Nil || initial.RegistrationVersion != 1 || initial.Provider != model.APNS ||
+		initial.ConfirmedAt.IsZero() || initial.ConfirmedAt.Location() != time.UTC || !initial.InvalidatedAt.IsZero() || initial.InvalidationReason != "" {
 		t.Fatalf("initial registration: %+v, %v", initial, err)
 	}
 	first.Token = strings.ToLower(first.Token)
@@ -207,7 +211,8 @@ func TestPostgresPushRegistrationRotationAndReplay(t *testing.T) {
 		ExpectedRegistrationID: &initial.ID, ExpectedRegistrationVersion: 1,
 	}
 	confirmed, err := store.RegisterPush(ctx, tenant, device.ID, confirm)
-	if err != nil || confirmed.ID != initial.ID || confirmed.RegistrationVersion != 2 || !confirmed.Valid {
+	if err != nil || confirmed.ID != initial.ID || confirmed.RegistrationVersion != 2 || !confirmed.Valid ||
+		!confirmed.ConfirmedAt.After(initial.ConfirmedAt) || !confirmed.InvalidatedAt.IsZero() || confirmed.InvalidationReason != "" {
 		t.Fatalf("confirm registration: %+v, %v", confirmed, err)
 	}
 	if _, err := store.db.ExecContext(ctx, `UPDATE tokens SET is_deleted = true WHERE tenant_id = $1 AND registration_id = $2`, tenant, confirmed.ID); err != nil {

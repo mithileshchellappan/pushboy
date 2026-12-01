@@ -111,6 +111,43 @@ The command applies migrations without starting the API, scheduler, or workers. 
 
 Migration 26 is forward-only. To return to an older release, stop Pushboy, restore the pre-upgrade database backup, and start the matching release. Restoring the backup discards writes made after the backup. Keep the provider encryption keys referenced by your backups.
 
+### Recover from a refused migration 29 rollback
+
+If a 29 → 28 rollback fails with `cannot roll back push invalidation diagnostics while invalidation metadata exists` (SQLSTATE `55000`), PostgreSQL leaves the schema at 29 and golang-migrate records version 28 as dirty. Keep all Pushboy processes stopped. From the release directory for schema 29, export `DATABASE_URL` for the affected database and schema, using the same target as the failed rollback.
+
+For the inspection, set `PUSHBOY_PSQL_URL` to a libpq-compatible URL for the same database. Omit the Go driver's `search_path` query parameter and preserve the applicable connection and TLS settings. Set `PUSHBOY_MIGRATION_SCHEMA` to the exact schema the failed rollback used. For example, with `search_path` set to `pushboy, public` and `current_schema()` equal to `pushboy`, use `pushboy`. Quote both values when assigning them in the shell.
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -v migration_schema="${PUSHBOY_MIGRATION_SCHEMA:?Set the exact migration schema}" \
+  "${PUSHBOY_PSQL_URL:?Set the inspection database URL}" <<'SQL'
+BEGIN READ ONLY;
+SET LOCAL search_path TO :"migration_schema";
+SELECT current_database(), current_schema();
+SELECT version, dirty FROM schema_migrations;
+SELECT column_name, data_type, is_nullable
+FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = 'tokens'
+  AND column_name IN ('invalidated_at', 'invalidation_reason');
+SELECT pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE conrelid = 'tokens'::regclass AND conname = 'tokens_tenant_invalidation_check'
+  AND contype = 'c' AND convalidated;
+COMMIT;
+SQL
+```
+
+Confirm the database and schema, a single migration row with `28 | t`, both nullable columns (`invalidated_at` as `timestamp with time zone` and `invalidation_reason` as `text`), and the validated check constraint defined in `db/migrations/postgres/000029_add_tenant_push_invalidation_diagnostics.up.sql`. If any check differs, keep Pushboy stopped and investigate before changing the version.
+
+Use the golang-migrate CLI to restore the version marker, then verify it with the matching Pushboy binary.
+
+```bash
+migrate -path db/migrations/postgres -database "$DATABASE_URL" force 29 &&
+  migrate -path db/migrations/postgres -database "$DATABASE_URL" version &&
+  ./pushboy migrate
+```
+
+Restart the schema 29 release once the version is reported as clean 29 and `./pushboy migrate` succeeds.
+
 ## Tenant bootstrap
 
 Set `DATABASE_URL` to the intended PostgreSQL database before creating the app and its first key.
@@ -258,7 +295,11 @@ curl -fsS "$device_url/push-registration" \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```
 
-The GET request requires `read` and returns the current registration's ID, version, and validity. For later confirmation or rotation, supply its ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale ownership or registration version returns HTTP 409.
+The GET request requires `read` and returns the current registration's ID, version, and validity. Pushboy uses `confirmedAt` as the cutoff for dated provider rejections. It normally records the last accepted registration or confirmation. For registrations with incomplete history before migration 25, it can record that upgrade's time. For later confirmation or rotation, supply the current ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale ownership or registration version returns HTTP 409.
+
+An invalid registration can also include `invalidatedAt` and `invalidationReason`. The reason is `provider_invalid_token` for a definitive provider rejection, `backend_request` for an explicit invalidation, or `endpoint_claimed` after a reinstall claim. Older invalid registrations keep their original state and may lack these details. A new accepted confirmation makes the registration valid again and clears its invalidation details. Replaying a previous confirmation preserves the current state.
+
+If APNs or FCM ends a normal push attempt with HTTP 429, 500, or 503, the receipt records `FAILED` with reason `provider_unavailable`. The registration stays eligible for future sends.
 
 After a reinstall, enroll the new installation and point `device_url` at its UUID. If PUT returns HTTP 409 with a JSON `source`, copy that object into `PUSHBOY_CLAIM_SOURCE`. Use `curl --fail-with-body -sS` to see the response. Set `PUSHBOY_OWNERSHIP_VERSION` to the new installation's current version and use a fresh operation ID.
 

@@ -105,7 +105,7 @@ func TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite(t *testing.T) {
 	}
 }
 
-func TestDispatchTenantPushDistinguishesKnownPreflightFromUnknown(t *testing.T) {
+func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		err    error
@@ -114,6 +114,8 @@ func TestDispatchTenantPushDistinguishesKnownPreflightFromUnknown(t *testing.T) 
 	}{
 		{"preflight", model.ErrProviderUnavailable, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
 		{"preflight canceled", context.Canceled, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
+		{"transient provider refusal", model.ErrProviderTransientRefusal, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
+		{"permanent provider refusal", model.ErrProviderFailed, model.DeliveryStatusFailed, model.TenantPushReasonProviderRejected},
 		{"provider outcome unknown", model.ErrProviderOutcomeUnknown, model.DeliveryStatusUnknown, model.TenantPushReasonDeliveryUnknown},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -129,7 +131,7 @@ func TestDispatchTenantPushDistinguishesKnownPreflightFromUnknown(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if receipt := delivery.Get().Receipt; receipt.Status != tt.status || receipt.StatusReason != tt.reason {
+			if receipt := delivery.Get().Receipt; receipt.Status != tt.status || receipt.StatusReason != tt.reason || receipt.InvalidateRegistration {
 				t.Fatalf("receipt = %+v, want %q %q", receipt, tt.status, tt.reason)
 			}
 		})
