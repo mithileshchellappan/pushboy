@@ -139,7 +139,8 @@ paths:
         Provide an identity from your backend to create an identified user. An empty body
         or empty JSON object creates an anonymous user. To retry safely, reuse the same
         requestId and identity in the same tenant. Each successful replay returns HTTP 201
-        with the original UID. Request IDs are scoped to each tenant and released when the user is deleted.
+        with the original UID while the user exists. Request IDs are scoped to each tenant and
+        released when the user is deleted.
       security:
         - TenantKey: []
       requestBody:
@@ -214,24 +215,24 @@ paths:
     delete:
       tags: [Users]
       summary: Delete a tenant user
-      description: Requires a backend key with users:write scope. This endpoint cleans up unused users. An invalid UID or a user outside the authenticated tenant returns 404. Retained installations and notification job history block deletion.
+      description: |
+        Requires a backend key with users:write scope. Deletion removes the user's identities
+        and properties, releases the creation request ID, and retires installations the
+        user still owns along with their push registrations. Pending deliveries for the
+        user are skipped. The tenant can still read notification jobs and receipts by
+        job ID, with each affected job's payload set to null.
+        An invalid, unknown, or foreign-tenant UID returns 404.
       security:
         - TenantKey: []
       responses:
         "204":
-          description: User deleted.
+          description: The user was deleted or was already deleted in this tenant.
         "401":
           $ref: "#/components/responses/TextError"
         "403":
           $ref: "#/components/responses/TextError"
         "404":
           $ref: "#/components/responses/TextError"
-        "409":
-          description: An installation or notification job still references the user.
-          content:
-            text/plain:
-              schema:
-                type: string
         "500":
           $ref: "#/components/responses/TextError"
         "503":
@@ -1476,7 +1477,10 @@ components:
         UserID:
           type: string
         Payload:
-          $ref: "#/components/schemas/NotificationPayload"
+          description: The original notification payload, or null after account deletion.
+          oneOf:
+            - $ref: "#/components/schemas/NotificationPayload"
+            - type: "null"
         Status:
           type: string
           enum: [QUEUED, SCHEDULED, IN_PROGRESS, DISPATCHED, COMPLETED, FAILED]

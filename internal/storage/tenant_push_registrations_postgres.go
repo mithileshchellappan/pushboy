@@ -74,7 +74,7 @@ func (s *PostgresStore) ListTenantUserPushRegistrations(ctx context.Context, ten
 			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 				AND t.superseded_at IS NULL AND NOT t.is_deleted)
 			ON d.tenant_id = u.tenant_id AND d.user_uid = u.uid AND d.origin = 'registered' AND d.retired_at IS NULL
-		WHERE u.tenant_id = $1 AND u.uid = $2
+		WHERE u.tenant_id = $1 AND u.uid = $2 AND u.deleted_at IS NULL
 		ORDER BY t.registration_id
 	`, tenantID, userUID)
 	if err != nil {

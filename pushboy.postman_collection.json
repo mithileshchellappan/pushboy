@@ -310,7 +310,7 @@
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "users", "{{tenantUserUID}}"]
 						},
-						"description": "Requires users:write scope. Cleans up unused tenant users and releases their creation request IDs. Returns HTTP 204 on deletion or HTTP 409 if retained installations or notification job history still reference the user."
+						"description": "Requires users:write scope. Removes the user's identities and properties, releases the creation request ID, and retires installations the user still owns along with their push registrations. Affected notification jobs and receipts remain readable by job ID with the job payload set to null. Returns HTTP 204 on deletion or repeat deletion in this tenant, and HTTP 404 for an invalid, unknown, or foreign-tenant UID."
 					},
 					"response": []
 				}

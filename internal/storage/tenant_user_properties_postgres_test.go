@@ -14,7 +14,7 @@ import (
 func TestTenantUserProperties(t *testing.T) {
 	ctx := t.Context()
 	m, db := newTenantMigrationFixture(t)
-	if err := m.Migrate(27); err != nil {
+	if err := m.Up(); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
@@ -129,8 +129,8 @@ func TestTenantUserPropertiesMigration(t *testing.T) {
 	}
 	store := &PostgresStore{db: db}
 	tenantID := createTenantResourceTestTenant(t, store)
-	user, err := store.CreateTenantUser(ctx, tenantID, &TenantUserIdentity{Namespace: "account", ExternalID: "123"}, nil)
-	if err != nil {
+	uid := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, 'identified')`, tenantID, uid); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.CreateUser(ctx, &User{ID: "legacy-user"}); err != nil {
@@ -139,7 +139,12 @@ func TestTenantUserPropertiesMigration(t *testing.T) {
 	if err := m.Migrate(27); err != nil {
 		t.Fatal(err)
 	}
-	properties, err := store.GetTenantUserProperties(ctx, tenantID, user.UID)
+	getProperties := func() (properties TenantUserProperties, err error) {
+		err = db.QueryRowContext(ctx, `SELECT traits, preferences FROM users WHERE tenant_id = $1 AND uid = $2`, tenantID, uid).
+			Scan(&properties.Traits, &properties.Preferences)
+		return properties, err
+	}
+	properties, err := getProperties()
 	if err != nil || string(properties.Traits) != "{}" || string(properties.Preferences) != "{}" {
 		t.Fatalf("migrated tenant user properties = %s, %s, %v", properties.Traits, properties.Preferences, err)
 	}
@@ -154,9 +159,7 @@ func TestTenantUserPropertiesMigration(t *testing.T) {
 	if err := m.Migrate(27); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateTenantUserProperties(ctx, tenantID, user.UID, TenantUserProperties{
-		Preferences: json.RawMessage(`{"x":true}`),
-	}); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE users SET preferences = '{"x":true}' WHERE tenant_id = $1 AND uid = $2`, tenantID, uid); err != nil {
 		t.Fatal(err)
 	}
 	err = m.Steps(-1)
@@ -165,7 +168,7 @@ func TestTenantUserPropertiesMigration(t *testing.T) {
 	if !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &postgresErr) || postgresErr.Code != "55000" {
 		t.Fatalf("roll back populated properties = %v, want PostgreSQL error 55000", err)
 	}
-	properties, err = store.GetTenantUserProperties(ctx, tenantID, user.UID)
+	properties, err = getProperties()
 	if err != nil || string(properties.Preferences) != `{"x": true}` {
 		t.Fatalf("properties after blocked rollback = %s, %v", properties.Preferences, err)
 	}

@@ -179,7 +179,7 @@ curl -fsS -X POST http://localhost:8080/v1/users \
 
 For an anonymous user, send `{}` instead. Both requests return HTTP 201 with a Pushboy-generated `uid` and a `kind` of `identified` or `anonymous`. A separate create request for an existing identity in the same tenant returns HTTP 409.
 
-To retry creation, supply a nonzero, lowercase hyphenated UUID as `requestId`. Repeating the same identity or anonymous request with that ID in the same tenant returns HTTP 201 and the original UID. Reusing the ID with a different valid identity or user kind returns HTTP 409. Each tenant has its own request IDs. Deleting an unused user releases its request ID, so a later retry creates a new user. Omit `requestId` or set it to `null` to create without replay.
+To retry creation, supply a nonzero, lowercase hyphenated UUID as `requestId`. Repeating the same identity or anonymous request with that ID in the same tenant returns HTTP 201 and the original UID while the user exists. Reusing the ID with a different valid identity or user kind returns HTTP 409. Each tenant has its own request IDs. Deleting a user releases its request ID, so a later retry creates a new user. Omit `requestId` or set it to `null` to create without replay.
 
 For a specific user, set `PUSHBOY_USER_UID` in your shell to the returned `uid`. List or fetch users with a key that has `read` scope:
 
@@ -193,14 +193,14 @@ curl -fsS "http://localhost:8080/v1/users/$PUSHBOY_USER_UID" \
 
 The list returns `items` in newest-first order, plus `next_cursor` and `has_more`. When `has_more` is true, pass `next_cursor` as the next request's `cursor` query parameter with a key for the same tenant.
 
-Clean up an unused user with a key that has `users:write` scope:
+Delete a user with a key that has `users:write` scope:
 
 ```bash
 curl -fsS -X DELETE "http://localhost:8080/v1/users/$PUSHBOY_USER_UID" \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```
 
-Deletion returns HTTP 204, or HTTP 409 if retained installations or notification job history still reference the user. Fetch and delete return HTTP 404 for an invalid UID or a user outside the authenticated tenant. A missing or invalid bearer key returns HTTP 401. A valid key without the required scope returns HTTP 403. [Full account retirement is tracked in issue #49](https://github.com/mithileshchellappan/pushboy/issues/49).
+Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID returns HTTP 404. Deletion removes the user's identities and properties, retires installations the user still owns, and deletes their push registrations. Pending deliveries for the user are skipped. The tenant can still read notification jobs and receipts by job ID, with each affected job's payload set to `null`.
 
 Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
 
