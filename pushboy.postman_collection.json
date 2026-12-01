@@ -564,6 +564,48 @@
 					"response": []
 				},
 				{
+					"name": "Subscribe User to Topic",
+					"request": {
+						"method": "PUT",
+						"header": [{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}],
+						"url": {
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/topics/{{topicID}}",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "users", "{{tenantUserUID}}", "topics", "{{topicID}}"]
+						},
+						"description": "Requires topics:write. Omit lane for both or set lane to normal or liveActivity."
+					},
+					"response": []
+				},
+				{
+					"name": "List User Topic Memberships",
+					"request": {
+						"method": "GET",
+						"header": [{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}],
+						"url": {
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/topics",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "users", "{{tenantUserUID}}", "topics"]
+						},
+						"description": "Requires read. Returns both subscription timestamps for each topic."
+					},
+					"response": []
+				},
+				{
+					"name": "Unsubscribe User from Topic",
+					"request": {
+						"method": "DELETE",
+						"header": [{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}],
+						"url": {
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/topics/{{topicID}}",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "users", "{{tenantUserUID}}", "topics", "{{topicID}}"]
+						},
+						"description": "Requires topics:write. Omit lane to remove both or set lane to normal or liveActivity."
+					},
+					"response": []
+				},
+				{
 					"name": "Delete Topic",
 					"request": {
 						"method": "DELETE",

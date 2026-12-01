@@ -361,6 +361,7 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
 		`},
 		{"identities", `DELETE FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2`},
+		{"topic memberships", `DELETE FROM user_topic_subscriptions WHERE tenant_id = $1 AND user_uid = $2`},
 	} {
 		if _, err := tx.ExecContext(ctx, cleanup.query, tenantID, uid); err != nil {
 			return fmt.Errorf("delete tenant user %s: %w", cleanup.name, err)

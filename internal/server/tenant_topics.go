@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
@@ -81,5 +82,61 @@ func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request, tenan
 		log.Printf("Error deleting tenant topic: %v", err)
 	default:
 		s.respond(w, r, nil, http.StatusNoContent)
+	}
+}
+
+func (s *Server) handleListUserTopics(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	uid, ok := tenantUserUID(r)
+	if !ok {
+		http.Error(w, "User not found", http.StatusNotFound)
+		return
+	}
+
+	memberships, err := s.store.ListTenantTopicMemberships(r.Context(), tenantID, uid)
+	switch {
+	case errors.Is(err, storage.Errors.NotFound):
+		http.Error(w, "User not found", http.StatusNotFound)
+	case err != nil:
+		http.Error(w, "Error listing user topics", http.StatusInternalServerError)
+		log.Printf("Error listing tenant user topics: %v", err)
+	default:
+		s.respond(w, r, memberships, http.StatusOK)
+	}
+}
+
+func (s *Server) handleSetUserTopic(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	uid, ok := tenantUserUID(r)
+	topicID, err := decodedPathParam(r, "topicID")
+	if !ok || err != nil || topicID == "" {
+		http.Error(w, "User or topic not found", http.StatusNotFound)
+		return
+	}
+
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	lane := storage.TopicMembershipLaneAll
+	if len(query) != 0 {
+		lane = query.Get("lane")
+	}
+	if err != nil || len(query) > 1 || len(query["lane"]) > 1 ||
+		(lane != storage.TopicMembershipLaneNormal && lane != storage.TopicMembershipLaneLiveActivity && lane != storage.TopicMembershipLaneAll) {
+		http.Error(w, "Invalid lane query parameter", http.StatusBadRequest)
+		return
+	}
+
+	var body [1]byte
+	if _, err := io.ReadFull(r.Body, body[:]); err != io.EOF {
+		http.Error(w, "Request body is not allowed", http.StatusBadRequest)
+		return
+	}
+
+	err = s.store.SetTenantTopicMembership(r.Context(), tenantID, uid, topicID, lane, r.Method == http.MethodPut)
+	switch {
+	case errors.Is(err, storage.Errors.NotFound):
+		http.Error(w, "User or topic not found", http.StatusNotFound)
+	case err != nil:
+		http.Error(w, "Error updating topic membership", http.StatusInternalServerError)
+		log.Printf("Error updating tenant topic membership: %v", err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

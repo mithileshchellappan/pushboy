@@ -280,6 +280,8 @@ func (s *PostgresStore) GetTokenBatchForTopic(ctx context.Context, topicID strin
 		FROM user_topic_subscriptions uts
 		JOIN tokens t ON t.user_id = uts.user_id
 		WHERE uts.topic_id = $1
+			AND uts.tenant_id IS NULL
+			AND uts.normal_subscribed_at IS NOT NULL
 			AND t.tenant_id IS NULL
 			AND t.is_deleted = FALSE
 			AND t.id > $2
@@ -355,7 +357,8 @@ func (s *PostgresStore) GetTokenCountForTopic(ctx context.Context, topicID strin
 		SELECT COUNT(*)
 		FROM tokens t
 		WHERE t.tenant_id IS NULL AND t.user_id IN (
-			SELECT user_id FROM user_topic_subscriptions WHERE topic_id = $1
+			SELECT user_id FROM user_topic_subscriptions
+			WHERE topic_id = $1 AND tenant_id IS NULL AND normal_subscribed_at IS NOT NULL
 		)
 		AND t.is_deleted = FALSE`
 	if err := s.db.QueryRowContext(ctx, query, topicID).Scan(&count); err != nil {
@@ -505,8 +508,13 @@ func (s *PostgresStore) SubscribeUserToTopic(ctx context.Context, sub *UserTopic
 	createdAt := time.Now().UTC()
 	sub.CreatedAt = createdAt
 
-	query := `INSERT INTO user_topic_subscriptions(id, user_id, topic_id, created_at) VALUES($1, $2, $3, $4)`
-	_, err := s.db.ExecContext(ctx, query, sub.ID, sub.UserID, sub.TopicID, createdAt)
+	query := `INSERT INTO user_topic_subscriptions(legacy_normal_subscription_id, user_id, topic_id, normal_subscribed_at)
+		VALUES($1, $2, $3, $4)
+		ON CONFLICT (user_id, topic_id) DO UPDATE SET
+			legacy_normal_subscription_id = EXCLUDED.legacy_normal_subscription_id,
+			normal_subscribed_at = EXCLUDED.normal_subscribed_at
+		WHERE user_topic_subscriptions.normal_subscribed_at IS NULL`
+	result, err := s.db.ExecContext(ctx, query, sub.ID, sub.UserID, sub.TopicID, createdAt)
 	if err != nil {
 		if strings.Contains(err.Error(), "duplicate key") {
 			return nil, Errors.AlreadyExists
@@ -514,18 +522,38 @@ func (s *PostgresStore) SubscribeUserToTopic(ctx context.Context, sub *UserTopic
 		return nil, fmt.Errorf("error subscribing user to topic: %w", err)
 	}
 
+	rowsAffected, _ := result.RowsAffected()
+	if rowsAffected == 0 {
+		return nil, Errors.AlreadyExists
+	}
+
 	return sub, nil
 }
 
 func (s *PostgresStore) UnsubscribeUserFromTopic(ctx context.Context, userID, topicID string) error {
-	query := `DELETE FROM user_topic_subscriptions WHERE user_id = $1 AND topic_id = $2`
-	result, err := s.db.ExecContext(ctx, query, userID, topicID)
+	query := `WITH membership AS MATERIALIZED (
+		SELECT la_subscribed_at FROM user_topic_subscriptions
+		WHERE user_id = $1 AND topic_id = $2 AND tenant_id IS NULL AND normal_subscribed_at IS NOT NULL
+		FOR UPDATE
+	), updated AS (
+		UPDATE user_topic_subscriptions SET legacy_normal_subscription_id = NULL, normal_subscribed_at = NULL
+		WHERE user_id = $1 AND topic_id = $2 AND tenant_id IS NULL
+			AND EXISTS (SELECT 1 FROM membership WHERE la_subscribed_at IS NOT NULL)
+		RETURNING 1
+	), deleted AS (
+		DELETE FROM user_topic_subscriptions
+		WHERE user_id = $1 AND topic_id = $2 AND tenant_id IS NULL
+			AND EXISTS (SELECT 1 FROM membership WHERE la_subscribed_at IS NULL)
+		RETURNING 1
+	)
+	SELECT EXISTS (SELECT 1 FROM updated UNION ALL SELECT 1 FROM deleted)`
+	var changed bool
+	err := s.db.QueryRowContext(ctx, query, userID, topicID).Scan(&changed)
 	if err != nil {
 		return fmt.Errorf("error unsubscribing user from topic: %w", err)
 	}
 
-	rowsAffected, _ := result.RowsAffected()
-	if rowsAffected == 0 {
+	if !changed {
 		return Errors.NotFound
 	}
 
@@ -533,7 +561,8 @@ func (s *PostgresStore) UnsubscribeUserFromTopic(ctx context.Context, userID, to
 }
 
 func (s *PostgresStore) GetUserSubscriptions(ctx context.Context, userID string) ([]UserTopicSubscription, error) {
-	query := `SELECT id, user_id, topic_id, created_at FROM user_topic_subscriptions WHERE user_id = $1`
+	query := `SELECT legacy_normal_subscription_id, user_id, topic_id, normal_subscribed_at
+		FROM user_topic_subscriptions WHERE user_id = $1 AND tenant_id IS NULL AND normal_subscribed_at IS NOT NULL`
 	rows, err := s.db.QueryContext(ctx, query, userID)
 	if err != nil {
 		return nil, fmt.Errorf("error getting user subscriptions: %w", err)
@@ -556,7 +585,7 @@ func (s *PostgresStore) GetUserSubscriptions(ctx context.Context, userID string)
 func (s *PostgresStore) GetTopicSubscribers(ctx context.Context, topicID string) ([]User, error) {
 	query := `SELECT u.id, u.created_at FROM users u
 		INNER JOIN user_topic_subscriptions s ON u.id = s.user_id
-		WHERE s.topic_id = $1`
+		WHERE s.topic_id = $1 AND s.tenant_id IS NULL AND s.normal_subscribed_at IS NOT NULL`
 	rows, err := s.db.QueryContext(ctx, query, topicID)
 	if err != nil {
 		return nil, fmt.Errorf("error getting topic subscribers: %w", err)
@@ -579,15 +608,17 @@ func (s *PostgresStore) GetTopicSubscribers(ctx context.Context, topicID string)
 func (s *PostgresStore) ListTopicSubscribers(ctx context.Context, topicID string, query PageQuery) ([]TopicSubscriber, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT u.id, u.created_at, sub.created_at
+		`SELECT u.id, u.created_at, sub.normal_subscribed_at
 		FROM user_topic_subscriptions sub
 		INNER JOIN users u ON u.id = sub.user_id AND u.tenant_id IS NULL
 		WHERE sub.topic_id = $1
+			AND sub.tenant_id IS NULL
+			AND sub.normal_subscribed_at IS NOT NULL
 			AND (
 				$2::timestamptz IS NULL
-				OR (sub.created_at, sub.user_id) < ($2::timestamptz, $3)
+				OR (sub.normal_subscribed_at, sub.user_id) < ($2::timestamptz, $3)
 			)
-		ORDER BY sub.created_at DESC, sub.user_id DESC
+		ORDER BY sub.normal_subscribed_at DESC, sub.user_id DESC
 		LIMIT $4`,
 		topicID,
 		cursorTimeArg(query.Cursor.SortValue),
@@ -615,7 +646,8 @@ func (s *PostgresStore) ListTopicSubscribers(ctx context.Context, topicID string
 
 func (s *PostgresStore) GetTopicSubscriberCount(ctx context.Context, topicID string) (int, error) {
 	var count int
-	query := `SELECT COUNT(*) FROM user_topic_subscriptions WHERE topic_id = $1`
+	query := `SELECT COUNT(*) FROM user_topic_subscriptions
+		WHERE topic_id = $1 AND tenant_id IS NULL AND normal_subscribed_at IS NOT NULL`
 	err := s.db.QueryRowContext(ctx, query, topicID).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("error counting topic subscribers: %w", err)
@@ -853,8 +885,9 @@ func (s *PostgresStore) ListUserNotifications(ctx context.Context, userID string
 			INNER JOIN user_topic_subscriptions sub
 				ON sub.topic_id = pj.topic_id
 				AND sub.user_id = $1
+				AND sub.tenant_id IS NULL
 			WHERE pj.topic_id IS NOT NULL AND pj.tenant_id IS NULL
-				AND COALESCE(pj.scheduled_at, pj.created_at) >= sub.created_at
+				AND COALESCE(pj.scheduled_at, pj.created_at) >= sub.normal_subscribed_at
 		)
 		SELECT
 			id,

@@ -273,8 +273,10 @@ func TestTenantUserDeletionMigration(t *testing.T) {
 	if err := m.Migrate(27); err != nil {
 		t.Fatal(err)
 	}
-	store := &PostgresStore{db: db}
-	tenantID := ownershipTestTenant(t, store)
+	tenantID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'user deletion migration')`, tenantID); err != nil {
+		t.Fatal(err)
+	}
 	uid := uuid.New()
 	if _, err := db.ExecContext(ctx, `
 		WITH imported_user AS (
@@ -323,6 +325,37 @@ func TestTenantUserDeletionMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDigests()
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("roll back without tombstones: %v", err)
+	}
+	checkDigests()
+	if err := m.Migrate(28); err != nil {
+		t.Fatal(err)
+	}
+	deletedUID := uuid.New()
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO users (tenant_id, uid, kind, deleted_at) VALUES ($1, $2, 'anonymous', now())
+	`, tenantID, deletedUID); err != nil {
+		t.Fatal(err)
+	}
+	var migrationErr database.Error
+	var postgresErr *pq.Error
+	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &postgresErr) || postgresErr.Code != "55000" {
+		t.Fatalf("roll back with tombstones = %v, want PostgreSQL error 55000", err)
+	}
+	var deletedAt time.Time
+	if err := db.QueryRowContext(ctx, `
+		SELECT deleted_at FROM users WHERE tenant_id = $1 AND uid = $2
+	`, tenantID, deletedUID).Scan(&deletedAt); err != nil || deletedAt.IsZero() {
+		t.Fatalf("tombstone after blocked rollback = %v, %v", deletedAt, err)
+	}
+	if err := m.Force(28); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
 	replay, err := store.IdentifyInstallation(ctx, tenantID, deviceID, InstallationOwnershipChange{
 		OperationID: latestOp, ExpectedOwnershipVersion: 2,
 	}, InstallationIdentification{Identity: &TenantUserIdentity{Namespace: "account", ExternalID: "current"}})
@@ -332,22 +365,7 @@ func TestTenantUserDeletionMigration(t *testing.T) {
 	if properties, err := store.GetTenantUserProperties(ctx, tenantID, uid); err != nil || string(properties.Traits) != `{"x": true}` {
 		t.Fatalf("live user properties after migration = %+v, %v", properties, err)
 	}
-	if err := m.Steps(-1); err != nil {
-		t.Fatalf("roll back without tombstones: %v", err)
-	}
-	checkDigests()
-	if err := m.Migrate(28); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.DeleteTenantUser(ctx, tenantID, uid); err != nil {
-		t.Fatal(err)
-	}
-	var migrationErr database.Error
-	var postgresErr *pq.Error
-	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &postgresErr) || postgresErr.Code != "55000" {
-		t.Fatalf("roll back with tombstones = %v, want PostgreSQL error 55000", err)
-	}
-	if _, err := store.GetTenantUser(ctx, tenantID, uid); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("deleted user after blocked rollback = %v, want NotFound", err)
+	if _, err := store.GetTenantUser(ctx, tenantID, deletedUID); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("deleted user after upgrade = %v, want NotFound", err)
 	}
 }

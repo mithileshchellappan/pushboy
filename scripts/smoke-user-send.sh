@@ -69,6 +69,13 @@ curl -fsS "${tenant[@]}" "$api/topics/$topic" | jq -e --arg name "Smoke A $reque
 curl -fsS "${other[@]}" "$api/topics/$topic" | jq -e --arg name "Smoke B $request_id" '.Name == $name' >/dev/null
 expect_status 401 GET topics
 
+membership="users/$uid/topics/$topic"
+expect_status 204 PUT "$membership" "${tenant[@]}"
+expect_status 404 DELETE "$membership" "${other[@]}"
+expect_status 204 DELETE "$membership?lane=liveActivity" "${tenant[@]}"
+curl -fsS "${tenant[@]}" "$api/users/$uid/topics" |
+  jq -e --arg topic "$topic" 'any(.[]; .topicId == $topic and .normalSubscribedAt != null and .liveActivitySubscribedAt == null)' >/dev/null
+
 channel="live-activity/channels/$topic"
 expect_status 401 GET "$channel"
 expect_status 404 GET "$channel" "${tenant[@]}"

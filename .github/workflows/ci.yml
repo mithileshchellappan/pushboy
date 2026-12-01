@@ -167,7 +167,8 @@ jobs:
           bash scripts/smoke-user-send.sh "$api"
 
           docker compose exec -T postgres sh -ec 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL' | grep -qx t
-          SELECT version >= 29 AND NOT dirty
+          SELECT version >= 30 AND NOT dirty
+            AND to_regclass('live_activity_user_topic_subscriptions') IS NULL
             AND to_regclass('tenant_users') IS NULL
             AND to_regclass('tenant_topics') IS NULL
             AND to_regclass('tenant_live_activity_channels') IS NULL

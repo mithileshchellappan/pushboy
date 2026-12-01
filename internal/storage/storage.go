@@ -55,6 +55,18 @@ type UserTopicSubscription struct {
 	CreatedAt time.Time
 }
 
+type TenantTopicMembership struct {
+	TopicID                  string     `json:"topicId"`
+	NormalSubscribedAt       *time.Time `json:"normalSubscribedAt"`
+	LiveActivitySubscribedAt *time.Time `json:"liveActivitySubscribedAt"`
+}
+
+const (
+	TopicMembershipLaneAll          = "all"
+	TopicMembershipLaneNormal       = "normal"
+	TopicMembershipLaneLiveActivity = "liveActivity"
+)
+
 type TopicSubscriber struct {
 	ID           string
 	CreatedAt    time.Time
