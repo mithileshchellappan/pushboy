@@ -1,17 +1,62 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
+
+func TestTenantServerKeyRequestLogging(t *testing.T) {
+	var logs bytes.Buffer
+	defaultLogger := middleware.DefaultLogger
+	middleware.DefaultLogger = middleware.RequestLogger(&middleware.DefaultLogFormatter{
+		Logger:  log.New(&logs, "", 0),
+		NoColor: true,
+	})
+	t.Cleanup(func() { middleware.DefaultLogger = defaultLogger })
+	router := New(nil, nil, nil, nil).setupRouter()
+
+	for _, tt := range []struct {
+		name, method, uri, loggedURI string
+		status                       int
+	}{
+		{"issue", http.MethodPost, "/v1/keys?token=query-secret", "/v1/keys", http.StatusUnauthorized},
+		{"revoke", http.MethodDelete, "/v1/keys/path-secret?token=query-secret", "/v1/keys", http.StatusUnauthorized},
+		{"unsupported method", http.MethodGet, "/v1/keys?token=query-secret", "/v1/keys", http.StatusMethodNotAllowed},
+		{"trailing slash", http.MethodPost, "/v1/keys/?token=query-secret", "/v1/keys", http.StatusNotFound},
+		{"escaped path", http.MethodDelete, "/v1/%6beys/path-secret?token=query-secret", "/v1/keys", http.StatusNotFound},
+		{"ping", http.MethodGet, "/v1/ping?probe=visible", "/v1/ping?probe=visible", http.StatusOK},
+		{"other path", http.MethodGet, "/v1/keys-other?probe=visible", "/v1/keys-other?probe=visible", http.StatusNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs.Reset()
+			req := httptest.NewRequest(tt.method, tt.uri, nil)
+			req.RemoteAddr = "192.0.2.1:1234"
+			req.Header.Set(middleware.RequestIDHeader, "test-request")
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, req)
+			if res.Code != tt.status {
+				t.Fatalf("status = %d, want %d", res.Code, tt.status)
+			}
+			want := fmt.Sprintf("[test-request] %q from %s - %d %dB in ",
+				tt.method+" http://example.com"+tt.loggedURI+" HTTP/1.1", req.RemoteAddr, tt.status, res.Body.Len())
+			line := logs.String()
+			if !strings.HasPrefix(line, want) || strings.Count(line, "\n") != 1 || strings.Contains(line, "-secret") {
+				t.Fatalf("log = %q, want one line starting with %q and no secrets", line, want)
+			}
+		})
+	}
+}
 
 func TestTenantServerKeyManagement(t *testing.T) {
 	ctx := t.Context()

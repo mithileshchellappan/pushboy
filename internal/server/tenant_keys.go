@@ -3,11 +3,24 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
+
+func redactKeyRequestURI(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const keyPath = "/v1/keys"
+		if r.URL.Path == keyPath || strings.HasPrefix(r.URL.Path, keyPath+"/") {
+			redacted := *r
+			redacted.RequestURI = keyPath
+			r = &redacted
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) handleIssueServerKey(w http.ResponseWriter, r *http.Request, actor storage.ServerKeyAccess) {
 	var scopes []string
