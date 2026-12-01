@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -19,14 +20,16 @@ const (
 	maxPushRegistrationRequestBytes = 32 << 10
 )
 
-func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request, actor storage.ServerKeyAccess) {
 	deviceID, ok := installationID(w, r)
 	if !ok {
 		return
 	}
 	var observations storage.InstallationObservations
+	var uid *string
 	var location json.RawMessage
 	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+		"uid":                    &uid,
 		"os":                     &observations.OS,
 		"osVersion":              &observations.OSVersion,
 		"appVersion":             &observations.AppVersion,
@@ -37,6 +40,19 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 	}) {
 		writeInstallationError(w, storage.ErrInvalidTenantResource)
 		return
+	}
+	var owner *uuid.UUID
+	if uid != nil {
+		if !slices.Contains(actor.Scopes, "users:write") {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		parsed, ok := parseNonzeroUUID(*uid)
+		if !ok {
+			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			return
+		}
+		owner = &parsed
 	}
 	if location != nil {
 		observation := new(storage.InstallationLocation)
@@ -60,7 +76,7 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 		observations.Location = observation
 	}
 
-	device, created, err := s.store.EnrollInstallation(r.Context(), tenantID, deviceID, observations)
+	device, created, err := s.store.EnrollInstallation(r.Context(), actor.TenantID, deviceID, observations, owner)
 	if err != nil {
 		writeInstallationError(w, err)
 		return

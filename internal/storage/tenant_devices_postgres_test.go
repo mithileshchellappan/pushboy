@@ -43,7 +43,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 	}
 	results := make([]enrollment, callers)
 	runLAChannelConcurrent(callers, func(i int) {
-		results[i].device, results[i].first, results[i].err = store.EnrollInstallation(ctx, tenantID, id, observations)
+		results[i].device, results[i].first, results[i].err = store.EnrollInstallation(ctx, tenantID, id, observations, nil)
 	})
 	initial := results[0].device
 	creations := 0
@@ -62,7 +62,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 		t.Fatalf("initial owner = %+v, %v", user, err)
 	}
 
-	other, created, err := store.EnrollInstallation(ctx, otherTenantID, id, InstallationObservations{})
+	other, created, err := store.EnrollInstallation(ctx, otherTenantID, id, InstallationObservations{}, nil)
 	if err != nil || !created || other.ID != id || other.UID == initial.UID || other.OwnershipVersion != 1 {
 		t.Fatalf("same installation ID in another tenant = %+v, %t, %v", other, created, err)
 	}
@@ -105,7 +105,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 	}
 	changedVersion := "1.1"
 	staleLocation := InstallationLocation{Latitude: 76, Longitude: 83, Source: "delayed", ObservedAt: past}
-	current, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{AppVersion: &changedVersion, Location: &staleLocation})
+	current, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{AppVersion: &changedVersion, Location: &staleLocation}, nil)
 	want := TenantInstallation{ID: id, UID: account.UID, OwnershipVersion: 2}
 	if err != nil || created || current != want {
 		t.Fatalf("refresh after account switch = %+v, %t, %v, want %+v", current, created, err, want)
@@ -127,7 +127,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 
 	futureLocation := InstallationLocation{Latitude: 45, Longitude: 90, Source: "future", ObservedAt: testTime.Add(10 * time.Minute)}
 	for _, installation := range []uuid.UUID{uuid.New(), id} {
-		if _, created, err := store.EnrollInstallation(ctx, tenantID, installation, InstallationObservations{Location: &futureLocation}); !errors.Is(err, ErrInvalidTenantResource) || created {
+		if _, created, err := store.EnrollInstallation(ctx, tenantID, installation, InstallationObservations{Location: &futureLocation}, nil); !errors.Is(err, ErrInvalidTenantResource) || created {
 			t.Fatalf("future observation on installation %v = %t, %v, want ErrInvalidTenantResource", installation, created, err)
 		}
 	}
@@ -136,13 +136,13 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 
 	offset := time.FixedZone("", 16*60*60)
 	freshLocation := InstallationLocation{Latitude: 0, Longitude: 0, Source: "gps", ObservedAt: testTime.In(offset)}
-	if current, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{Location: &freshLocation}); err != nil || created || current != want {
+	if current, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{Location: &freshLocation}, nil); err != nil || created || current != want {
 		t.Fatalf("refresh with newer location = %+v, %t, %v", current, created, err)
 	}
 	assertObservations(freshLocation)
 
 	clockSkew := InstallationLocation{Latitude: 7, Longitude: 12, Source: "gps", ObservedAt: testTime.Add(4 * time.Minute)}
-	if current, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{Location: &clockSkew}); err != nil || created || current != want {
+	if current, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{Location: &clockSkew}, nil); err != nil || created || current != want {
 		t.Fatalf("refresh with tolerated clock skew = %+v, %t, %v, want %+v", current, created, err, want)
 	}
 	assertObservations(clockSkew)
@@ -151,27 +151,171 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET retired_at = now() WHERE tenant_id = $1 AND id = $2`, tenantID, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}); !errors.Is(err, ErrTenantInstallationRetired) || created {
+	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, nil); !errors.Is(err, ErrTenantInstallationRetired) || created {
 		t.Fatalf("refresh of retired installation = %t, %v, want ErrTenantInstallationRetired", created, err)
 	}
-	if replay, created, err := store.EnrollInstallation(ctx, otherTenantID, id, InstallationObservations{}); err != nil || created || replay != other {
+	if replay, created, err := store.EnrollInstallation(ctx, otherTenantID, id, InstallationObservations{}, nil); err != nil || created || replay != other {
 		t.Fatalf("refresh in tenant with non-retired installation = %+v, %t, %v", replay, created, err)
 	}
 	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET origin = 'legacy', retired_at = NULL WHERE tenant_id = $1 AND id = $2`, tenantID, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}); !errors.Is(err, Errors.NotFound) || created {
+	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, nil); !errors.Is(err, Errors.NotFound) || created {
 		t.Fatalf("refusing to claim provisional installation = %t, %v, want NotFound", created, err)
 	}
 	for _, coordinate := range []float64{91, math.NaN(), math.Inf(1)} {
 		badLocation := &InstallationLocation{Latitude: coordinate, Longitude: 0, Source: "gps", ObservedAt: observedAt}
-		if _, created, err := store.EnrollInstallation(ctx, tenantID, uuid.New(), InstallationObservations{Location: badLocation}); !errors.Is(err, ErrInvalidTenantResource) || created {
+		if _, created, err := store.EnrollInstallation(ctx, tenantID, uuid.New(), InstallationObservations{Location: badLocation}, nil); !errors.Is(err, ErrInvalidTenantResource) || created {
 			t.Fatalf("invalid coordinate %v = %t, %v, want ErrInvalidTenantResource", coordinate, created, err)
 		}
 	}
 	outOfRange := InstallationLocation{Source: "gps", ObservedAt: time.Date(1, 1, 1, 15, 0, 0, 0, offset)}
-	if _, created, err := store.EnrollInstallation(ctx, tenantID, uuid.New(), InstallationObservations{Location: &outOfRange}); !errors.Is(err, ErrInvalidTenantResource) || created {
+	if _, created, err := store.EnrollInstallation(ctx, tenantID, uuid.New(), InstallationObservations{Location: &outOfRange}, nil); !errors.Is(err, ErrInvalidTenantResource) || created {
 		t.Fatalf("location timestamp outside the supported UTC range = %t, %v, want ErrInvalidTenantResource", created, err)
 	}
 	assertCounts(2, 1)
+}
+
+func TestPostgresInstallationEnrollmentWithOwner(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenantID := createTenantResourceTestTenant(t, store)
+	otherTenantID := createTenantResourceTestTenant(t, store)
+	t.Cleanup(func() {
+		for _, query := range []string{
+			`UPDATE tenant_devices SET last_ownership_operation_id = NULL WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM tenant_device_ownership_operations WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM tenant_devices WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM tenant_user_identities WHERE tenant_id IN ($1, $2)`,
+		} {
+			if _, err := store.db.Exec(query, tenantID, otherTenantID); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	createUser := func(tenant uuid.UUID, identity *TenantUserIdentity) uuid.UUID {
+		t.Helper()
+		user, err := store.CreateTenantUser(ctx, tenant, identity, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user.UID
+	}
+	first := createUser(tenantID, &TenantUserIdentity{Namespace: "account", ExternalID: "first"})
+	second := createUser(tenantID, &TenantUserIdentity{Namespace: "account", ExternalID: "second"})
+	foreign := createUser(otherTenantID, &TenantUserIdentity{Namespace: "account", ExternalID: "first"})
+	anonymous := createUser(tenantID, nil)
+	unknown := uuid.New()
+	deleted := createUser(tenantID, &TenantUserIdentity{Namespace: "account", ExternalID: "deleted"})
+	if err := store.DeleteTenantUser(ctx, tenantID, deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	id := uuid.New()
+	for _, invalidOwner := range []uuid.UUID{foreign, anonymous, unknown, deleted} {
+		if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, &invalidOwner); !errors.Is(err, Errors.NotFound) || created {
+			t.Fatalf("enrollment with unavailable owner %s = %t, %v", invalidOwner, created, err)
+		}
+	}
+
+	const attempts = 4
+	type enrollment struct {
+		device  TenantInstallation
+		created bool
+		err     error
+	}
+	results := make([]enrollment, attempts)
+	owners := []uuid.UUID{first, second, first, second}
+	os := "iOS"
+	runLAChannelConcurrent(attempts, func(i int) {
+		results[i].device, results[i].created, results[i].err = store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{OS: &os}, &owners[i])
+	})
+	var winner uuid.UUID
+	for i, result := range results {
+		if result.created {
+			if winner != uuid.Nil || result.err != nil || result.device != (TenantInstallation{ID: id, UID: owners[i], OwnershipVersion: 1}) {
+				t.Fatalf("invalid concurrent creation result: %+v", result)
+			}
+			winner = owners[i]
+		}
+	}
+	if winner == uuid.Nil {
+		t.Fatalf("no first enrollment: %+v", results)
+	}
+	for i, result := range results {
+		if owners[i] == winner {
+			if result.err != nil || result.device != (TenantInstallation{ID: id, UID: winner, OwnershipVersion: 1}) {
+				t.Fatalf("concurrent enrollment for winning owner %s = %+v", winner, result)
+			}
+		} else if !errors.Is(result.err, ErrInstallationOwnershipConflict) {
+			t.Fatalf("concurrent enrollment for other owner %s = %+v", owners[i], result)
+		}
+	}
+
+	next := second
+	if winner == second {
+		next = first
+	}
+	wrongOS := "wrong"
+	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{OS: &wrongOS}, &next); !errors.Is(err, ErrInstallationOwnershipConflict) || created {
+		t.Fatalf("mismatched refresh = %t, %v", created, err)
+	}
+	var users int
+	var currentOS string
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT (SELECT count(*) FROM users WHERE tenant_id = $1), os
+		FROM tenant_devices WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&users, &currentOS); err != nil || users != 4 || currentOS != os {
+		t.Fatalf("users = %d, OS = %q, error = %v, want 4 users and OS %q", users, currentOS, err, os)
+	}
+
+	var identifyResult TenantInstallation
+	var identifyErr error
+	var refresh enrollment
+	runLAChannelConcurrent(2, func(i int) {
+		if i == 0 {
+			identifyResult, identifyErr = store.IdentifyInstallation(ctx, tenantID, id, InstallationOwnershipChange{
+				OperationID: uuid.New(), ExpectedOwnershipVersion: 1,
+			}, InstallationIdentification{UID: &next})
+		} else {
+			refresh.device, refresh.created, refresh.err = store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, &winner)
+		}
+	})
+	want := TenantInstallation{ID: id, UID: next, OwnershipVersion: 2}
+	if identifyErr != nil || identifyResult != want {
+		t.Fatalf("identify = %+v, %v, want %+v", identifyResult, identifyErr, want)
+	}
+	if refresh.created || refresh.err == nil && refresh.device != (TenantInstallation{ID: id, UID: winner, OwnershipVersion: 1}) ||
+		refresh.err != nil && !errors.Is(refresh.err, ErrInstallationOwnershipConflict) {
+		t.Fatalf("concurrent refresh = %+v", refresh)
+	}
+	if current, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, &next); err != nil || created || current != want {
+		t.Fatalf("refresh with current owner = %+v, %t, %v, want %+v", current, created, err, want)
+	}
+
+	newID := uuid.New()
+	var deleteErr error
+	var newDevice enrollment
+	runLAChannelConcurrent(2, func(i int) {
+		if i == 0 {
+			deleteErr = store.DeleteTenantUser(ctx, tenantID, next)
+		} else {
+			newDevice.device, newDevice.created, newDevice.err = store.EnrollInstallation(ctx, tenantID, newID, InstallationObservations{}, &next)
+		}
+	})
+	if deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, &winner); !errors.Is(err, ErrTenantInstallationRetired) || created {
+		t.Fatalf("explicit enrollment of retired installation = %t, %v", created, err)
+	}
+	if newDevice.created {
+		if newDevice.err != nil || newDevice.device != (TenantInstallation{ID: newID, UID: next, OwnershipVersion: 1}) {
+			t.Fatalf("enrollment during deletion = %+v", newDevice)
+		}
+		if _, created, err := store.EnrollInstallation(ctx, tenantID, newID, InstallationObservations{}, &winner); !errors.Is(err, ErrTenantInstallationRetired) || created {
+			t.Fatalf("enrollment of installation retired during deletion = %t, %v", created, err)
+		}
+	} else if !errors.Is(newDevice.err, Errors.NotFound) {
+		t.Fatalf("enrollment after deletion = %+v", newDevice)
+	}
 }

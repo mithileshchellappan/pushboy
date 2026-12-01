@@ -51,7 +51,7 @@ func TestTenantUserDeletion(t *testing.T) {
 	observations := InstallationObservations{OS: &os, Location: &InstallationLocation{
 		Latitude: 30, Longitude: 40, Source: "gps", ObservedAt: time.Now(),
 	}}
-	device, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), observations)
+	device, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), observations, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

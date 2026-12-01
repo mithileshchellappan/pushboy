@@ -33,7 +33,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	enroll := func(inTenant uuid.UUID) TenantInstallation {
 		t.Helper()
 		os := "iOS"
-		device, created, err := store.EnrollInstallation(ctx, inTenant, uuid.New(), InstallationObservations{OS: &os})
+		device, created, err := store.EnrollInstallation(ctx, inTenant, uuid.New(), InstallationObservations{OS: &os}, nil)
 		if err != nil || !created {
 			t.Fatalf("enroll = %+v, %t, %v", device, created, err)
 		}
@@ -136,7 +136,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if _, err := store.IdentifyInstallation(ctx, tenant, first.ID, delayedIdentify, accountA); !errors.Is(err, ErrInstallationOwnershipConflict) {
 		t.Fatalf("delayed identify after anonymous logout = %v", err)
 	}
-	if refreshed, created, err := store.EnrollInstallation(ctx, tenant, first.ID, InstallationObservations{}); err != nil || created || refreshed != newGeneration {
+	if refreshed, created, err := store.EnrollInstallation(ctx, tenant, first.ID, InstallationObservations{}, nil); err != nil || created || refreshed != newGeneration {
 		t.Fatalf("installation refresh after anonymous logout = %+v, %t, %v", refreshed, created, err)
 	}
 	if _, err := store.IdentifyInstallation(ctx, tenant, first.ID, promote, accountA); !errors.Is(err, ErrInstallationOwnershipConflict) {
@@ -152,7 +152,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if err := store.db.QueryRowContext(ctx, `SELECT os FROM tenant_devices WHERE tenant_id = $1 AND id = $2`, tenant, first.ID).Scan(&firstOS); err != nil || firstOS != "iOS" {
 		t.Fatalf("installation metadata changed: %q, %v", firstOS, err)
 	}
-	if current, _, err := store.EnrollInstallation(ctx, tenant, second.ID, InstallationObservations{}); err != nil || current != otherA {
+	if current, _, err := store.EnrollInstallation(ctx, tenant, second.ID, InstallationObservations{}, nil); err != nil || current != otherA {
 		t.Fatalf("second installation changed during switch: %+v, %v", current, err)
 	}
 	for label, uid := range map[string]uuid.UUID{"A": a.UID, "B": b.UID} {
@@ -216,7 +216,7 @@ func TestPostgresConcurrentInstallationPromotionResolvesOneAccount(t *testing.T)
 	var ids [2]uuid.UUID
 	for i := range ids {
 		ids[i] = uuid.New()
-		device, _, err := store.EnrollInstallation(ctx, tenant, ids[i], InstallationObservations{})
+		device, _, err := store.EnrollInstallation(ctx, tenant, ids[i], InstallationObservations{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

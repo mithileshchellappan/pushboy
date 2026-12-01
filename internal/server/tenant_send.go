@@ -15,7 +15,7 @@ import (
 )
 
 type tenantStore interface {
-	EnrollInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationObservations) (storage.TenantInstallation, bool, error)
+	EnrollInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationObservations, *uuid.UUID) (storage.TenantInstallation, bool, error)
 	IdentifyInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange, storage.InstallationIdentification) (storage.TenantInstallation, error)
 	LogoutInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange) (storage.TenantInstallation, error)
 	GetPushRegistration(context.Context, uuid.UUID, uuid.UUID) (storage.TenantPushRegistration, error)
