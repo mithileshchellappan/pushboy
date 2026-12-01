@@ -131,7 +131,7 @@ func (s *PostgresStore) redactTenantUserJobs(ctx context.Context, tx *sql.Tx, te
 			status = CASE WHEN j.status IN ('COMPLETED', 'FAILED') THEN j.status
 				WHEN a.settled THEN 'COMPLETED' ELSE 'DISPATCHED' END,
 			completed_at = CASE WHEN a.settled THEN COALESCE(j.completed_at, statement_timestamp()) ELSE j.completed_at END
-		FROM affected a WHERE j.id = a.id`, tenantID, uid, model.TenantPushReasonRecipientStale)
+		FROM affected a WHERE j.tenant_id = $1 AND j.user_uid = $2 AND j.id = a.id`, tenantID, uid, model.TenantPushReasonRecipientStale)
 	if err != nil {
 		return fmt.Errorf("redact deleted user's push jobs: %w", err)
 	}

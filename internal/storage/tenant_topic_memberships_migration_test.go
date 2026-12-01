@@ -146,6 +146,28 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 		}
 	}
 
+	exec(`
+		INSERT INTO publish_jobs (id, topic_id, user_id, payload, status, total_count, success_count, failure_count, created_at, scheduled_at) VALUES
+			('filtered-direct', NULL, 'both', '{}', 'FAILED', 0, 0, 0, '2026-01-08Z', NULL),
+			('filtered-topic', 'shared-topic', NULL, '{}', 'FAILED', 0, 0, 0, '2026-01-08Z', NULL),
+			('tie-d', NULL, 'both', '{}', 'COMPLETED', 0, 0, 0, '2026-01-05Z', '2026-01-06Z'),
+			('tie-c', 'shared-topic', NULL, '{}', 'COMPLETED', 0, 0, 0, '2026-01-07Z', '2026-01-06Z'),
+			('tie-b', NULL, 'both', '{}', 'COMPLETED', 0, 0, 0, '2026-01-06Z', NULL),
+			('tie-a', 'shared-topic', NULL, '{}', 'COMPLETED', 0, 0, 0, '2026-01-06Z', NULL);
+	`)
+	page := NotificationListQuery{Limit: 1, Status: model.NotificationJobStatusCompleted}
+	for _, want := range []string{"tie-d", "tie-c", "tie-b", "tie-a", "on-boundary"} {
+		jobs, err := store.ListUserNotifications(ctx, "both", page)
+		if err != nil || len(jobs) != 1 || jobs[0].ID != want {
+			t.Fatalf("legacy notification page after %q = %+v, %v, want %q", page.Cursor.ID, jobs, err, want)
+		}
+		at := jobs[0].CreatedAt
+		if jobs[0].ScheduledAt != nil {
+			at = *jobs[0].ScheduledAt
+		}
+		page.Cursor = PageCursor{SortValue: at, ID: jobs[0].ID}
+	}
+
 	if err := store.UnsubscribeUserFromTopic(ctx, "both", "shared-topic"); err != nil {
 		t.Fatal(err)
 	}
