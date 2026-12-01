@@ -50,5 +50,6 @@ ALTER TABLE user_topic_subscriptions RENAME COLUMN legacy_normal_subscription_id
 ALTER TABLE user_topic_subscriptions RENAME COLUMN normal_subscribed_at TO created_at;
 
 CREATE INDEX idx_user_topic_subscriptions_topic_id ON user_topic_subscriptions(topic_id);
+CREATE INDEX idx_user_topic_subscriptions_topic_user ON user_topic_subscriptions(topic_id, user_id);
 
 COMMIT;
