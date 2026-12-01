@@ -34,6 +34,8 @@ type tenantStore interface {
 	LinkTenantUserIdentity(context.Context, uuid.UUID, uuid.UUID, storage.TenantUserIdentity) error
 	ListTenantUsers(context.Context, uuid.UUID, storage.PageQuery) ([]storage.TenantUserListItem, error)
 	GetTenantUser(context.Context, uuid.UUID, uuid.UUID) (storage.TenantUser, error)
+	GetTenantUserProperties(context.Context, uuid.UUID, uuid.UUID) (storage.TenantUserProperties, error)
+	UpdateTenantUserProperties(context.Context, uuid.UUID, uuid.UUID, storage.TenantUserProperties) error
 	DeleteTenantUser(context.Context, uuid.UUID, uuid.UUID) error
 	CreateTenantUserJob(context.Context, uuid.UUID, uuid.UUID, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error)
 	GetTenantUserJob(context.Context, uuid.UUID, string) (*storage.PublishJob, error)

@@ -1,11 +1,15 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,6 +26,11 @@ type TenantUser struct {
 type TenantUserIdentity struct {
 	Namespace  string `json:"namespace"`
 	ExternalID string `json:"externalId"`
+}
+
+type TenantUserProperties struct {
+	Traits      json.RawMessage `json:"traits"`
+	Preferences json.RawMessage `json:"preferences"`
 }
 
 var ErrInvalidTenantResource = errors.New("invalid tenant resource")
@@ -179,6 +188,95 @@ func (s *PostgresStore) GetTenantUser(ctx context.Context, tenantID, uid uuid.UU
 		return TenantUser{}, fmt.Errorf("get tenant user: %w", err)
 	}
 	return user, nil
+}
+
+func (s *PostgresStore) GetTenantUserProperties(ctx context.Context, tenantID, uid uuid.UUID) (TenantUserProperties, error) {
+	var properties TenantUserProperties
+	err := s.db.QueryRowContext(ctx, `
+		SELECT traits, preferences FROM users WHERE tenant_id = $1 AND uid = $2`,
+		tenantID, uid,
+	).Scan(&properties.Traits, &properties.Preferences)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TenantUserProperties{}, Errors.NotFound
+	}
+	if err != nil {
+		return TenantUserProperties{}, fmt.Errorf("get tenant user properties: %w", err)
+	}
+	return properties, nil
+}
+
+func validTenantUserPropertyNumberExpansion(document json.RawMessage) bool {
+	if bytes.IndexAny(document, "eE") < 0 {
+		return true
+	}
+
+	remaining := 8192
+	decoder := json.NewDecoder(bytes.NewReader(document))
+	decoder.UseNumber()
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return err == io.EOF
+		}
+		number, ok := token.(json.Number)
+		if !ok {
+			continue
+		}
+		marker := strings.IndexAny(string(number), "eE")
+		if marker < 0 {
+			continue
+		}
+		exponent, err := strconv.Atoi(string(number[marker+1:]))
+		if err != nil || exponent < -remaining {
+			return false
+		}
+		switch {
+		case exponent < 0:
+			remaining += exponent
+		case exponent > marker && strings.Trim(string(number[:marker]), "-0.") != "":
+			remaining -= exponent - marker
+			if remaining < 0 {
+				return false
+			}
+		}
+	}
+}
+
+func (s *PostgresStore) UpdateTenantUserProperties(ctx context.Context, tenantID, uid uuid.UUID, properties TenantUserProperties) error {
+	if (properties.Traits == nil && properties.Preferences == nil) ||
+		!validTenantUserPropertyNumberExpansion(properties.Traits) ||
+		!validTenantUserPropertyNumberExpansion(properties.Preferences) {
+		return ErrInvalidTenantResource
+	}
+
+	traits := sql.NullString{String: string(properties.Traits), Valid: properties.Traits != nil}
+	preferences := sql.NullString{String: string(properties.Preferences), Valid: properties.Preferences != nil}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE users
+		SET traits = COALESCE($3::jsonb, traits), preferences = COALESCE($4::jsonb, preferences)
+		WHERE tenant_id = $1 AND uid = $2`, tenantID, uid, traits, preferences)
+	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) {
+			switch pqErr.Code {
+			case "22P02", "22P05", "22003", "22021":
+				return ErrInvalidTenantResource
+			case "23514":
+				if pqErr.Constraint == "users_traits_check" || pqErr.Constraint == "users_preferences_check" {
+					return ErrInvalidTenantResource
+				}
+			}
+		}
+		return fmt.Errorf("update tenant user properties: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count updated tenant user properties: %w", err)
+	}
+	if updated == 0 {
+		return Errors.NotFound
+	}
+	return nil
 }
 
 type TenantUserListItem struct {

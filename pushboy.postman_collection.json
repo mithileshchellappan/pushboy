@@ -262,6 +262,43 @@
 					"response": []
 				},
 				{
+					"name": "Get Tenant User Properties",
+					"request": {
+						"method": "GET",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/properties",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "users", "{{tenantUserUID}}", "properties"]
+						},
+						"description": "Requires read scope. Returns both traits and preferences for the Pushboy UID, with {} for an unset field."
+					},
+					"response": []
+				},
+				{
+					"name": "Update Tenant User Properties",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{"key": "Content-Type", "value": "application/json"}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"traits\": {\"subscriptionLevel\": \"premium\"},\n    \"preferences\": {\"theme\": \"dark\"}\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/users/{{tenantUserUID}}/properties",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "users", "{{tenantUserUID}}", "properties"]
+						},
+						"description": "Requires users:write scope. Send traits, preferences, or both as JSON objects. Each supplied object replaces the previous one. Omit a field to preserve it or use {} to clear it."
+					},
+					"response": []
+				},
+				{
 					"name": "Delete Tenant User",
 					"request": {
 						"method": "DELETE",

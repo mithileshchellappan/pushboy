@@ -568,6 +568,28 @@ func TestTenantUserSendIsolation(t *testing.T) {
 
 	aJob := submit(a, validBody, 2)
 	bJob := submit(b, `{"silent":true,"data":{"event":"refresh"}}`, 1)
+
+	firstProperties := aUserPath + "/properties"
+	secondProperties := usersPath + "/" + secondAccount.uid.String() + "/properties"
+	const firstUpdate = `{"traits":{"subscriptionLevel":"basic"},"preferences":{"theme":"light"}}`
+	const secondUpdate = `{"traits":{"subscriptionLevel":"trial"},"preferences":{"theme":"dark"}}`
+	assertProperties := func(path, traits, preferences string) {
+		t.Helper()
+		var properties storage.TenantUserProperties
+		request(http.MethodGet, path, readKey, "", http.StatusOK, &properties)
+		if string(properties.Traits) != traits || string(properties.Preferences) != preferences {
+			t.Fatalf("GET %s returned traits=%s preferences=%s", path, properties.Traits, properties.Preferences)
+		}
+	}
+	assertProperties(firstProperties, "{}", "{}")
+	request(http.MethodGet, firstProperties, writeKey, "", http.StatusForbidden, nil)
+	request(http.MethodPatch, firstProperties, readKey, firstUpdate, http.StatusForbidden, nil)
+	request(http.MethodGet, firstProperties, b.bearer, "", http.StatusNotFound, nil)
+	request(http.MethodPatch, firstProperties, b.bearer, firstUpdate, http.StatusNotFound, nil)
+	request(http.MethodPatch, firstProperties, writeKey, `{"traits":{},"preferences":null}`, http.StatusBadRequest, nil)
+	request(http.MethodPatch, firstProperties, writeKey, firstUpdate, http.StatusNoContent, nil)
+	request(http.MethodPatch, secondProperties, writeKey, secondUpdate, http.StatusNoContent, nil)
+
 	var loggedOut, moved, refreshed, returned storage.TenantInstallation
 	logoutPhone := ownershipBody(aPhone.OwnershipVersion, uuid.Nil)
 	request(http.MethodPost, phonePath+"/logout", devicesKey, logoutPhone, http.StatusOK, &loggedOut)
@@ -581,6 +603,10 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if moved.ID != phoneID || moved.UID != secondAccount.uid || moved.OwnershipVersion != loggedOut.OwnershipVersion+1 {
 		t.Fatalf("identify did not move the phone to the existing account: %+v", moved)
 	}
+	request(http.MethodPatch, firstProperties, writeKey, `{"traits":{"subscriptionLevel":"premium"}}`, http.StatusNoContent, nil)
+	assertProperties(firstProperties, `{"subscriptionLevel":"premium"}`, `{"theme":"light"}`)
+	assertProperties(secondProperties, `{"subscriptionLevel":"trial"}`, `{"theme":"dark"}`)
+
 	dispatchTasks(append(fanout(aJob, 2), fanout(bJob, 1)...))
 	confirmedPhone := replaceRegistration(a, phoneID, aPhoneToken, aPhoneReg)
 	if confirmedPhone.ID != aPhoneReg.ID {
