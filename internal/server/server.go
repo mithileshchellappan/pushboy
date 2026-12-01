@@ -76,6 +76,7 @@ func (s *Server) setupRouter() chi.Router {
 		r.Post("/devices/{installationUUID}/logout", s.tenantRoute("devices:write", s.handleLogoutInstallation))
 		r.Get("/devices/{installationUUID}/push-registration", s.tenantRoute("read", s.handleGetPushRegistration))
 		r.Put("/devices/{installationUUID}/push-registration", s.tenantRoute("devices:write", s.handleRegisterPush))
+		r.Post("/devices/{installationUUID}/push-registration/claim", s.tenantRoute("devices:write", s.handleRegisterPush))
 
 		r.Route("/topics", func(r chi.Router) {
 			r.Get("/", s.tenantRoute("read", s.handleListTopics))

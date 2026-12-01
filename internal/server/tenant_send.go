@@ -20,6 +20,7 @@ type tenantStore interface {
 	LogoutInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange) (storage.TenantInstallation, error)
 	GetPushRegistration(context.Context, uuid.UUID, uuid.UUID) (storage.TenantPushRegistration, error)
 	RegisterPush(context.Context, uuid.UUID, uuid.UUID, storage.TenantPushRegistrationChange) (storage.TenantPushRegistration, error)
+	ClaimPush(context.Context, uuid.UUID, uuid.UUID, storage.TenantPushRegistrationChange, storage.TenantPushClaim) (storage.TenantPushRegistration, error)
 	CreateTenantTopic(context.Context, uuid.UUID, string, string) (storage.Topic, error)
 	ListTenantTopics(context.Context, uuid.UUID) ([]storage.Topic, error)
 	GetTenantTopic(context.Context, uuid.UUID, string) (storage.Topic, error)

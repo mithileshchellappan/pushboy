@@ -18,6 +18,7 @@ type installationWireStore struct {
 	tenantID, deviceID, providerID uuid.UUID
 	t                              *testing.T
 	calls                          int
+	source                         storage.TenantPushClaimSource
 }
 
 func (s *installationWireStore) AuthenticateServerKey(_ context.Context, key string) (storage.ServerKeyAccess, error) {
@@ -41,6 +42,21 @@ func (s *installationWireStore) RegisterPush(_ context.Context, tenantID, device
 		req.ExpectedRegistrationID != nil || req.ExpectedRegistrationVersion != 0 ||
 		req.Token != strings.Repeat("A", storage.MaxPushRegistrationTokenBytes) {
 		s.t.Fatalf("registration request or scope did not match")
+	}
+	if s.source.RegistrationID != uuid.Nil {
+		return storage.TenantPushRegistration{}, &storage.PushEndpointBoundError{Source: s.source}
+	}
+	return storage.TenantPushRegistration{ID: uuid.New(), ProviderConfigID: s.providerID, Provider: model.FCM, RegistrationVersion: 1, Valid: true}, nil
+}
+
+func (s *installationWireStore) ClaimPush(_ context.Context, tenantID, deviceID uuid.UUID, change storage.TenantPushRegistrationChange, claim storage.TenantPushClaim) (storage.TenantPushRegistration, error) {
+	s.t.Helper()
+	s.calls++
+	if tenantID != s.tenantID || deviceID != s.deviceID || change.ProviderConfigID != s.providerID ||
+		change.ExpectedRegistrationID != nil || change.ExpectedRegistrationVersion != 0 ||
+		change.Token != strings.Repeat("A", storage.MaxPushRegistrationTokenBytes) ||
+		claim.Source != s.source || claim.ExpectedOwnershipVersion != 4 {
+		s.t.Fatalf("claim request or scope did not match")
 	}
 	return storage.TenantPushRegistration{ID: uuid.New(), ProviderConfigID: s.providerID, Provider: model.FCM, RegistrationVersion: 1, Valid: true}, nil
 }
@@ -84,6 +100,48 @@ func TestInstallationRequestValidation(t *testing.T) {
 			router.ServeHTTP(res, req)
 			if res.Code != tc.status || store.calls != tc.calls {
 				t.Fatalf("status = %d, calls = %d, want %d and %d: %s", res.Code, store.calls, tc.status, tc.calls, res.Body)
+			}
+		})
+	}
+}
+
+func TestPushClaimWire(t *testing.T) {
+	store := &installationWireStore{
+		tenantID: uuid.New(), deviceID: uuid.New(), providerID: uuid.New(),
+		source: storage.TenantPushClaimSource{RegistrationID: uuid.New(), RegistrationVersion: 2, OwnershipVersion: 3},
+	}
+	router := New(store, nil, nil, nil).setupRouter()
+	path := "/v1/devices/" + store.deviceID.String() + "/push-registration"
+	source := fmt.Sprintf(`{"registrationId":%q,"registrationVersion":2,"ownershipVersion":3}`, store.source.RegistrationID)
+	fields := fmt.Sprintf(`"operationId":%q,"providerConfigId":%q,"token":"%s","expectedRegistrationVersion":0`,
+		uuid.New(), store.providerID, strings.Repeat(`\u0041`, storage.MaxPushRegistrationTokenBytes))
+	claimBody := fmt.Sprintf(`{%s,"expectedOwnershipVersion":4,"source":%s}`, fields, source)
+	for _, tc := range []struct {
+		name, method, suffix, scope, body string
+		status, calls                     int
+	}{
+		{"bound endpoint", http.MethodPut, "", "devices:write", "{" + fields + "}", 409, 1},
+		{"fully escaped maximum token", http.MethodPost, "/claim", "devices:write", claimBody, 200, 1},
+		{"requires device scope", http.MethodPost, "/claim", "read", claimBody, 403, 0},
+		{"claim fields rejected on PUT", http.MethodPut, "", "devices:write", claimBody, 400, 0},
+		{"missing source", http.MethodPost, "/claim", "devices:write", fmt.Sprintf(`{%s,"expectedOwnershipVersion":4}`, fields), 400, 0},
+		{"null source", http.MethodPost, "/claim", "devices:write", strings.Replace(claimBody, source, "null", 1), 400, 0},
+		{"duplicate source field", http.MethodPost, "/claim", "devices:write", strings.Replace(claimBody, `"ownershipVersion":3`, `"ownershipVersion":2,"ownershipVersion":3`, 1), 400, 0},
+		{"zero source registration ID", http.MethodPost, "/claim", "devices:write", strings.Replace(claimBody, store.source.RegistrationID.String(), uuid.Nil.String(), 1), 400, 0},
+		{"fractional source registration version", http.MethodPost, "/claim", "devices:write", strings.Replace(claimBody, `"registrationVersion":2`, `"registrationVersion":2.5`, 1), 400, 0},
+		{"zero target ownership version", http.MethodPost, "/claim", "devices:write", strings.Replace(claimBody, `"expectedOwnershipVersion":4`, `"expectedOwnershipVersion":0`, 1), 400, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store.t, store.calls = t, 0
+			req := httptest.NewRequest(tc.method, path+tc.suffix, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+tc.scope)
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, req)
+			if res.Code != tc.status || store.calls != tc.calls {
+				t.Fatalf("status = %d, calls = %d, want %d and %d: %s", res.Code, store.calls, tc.status, tc.calls, res.Body)
+			}
+			if tc.status == 409 && (res.Header().Get("Content-Type") != "application/json" || strings.TrimSpace(res.Body.String()) != `{"source":`+source+`}`) {
+				t.Fatalf("unexpected bound endpoint response: %s", res.Body)
 			}
 		})
 	}
