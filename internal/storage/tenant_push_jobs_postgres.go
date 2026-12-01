@@ -373,10 +373,8 @@ func (s *PostgresStore) FinalizeTenantJobDispatch(ctx context.Context, tenantID 
 }
 
 func (s *PostgresStore) RecordTenantPushFanoutFailure(ctx context.Context, tenantID uuid.UUID, jobID string) error {
-	return retryTenantPushDB(ctx, func(ctx context.Context) error {
-		attemptCtx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		return s.FailTenantJobDispatch(attemptCtx, tenantID, jobID)
+	return retryTenantPushDBWithin(ctx, tenantPushDBRetryBudget, func(ctx context.Context) error {
+		return s.FailTenantJobDispatch(ctx, tenantID, jobID)
 	}, retryableTenantPushWriteError)
 }
 

@@ -14,14 +14,16 @@ import (
 	"github.com/lib/pq"
 )
 
+const tenantPushDBRetryBudget = time.Minute
+
 func RetryTenantPushDB(ctx context.Context, operation func(context.Context) error) error {
-	return retryTenantPushDBWithin(ctx, time.Minute, operation)
+	return retryTenantPushDBWithin(ctx, tenantPushDBRetryBudget, operation, retryableTenantPushDBError)
 }
 
-func retryTenantPushDBWithin(ctx context.Context, budget time.Duration, operation func(context.Context) error) error {
+func retryTenantPushDBWithin(ctx context.Context, budget time.Duration, operation func(context.Context) error, shouldRetry func(error) bool) error {
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	return retryTenantPushDB(ctx, operation, retryableTenantPushDBError)
+	return retryTenantPushDB(ctx, operation, shouldRetry)
 }
 
 func RetryTenantPushClaimOrOutcome(ctx context.Context, operation func(context.Context) error) error {

@@ -33,7 +33,7 @@ func TestRetryTenantPushDBStops(t *testing.T) {
 		err := retryTenantPushDBWithin(t.Context(), 80*time.Millisecond, func(context.Context) error {
 			attempts++
 			return &pq.Error{Code: "53300"}
-		})
+		}, retryableTenantPushDBError)
 		if !errors.Is(err, context.DeadlineExceeded) || attempts == 0 {
 			t.Fatalf("error = %v, attempts = %d, want exhausted retry budget", err, attempts)
 		}
@@ -110,9 +110,26 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 	if err := store.RecordTenantPushFanoutFailure(stopped, tenant, job.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("persistence after worker stop = %v", err)
 	}
+	t.Run("lock exceeds terminal write budget", func(t *testing.T) {
+		lock, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Rollback()
+		if _, err := lock.ExecContext(ctx, `SELECT id FROM publish_jobs WHERE id = $1 FOR UPDATE`, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		err = retryTenantPushDBWithin(ctx, 150*time.Millisecond, func(ctx context.Context) error {
+			return store.FailTenantJobDispatch(ctx, tenant, job.ID)
+		}, retryableTenantPushWriteError)
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			t.Fatalf("blocked terminal write did not stop at its retry budget: %v", err)
+		}
+	})
+
 	queued, err := store.GetTenantUserJob(ctx, tenant, job.ID)
 	if err != nil || queued.Status != model.NotificationJobStatusQueued {
-		t.Fatalf("canceled worker changed job: %+v, %v", queued, err)
+		t.Fatalf("unsuccessful terminal write changed job: %+v, %v", queued, err)
 	}
 
 	if _, err := db.ExecContext(ctx, `
