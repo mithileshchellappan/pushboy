@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -38,8 +37,7 @@ func (s *PostgresStore) IdentifyInstallation(ctx context.Context, tenantID, devi
 		payload = "uid\x00" + target.UID.String()
 	} else {
 		identity := target.Identity
-		if !validTenantResourceText(identity.Namespace, 128) || strings.EqualFold(identity.Namespace, "legacy") ||
-			!validTenantResourceText(identity.ExternalID, 512) {
+		if err := validateTenantUserIdentity(*identity); err != nil {
 			return TenantInstallation{}, ErrInvalidTenantResource
 		}
 		payload = "identity\x00" + identity.Namespace + "\x00" + identity.ExternalID

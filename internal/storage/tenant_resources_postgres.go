@@ -31,14 +31,21 @@ func validTenantResourceText(value string, maxRunes int) bool {
 		strings.TrimSpace(value) != "" && utf8.RuneCountInString(value) <= maxRunes
 }
 
+func validateTenantUserIdentity(identity TenantUserIdentity) error {
+	if !validTenantResourceText(identity.Namespace, 128) || strings.EqualFold(identity.Namespace, "legacy") {
+		return fmt.Errorf("%w: invalid identity namespace", ErrInvalidTenantResource)
+	}
+	if !validTenantResourceText(identity.ExternalID, 512) {
+		return fmt.Errorf("%w: invalid external ID", ErrInvalidTenantResource)
+	}
+	return nil
+}
+
 func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID, identity *TenantUserIdentity, requestID *uuid.UUID) (TenantUser, error) {
 	kind := "anonymous"
 	if identity != nil {
-		if !validTenantResourceText(identity.Namespace, 128) || strings.EqualFold(identity.Namespace, "legacy") {
-			return TenantUser{}, fmt.Errorf("%w: invalid identity namespace", ErrInvalidTenantResource)
-		}
-		if !validTenantResourceText(identity.ExternalID, 512) {
-			return TenantUser{}, fmt.Errorf("%w: invalid external ID", ErrInvalidTenantResource)
+		if err := validateTenantUserIdentity(*identity); err != nil {
+			return TenantUser{}, err
 		}
 		kind = "identified"
 	}
@@ -110,6 +117,56 @@ func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID
 	}
 
 	return TenantUser{UID: uid, Kind: kind}, nil
+}
+
+func (s *PostgresStore) LinkTenantUserIdentity(ctx context.Context, tenantID, uid uuid.UUID, identity TenantUserIdentity) error {
+	if err := validateTenantUserIdentity(identity); err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return fmt.Errorf("begin tenant user identity link: %w", err)
+	}
+	defer tx.Rollback()
+
+	var kind string
+	err = tx.QueryRowContext(ctx, `SELECT kind FROM users WHERE tenant_id = $1 AND uid = $2 FOR UPDATE`, tenantID, uid).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Errors.NotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock tenant user for identity link: %w", err)
+	}
+	if kind != "identified" {
+		return Errors.Conflict
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id)
+		SELECT $1, $2, $3, $4
+		WHERE EXISTS (SELECT 1 FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2)
+		ON CONFLICT (tenant_id, namespace, external_id) DO NOTHING
+	`, tenantID, uid, identity.Namespace, identity.ExternalID); err != nil {
+		return fmt.Errorf("link tenant user identity: %w", err)
+	}
+
+	var linked bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2
+			  AND namespace = $3 AND external_id = $4
+		)`, tenantID, uid, identity.Namespace, identity.ExternalID).Scan(&linked)
+	if err != nil {
+		return fmt.Errorf("check linked tenant user identity: %w", err)
+	}
+	if !linked {
+		return Errors.Conflict
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tenant user identity link: %w", err)
+	}
+	return nil
 }
 
 func (s *PostgresStore) GetTenantUser(ctx context.Context, tenantID, uid uuid.UUID) (TenantUser, error) {

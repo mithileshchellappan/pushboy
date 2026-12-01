@@ -301,6 +301,18 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	secondAccount := a
 	secondAccount.uid = secondUser.UID
 
+	const linkedIdentity = `{"namespace":"crm","externalId":"customer-42"}`
+	linkPath := usersPath + "/" + secondUser.UID.String() + "/identities"
+	request(http.MethodPost, linkPath, readKey, linkedIdentity, http.StatusForbidden, nil)
+	request(http.MethodPost, linkPath, b.bearer, linkedIdentity, http.StatusNotFound, nil)
+	request(http.MethodPost, linkPath, writeKey, `{"namespace":"crm","externalId":"a","externalId":"b"}`, http.StatusBadRequest, nil)
+	request(http.MethodPost, usersPath+"/"+anonymous.UID.String()+"/identities", writeKey, linkedIdentity, http.StatusConflict, nil)
+	if res := request(http.MethodPost, linkPath, writeKey, linkedIdentity, http.StatusNoContent, nil); res.Body.Len() != 0 {
+		t.Fatalf("link returned a response body: %s", res.Body)
+	}
+	request(http.MethodPost, linkPath, writeKey, linkedIdentity, http.StatusNoContent, nil)
+	request(http.MethodPost, aUserPath+"/identities", writeKey, linkedIdentity, http.StatusConflict, nil)
+
 	devicePath := func(id uuid.UUID) string { return "/v1/devices/" + id.String() }
 	ownershipBody := func(version int64, uid uuid.UUID) string {
 		fields := fmt.Sprintf(`"operationId":%q,"expectedOwnershipVersion":%d`, uuid.New(), version)
@@ -563,7 +575,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		loggedOut.UID == secondAccount.uid || loggedOut.OwnershipVersion != aPhone.OwnershipVersion+1 {
 		t.Fatalf("logout did not put installation under a new anonymous owner: %+v", loggedOut)
 	}
-	identifySecond := ownershipBody(loggedOut.OwnershipVersion, secondAccount.uid)
+	identifySecond := fmt.Sprintf(`{"operationId":%q,"expectedOwnershipVersion":%d,"identity":%s}`,
+		uuid.New(), loggedOut.OwnershipVersion, linkedIdentity)
 	request(http.MethodPost, phonePath+"/identify", a.bearer, identifySecond, http.StatusOK, &moved)
 	if moved.ID != phoneID || moved.UID != secondAccount.uid || moved.OwnershipVersion != loggedOut.OwnershipVersion+1 {
 		t.Fatalf("identify did not move the phone to the existing account: %+v", moved)

@@ -237,6 +237,50 @@ paths:
         "503":
           $ref: "#/components/responses/TextError"
 
+  /v1/users/{userID}/identities:
+    parameters:
+      - $ref: "#/components/parameters/UserID"
+    post:
+      tags: [Users]
+      summary: Link an additional external identity to a tenant user
+      description: |
+        Requires a backend key with users:write scope. Supply a backend-verified identity
+        and the Pushboy UID of an identified user that already has an external identity.
+        Future installation identification with the linked identity resolves to that UID.
+        An invalid UID or a user outside the authenticated tenant returns 404.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TenantUserIdentity"
+            example:
+              namespace: crm
+              externalId: customer-42
+      responses:
+        "204":
+          description: The identity was linked or was already linked to this user.
+        "400":
+          $ref: "#/components/responses/TextError"
+        "401":
+          $ref: "#/components/responses/TextError"
+        "403":
+          $ref: "#/components/responses/TextError"
+        "404":
+          $ref: "#/components/responses/TextError"
+        "409":
+          description: The identity belongs to a different user in this tenant, or the target user has no external identity.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "500":
+          $ref: "#/components/responses/TextError"
+        "503":
+          $ref: "#/components/responses/TextError"
+
   /v1/users/{userID}/tokens:
     parameters:
       - $ref: "#/components/parameters/UserID"
@@ -466,12 +510,7 @@ paths:
                 expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
                 uid: {$ref: "#/components/schemas/NonzeroUUID"}
                 identity:
-                  type: object
-                  additionalProperties: false
-                  required: [namespace, externalId]
-                  properties:
-                    namespace: {type: string, minLength: 1, maxLength: 128, description: The legacy namespace is reserved.}
-                    externalId: {type: string, minLength: 1, maxLength: 512}
+                  $ref: "#/components/schemas/TenantUserIdentity"
       responses:
         "200": {$ref: "#/components/responses/InstallationOwner"}
         "400": {$ref: "#/components/responses/TextError"}
@@ -1155,22 +1194,27 @@ components:
           description: Optional nonzero UUID in lowercase hyphenated form. Omit or set to null to create without replay.
           example: 32a9bc2e-22fa-4a69-9a67-a3a198984ccb
         identity:
-          type: [object, "null"]
-          additionalProperties: false
-          required: [namespace, externalId]
-          properties:
-            namespace:
-              type: string
-              minLength: 1
-              maxLength: 128
-              description: Non-blank account namespace. The legacy namespace is reserved.
-              example: account
-            externalId:
-              type: string
-              minLength: 1
-              maxLength: 512
-              description: Non-blank external account identifier.
-              example: abc
+          oneOf:
+            - $ref: "#/components/schemas/TenantUserIdentity"
+            - type: "null"
+
+    TenantUserIdentity:
+      type: object
+      additionalProperties: false
+      required: [namespace, externalId]
+      properties:
+        namespace:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Non-blank account namespace. The legacy namespace is reserved.
+          example: account
+        externalId:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Non-blank external account identifier.
+          example: abc
 
     CreateTopicRequest:
       type: object
