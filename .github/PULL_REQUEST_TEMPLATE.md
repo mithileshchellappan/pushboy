@@ -6,7 +6,7 @@ Link the issue or agreed plan, summarize the change, and record any deviations f
 
 ## Verification
 
-Record the live test and its result, or the instructions and links checked for a docs-only change. Include relevant commands and any re-tests. Omit secrets and real user data.
+Record the live test and its result, or the instructions and links checked for a docs-only change. Include relevant commands and any re-tests. Omit secrets, device tokens, database URLs, production payloads, and real user data.
 
 ## Codex Review
 

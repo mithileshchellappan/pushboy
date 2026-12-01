@@ -10,6 +10,7 @@ Pushboy is still pre-1.0, so contributions that clarify behavior, harden operati
 - Do not commit secrets, device tokens, APNS `.p8` files, Firebase service-account JSON, `.env` files, database dumps, or production payloads.
 - Do not include real user data in issues, pull requests, tests, fixtures, screenshots, or logs.
 - Prefer explicit docs when behavior is intentionally limited. For example, the current runtime is Postgres-backed and single-node, with in-process worker queues.
+- Update [README.md](README.md) examples whenever a public workflow changes, including CLI usage and setup.
 - Open security reports privately. See [SECURITY.md](SECURITY.md).
 
 ## Local Setup
@@ -77,7 +78,7 @@ npx --yes @redocly/cli@2.30.6 lint docs/openapi.yaml
 git diff --check
 ```
 
-Add a regression test that fails for the reported behavior. Build the Docker image or run a Compose smoke test when deployment files change.
+Add or update focused automated tests for changed behavior. For a reported bug, include a regression test that fails before the fix. Build the Docker image or run a Compose smoke test when deployment files change.
 
 For the user send flow, set `PUSHBOY_SMOKE_KEY` and `PUSHBOY_SMOKE_OTHER_KEY` to backend keys from two different disposable tenants. Run `bash scripts/smoke-user-send.sh http://127.0.0.1:8080/v1`. It retries anonymous user creation, sends to the returned UID, and checks job completion, receipts, and tenant isolation. CI runs the same script against the built container.
 
@@ -88,7 +89,6 @@ For the CI container setup, use Docker Compose 2.24.4 or later with `compose.yam
 If you change request or response behavior:
 
 - Update [docs/openapi.yaml](docs/openapi.yaml).
-- Update README examples when the public workflow changes.
 - Keep current wire behavior explicit, even when it is imperfect.
 - Call out compatibility breaks in the pull request.
 
