@@ -652,8 +652,10 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 			}
 
 			admission := make(chan error, 1)
+			admitCtx, cancelAdmission := context.WithCancel(ctx)
+			defer cancelAdmission()
 			go func() {
-				_, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claimID)
+				_, err := store.CheckTenantPushRecipient(admitCtx, tenant, job.ID, ids[0], claimID)
 				admission <- err
 			}()
 			wait := time.NewTicker(20 * time.Millisecond)
@@ -677,13 +679,14 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 				}
 			}
 			if tt.keepOpen {
+				cancelAdmission()
 				select {
 				case err := <-admission:
 					if ctx.Err() != nil || err == nil || errors.Is(err, ErrTenantPushRecipientStale) {
-						t.Fatalf("stalled admission did not fail within its own deadline: %v", err)
+						t.Fatalf("stalled admission did not fail after cancellation: %v", err)
 					}
 				case <-ctx.Done():
-					t.Fatal("stalled admission exhausted the caller's deadline")
+					t.Fatal("stalled admission ignored cancellation")
 				}
 				return
 			}

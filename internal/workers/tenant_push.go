@@ -63,7 +63,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	id := task.Target.ReceiptID
 	claimID := uuid.New()
 	var attempt storage.TenantPushAttempt
-	err := storage.RetryTenantPushDB(ctx, func(attemptCtx context.Context) error {
+	err := storage.RetryTenantPushClaimOrOutcome(ctx, func(attemptCtx context.Context) error {
 		var err error
 		attempt, err = store.ClaimTenantPushRecipient(attemptCtx, job.TenantID, job.ID, id, claimID)
 		return err
@@ -131,13 +131,13 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	persist := func(ctx context.Context) error {
 		return store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{receipt})
 	}
-	err = storage.RetryTenantPushDB(ctx, persist)
+	err = storage.RetryTenantPushClaimOrOutcome(ctx, persist)
 	if err == nil || ctx.Err() == nil {
 		return err
 	}
 	flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFlush()
-	return storage.RetryTenantPushDB(flushCtx, persist)
+	return storage.RetryTenantPushClaimOrOutcome(flushCtx, persist)
 }
 
 func checkTenantPushRecipient(ctx context.Context, store tenantPushDispatchStore, job *model.JobItem, id string, claimID uuid.UUID) (storage.TenantPushAttempt, error) {

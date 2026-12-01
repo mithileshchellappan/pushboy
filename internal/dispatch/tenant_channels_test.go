@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ func TestTenantPushRouteRetriesDatabaseReads(t *testing.T) {
 			} else if err != nil || client.dispatcher == nil || client.version != 1 {
 				t.Fatalf("did not resolve route after retry: %v", err)
 			}
-			if providers.versionCalls != 2 || providers.credentialCalls != 2 {
+			if providers.versionCalls != 3 || providers.credentialCalls != 2 {
 				t.Fatalf("database reads: %d version, %d credentials", providers.versionCalls, providers.credentialCalls)
 			}
 		})
@@ -49,8 +50,11 @@ type fakeTenantDispatchProviderStore struct {
 
 func (s *fakeTenantDispatchProviderStore) DispatchVersion(context.Context, model.ProviderRef, model.Platform) (int64, error) {
 	s.versionCalls++
-	if s.versionCalls == 1 {
+	switch s.versionCalls {
+	case 1:
 		return 0, &pq.Error{Code: "53300"}
+	case 2:
+		return 0, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "server misbehaving", IsTemporary: true}}
 	}
 	return 1, nil
 }

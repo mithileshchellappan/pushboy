@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"net"
+	"os"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,23 +20,23 @@ import (
 )
 
 type fakeTenantPushStore struct {
-	attempt      storage.TenantPushAttempt
-	claim        uuid.UUID
-	claimCalls   int
-	writeCalls   int
-	written      model.DeliveryReceipt
-	ambiguous    bool
-	failedWrites int
-	checkErrors  []error
-	checkCalls   int
+	attempt     storage.TenantPushAttempt
+	claim       uuid.UUID
+	claimCalls  int
+	writeCalls  int
+	written     model.DeliveryReceipt
+	claimError  error
+	writeError  error
+	checkErrors []error
+	checkCalls  int
 }
 
 func (s *fakeTenantPushStore) ClaimTenantPushRecipient(_ context.Context, _ uuid.UUID, _, _ string, claimID uuid.UUID) (storage.TenantPushAttempt, error) {
 	s.claimCalls++
 	if s.claim == uuid.Nil {
 		s.claim = claimID
-		if s.ambiguous {
-			return storage.TenantPushAttempt{}, driver.ErrBadConn
+		if s.claimError != nil {
+			return storage.TenantPushAttempt{}, s.claimError
 		}
 	}
 	if claimID != s.claim {
@@ -55,8 +58,8 @@ func (s *fakeTenantPushStore) CheckTenantPushRecipient(_ context.Context, _ uuid
 
 func (s *fakeTenantPushStore) ApplyPushOutcomeBatch(_ context.Context, receipts []model.DeliveryReceipt) error {
 	s.writeCalls++
-	if s.writeCalls <= s.failedWrites {
-		return driver.ErrBadConn
+	if s.writeCalls == 1 && s.writeError != nil {
+		return s.writeError
 	}
 	s.written = receipts[0]
 	return nil
@@ -88,29 +91,43 @@ func newTenantPushWorkerFixture() (model.SendTask, *fakeTenantPushStore) {
 }
 
 func TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite(t *testing.T) {
-	task, store := newTenantPushWorkerFixture()
-	store.ambiguous = true
-	store.failedWrites = 1
-	routes := &fakeTenantPushRoutes{}
-	outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
-	if err := outcomes.Close(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
-		t.Fatal(err)
-	}
-	if store.claimCalls != 2 || routes.calls != 1 || store.writeCalls != 2 ||
-		store.written.Status != model.DeliveryStatusSuccess || store.written.ClaimID != store.claim {
-		t.Fatalf("claim, provider send, and result writes = %d, %d, %d, %+v",
-			store.claimCalls, routes.calls, store.writeCalls, store.written)
-	}
-	if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
-		t.Fatal(err)
-	}
-	if routes.calls != 1 || store.writeCalls != 2 {
-		t.Fatalf("duplicate task sent or wrote again: %d sends, %d writes", routes.calls, store.writeCalls)
+	for _, tt := range []struct {
+		name       string
+		claimError error
+		writeError error
+	}{
+		{"driver disconnect", driver.ErrBadConn, driver.ErrBadConn},
+		{"temporary DNS and aborted connection", &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "server misbehaving", IsTemporary: true}},
+			&net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.ECONNABORTED}}},
+		{"temporary loss of hostname", &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", IsNotFound: true}}, driver.ErrBadConn},
+		{"unclassified errors", errors.New("connection lost after commit"), errors.New("connection lost after outcome commit")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			task, store := newTenantPushWorkerFixture()
+			store.claimError = tt.claimError
+			store.writeError = tt.writeError
+			routes := &fakeTenantPushRoutes{}
+			outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+			if err := outcomes.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
+				t.Fatal(err)
+			}
+			if store.claimCalls != 2 || routes.calls != 1 || store.writeCalls != 2 ||
+				store.written.Status != model.DeliveryStatusSuccess || store.written.ClaimID != store.claim {
+				t.Fatalf("claim, provider send, and result writes = %d, %d, %d, %+v",
+					store.claimCalls, routes.calls, store.writeCalls, store.written)
+			}
+			if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
+				t.Fatal(err)
+			}
+			if routes.calls != 1 || store.writeCalls != 2 {
+				t.Fatalf("duplicate task sent or wrote again: %d sends, %d writes", routes.calls, store.writeCalls)
+			}
+		})
 	}
 }
 
