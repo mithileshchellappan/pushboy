@@ -169,7 +169,7 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 func openServerTestStore(t *testing.T, databaseURL string) *storage.PostgresStore {
 	t.Helper()
 	t.Chdir("../..")
-	store, err := storage.OpenPostgresStore(databaseURL, false)
+	store, err := storage.OpenPostgresStore(databaseURL, false, 50)
 	if err != nil {
 		t.Fatal(err)
 	}

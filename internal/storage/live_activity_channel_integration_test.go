@@ -649,7 +649,7 @@ func newLAChannelTestStore(t testing.TB, databaseURL string) *PostgresStore {
 	if err := os.Chdir(filepath.Clean(filepath.Join(workingDirectory, "..", ".."))); err != nil {
 		t.Fatalf("change to repository root: %v", err)
 	}
-	store, storeErr := OpenPostgresStore(databaseURL, false)
+	store, storeErr := OpenPostgresStore(databaseURL, false, 50)
 	if err := os.Chdir(workingDirectory); err != nil {
 		t.Fatalf("restore working directory: %v", err)
 	}

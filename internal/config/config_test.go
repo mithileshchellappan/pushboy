@@ -65,6 +65,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DatabaseURL != "postgres://localhost:5432/pushboy?sslmode=disable" {
 		t.Fatalf("DatabaseURL = %q", cfg.DatabaseURL)
 	}
+	if cfg.DatabaseMaxOpenConns != 50 {
+		t.Fatalf("DatabaseMaxOpenConns = %d, want 50", cfg.DatabaseMaxOpenConns)
+	}
 	if cfg.APNSUseSandbox {
 		t.Fatalf("APNSUseSandbox = true, want false")
 	}
@@ -94,6 +97,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 		"LA_DLQ_QUEUE_SIZE":        "11",
 		"MAX_RETRY_NOTIFICATION":   "6",
 		"DATABASE_URL":             "postgres://example/pushboy",
+		"DATABASE_MAX_OPEN_CONNS":  "17",
 		"APNS_KEY_ID":              "kid",
 		"APNS_TEAM_ID":             "team",
 		"APNS_BUNDLE_ID":           "bundle",
@@ -130,6 +134,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 		cfg.LADLQQueueSize != 11 ||
 		cfg.MaxRetryNotification != 6 ||
 		cfg.DatabaseURL != "postgres://example/pushboy" ||
+		cfg.DatabaseMaxOpenConns != 17 ||
 		cfg.APNSKeyID != "kid" ||
 		cfg.APNSTeamID != "team" ||
 		cfg.APNSBundleID != "bundle" ||
@@ -155,6 +160,7 @@ func TestLoadInvalidEnvFallsBack(t *testing.T) {
 	isolateEnv(t)
 	setEnv(t, map[string]string{
 		"WORKER_COUNT":             "not-an-int",
+		"DATABASE_MAX_OPEN_CONNS":  "0",
 		"SENDER_COUNT":             "",
 		"JOB_QUEUE_SIZE":           "1.5",
 		"TASK_QUEUE_SIZE":          "-1",
@@ -179,6 +185,10 @@ func TestLoadInvalidEnvFallsBack(t *testing.T) {
 	})
 
 	cfg := Load()
+
+	if cfg.DatabaseMaxOpenConns != 50 {
+		t.Fatalf("DatabaseMaxOpenConns = %d, want 50", cfg.DatabaseMaxOpenConns)
+	}
 
 	if cfg.WorkerCount != 10 || cfg.SenderCount != 2000 || cfg.JobQueueSize != 1000 || cfg.BatchSize != 5000 {
 		t.Fatalf("invalid integer envs should fall back, got %d/%d/%d/%d", cfg.WorkerCount, cfg.SenderCount, cfg.JobQueueSize, cfg.BatchSize)

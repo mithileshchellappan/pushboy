@@ -25,13 +25,16 @@ type PostgresStore struct {
 
 var _ Store = (*PostgresStore)(nil)
 
-func OpenPostgresStore(databaseURL string, upgrade bool) (*PostgresStore, error) {
+func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*PostgresStore, error) {
+	if maxOpenConns < 1 {
+		return nil, errors.New("database pool must allow at least one open connection")
+	}
 	db, err := sql.Open("postgres", databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(100)
-	db.SetMaxIdleConns(50)
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(min(maxOpenConns, 50))
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	if err := prepareSchema(db, upgrade); err != nil {

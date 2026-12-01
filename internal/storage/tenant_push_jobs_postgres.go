@@ -322,7 +322,7 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 
 	var status model.NotificationJobStatus
 	err = tx.QueryRowContext(ctx, `
-		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`, tenantID, jobID).Scan(&status)
+		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE`, tenantID, jobID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantPushAttempt{}, ErrTenantPushRecipientDone
 	}
@@ -358,8 +358,6 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 }
 
 func (s *PostgresStore) CheckTenantPushRecipient(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	return scanTenantPushAttempt(s.db.QueryRowContext(ctx, tenantPushAdmissionSelect, tenantID, jobID, receiptID, claimID), tenantID)
 }
 
@@ -372,6 +370,12 @@ func (s *PostgresStore) FinalizeTenantJobDispatch(ctx context.Context, tenantID 
 				THEN clock_timestamp() END
 		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS')`, tenantID, jobID)
 	return err
+}
+
+func (s *PostgresStore) RecordTenantPushFanoutFailure(ctx context.Context, tenantID uuid.UUID, jobID string) error {
+	return retryTenantPushDBWithin(ctx, tenantPushDBRetryBudget, func(ctx context.Context) error {
+		return s.FailTenantJobDispatch(ctx, tenantID, jobID)
+	}, retryableTenantPushWriteError)
 }
 
 func (s *PostgresStore) FailTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error {
@@ -413,8 +417,8 @@ func (s *PostgresStore) FailTenantJobDispatch(ctx context.Context, tenantID uuid
 func completeTenantPushJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string) error {
 	_, err := tx.ExecContext(ctx, `
 		UPDATE publish_jobs SET completed_at = clock_timestamp(),
-			status = CASE WHEN status = 'DISPATCHED' THEN 'COMPLETED' ELSE status END
-		WHERE tenant_id = $1 AND id = $2 AND status IN ('DISPATCHED', 'FAILED')
+			status = CASE WHEN status = 'FAILED' THEN status ELSE 'COMPLETED' END
+		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
 			AND completed_at IS NULL AND success_count + failure_count + skipped_count + unknown_count = total_count`, tenantID, jobID)
 	return err
 }
