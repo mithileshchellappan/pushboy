@@ -151,16 +151,11 @@ func (s *PostgresStore) LinkTenantUserIdentity(ctx context.Context, tenantID, ui
 		return fmt.Errorf("link tenant user identity: %w", err)
 	}
 
-	var linked bool
-	err = tx.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2
-			  AND namespace = $3 AND external_id = $4
-		)`, tenantID, uid, identity.Namespace, identity.ExternalID).Scan(&linked)
+	owner, err := resolveTenantUserIdentity(ctx, tx, tenantID, &identity)
 	if err != nil {
-		return fmt.Errorf("check linked tenant user identity: %w", err)
+		return err
 	}
-	if !linked {
+	if owner == uuid.Nil || owner != uid {
 		return Errors.Conflict
 	}
 	if err := tx.Commit(); err != nil {

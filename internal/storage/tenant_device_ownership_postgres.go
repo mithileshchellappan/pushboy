@@ -90,7 +90,7 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 		if target.UID != nil {
 			targetUID = *target.UID
 		} else {
-			targetUID, err = resolveOwnershipIdentity(ctx, tx, tenantID, target.Identity)
+			targetUID, err = resolveTenantUserIdentity(ctx, tx, tenantID, target.Identity)
 			if err != nil {
 				return TenantInstallation{}, err
 			}
@@ -170,13 +170,13 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 	return device, nil
 }
 
-func resolveOwnershipIdentity(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, identity *TenantUserIdentity) (uuid.UUID, error) {
+func resolveTenantUserIdentity(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, identity *TenantUserIdentity) (uuid.UUID, error) {
 	var uid uuid.UUID
 	err := tx.QueryRowContext(ctx, `
 		SELECT user_uid FROM tenant_user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3
 	`, tenantID, identity.Namespace, identity.ExternalID).Scan(&uid)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, fmt.Errorf("resolve installation user identity: %w", err)
+		return uuid.Nil, fmt.Errorf("resolve tenant user identity: %w", err)
 	}
 	return uid, nil
 }
@@ -217,7 +217,7 @@ func chooseInstallationOwner(ctx context.Context, tx *sql.Tx, tenantID, owner, t
 	}
 	if targetUID != uuid.Nil {
 		if target.Identity != nil {
-			resolved, err := resolveOwnershipIdentity(ctx, tx, tenantID, target.Identity)
+			resolved, err := resolveTenantUserIdentity(ctx, tx, tenantID, target.Identity)
 			if err != nil {
 				return uuid.Nil, false, err
 			}
