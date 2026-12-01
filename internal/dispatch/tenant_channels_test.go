@@ -1,0 +1,71 @@
+package dispatch
+
+import (
+	"context"
+	"database/sql/driver"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+	"github.com/mithileshchellappan/pushboy/internal/config"
+	"github.com/mithileshchellappan/pushboy/internal/model"
+	"github.com/mithileshchellappan/pushboy/internal/storage"
+)
+
+func TestTenantPushRouteRetriesDatabaseReads(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		name := "recovers"
+		if unavailable {
+			name = "route changed during retry"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			providers := &fakeTenantDispatchProviderStore{unavailable: unavailable}
+			router := NewTenantChannelRouter(nil, &config.Config{APNSClientPool: 1})
+			router.providers = providers
+			ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
+			client, err := router.resolvePush(ctx, ref, model.APNS)
+			if unavailable {
+				if !errors.Is(err, model.ErrProviderRouteUnavailable) || client.dispatcher != nil {
+					t.Fatalf("resolved unavailable route: %v", err)
+				}
+			} else if err != nil || client.dispatcher == nil || client.version != 1 {
+				t.Fatalf("did not resolve route after retry: %v", err)
+			}
+			if providers.versionCalls != 2 || providers.credentialCalls != 2 {
+				t.Fatalf("database reads: %d version, %d credentials", providers.versionCalls, providers.credentialCalls)
+			}
+		})
+	}
+}
+
+type fakeTenantDispatchProviderStore struct {
+	versionCalls, credentialCalls int
+	unavailable                   bool
+}
+
+func (s *fakeTenantDispatchProviderStore) DispatchVersion(context.Context, model.ProviderRef, model.Platform) (int64, error) {
+	s.versionCalls++
+	if s.versionCalls == 1 {
+		return 0, &pq.Error{Code: "53300"}
+	}
+	return 1, nil
+}
+
+func (s *fakeTenantDispatchProviderStore) DispatchCredentials(context.Context, model.ProviderRef, model.Platform, int64) (storage.TenantProviderNamespace, []byte, error) {
+	s.credentialCalls++
+	if s.credentialCalls == 1 {
+		return storage.TenantProviderNamespace{}, nil, driver.ErrBadConn
+	}
+	if s.unavailable {
+		return storage.TenantProviderNamespace{}, nil, storage.ErrProviderRouteUnavailable
+	}
+	return storage.TenantProviderNamespace{ApplicationID: "test.app"}, []byte(`{}`), nil
+}
+
+func (s *fakeTenantDispatchProviderStore) MarkAuthorizationFailed(context.Context, model.ProviderRef, int64) error {
+	panic("unexpected authorization failure")
+}

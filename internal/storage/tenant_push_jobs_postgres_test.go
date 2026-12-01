@@ -706,3 +706,96 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
+	siblingDevice := enrollPushRegistrationTestDevice(t, store, tenant)
+	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
+		tenant, siblingDevice.ID, firstDevice.UID); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "push-project")
+	for _, device := range []TenantInstallation{firstDevice, siblingDevice} {
+		if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+			OperationID: uuid.New(), ProviderConfigID: route, Token: device.ID.String(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Concurrent claims"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 3)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("recipients: %v, %v", ids, err)
+	}
+	blocker, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback()
+	var blockerPID int
+	if err := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM delivery_receipts WHERE id = $1 FOR UPDATE`, ids[0]).Scan(&blockerPID); err != nil {
+		t.Fatal(err)
+	}
+
+	claimID := uuid.New()
+	firstClaim := make(chan error, 1)
+	go func() {
+		_, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], claimID)
+		firstClaim <- err
+	}()
+	waitForBlock := func(pid int) int {
+		t.Helper()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var waitingPID int
+			err := store.db.QueryRowContext(ctx, `SELECT COALESCE(min(pid), 0) FROM pg_stat_activity
+				WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&waitingPID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if waitingPID != 0 {
+				return waitingPID
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("no transaction blocked by PID %d: %v", pid, ctx.Err())
+			case <-ticker.C:
+			}
+		}
+	}
+	firstClaimPID := waitForBlock(blockerPID)
+
+	siblingClaim := uuid.New()
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[1], siblingClaim); err != nil {
+		t.Fatalf("sibling claim waited for the blocked claim: %v", err)
+	}
+	failure := make(chan error, 1)
+	go func() {
+		failure <- store.FailTenantJobDispatch(ctx, tenant, job.ID)
+	}()
+	waitForBlock(firstClaimPID)
+	if err := blocker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-firstClaim; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-failure; err != nil {
+		t.Fatal(err)
+	}
+	updated, err := store.GetTenantUserJob(ctx, tenant, job.ID)
+	if err != nil || updated.Status != model.NotificationJobStatusFailed || updated.SkippedCount != 0 {
+		t.Fatalf("enqueue failure unexpectedly skipped claimed receipts: %+v, %v", updated, err)
+	}
+	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claimID); err != nil {
+		t.Fatalf("enqueue failure removed first claim: %v", err)
+	}
+}

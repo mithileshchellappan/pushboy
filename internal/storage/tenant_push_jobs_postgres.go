@@ -322,7 +322,7 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 
 	var status model.NotificationJobStatus
 	err = tx.QueryRowContext(ctx, `
-		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`, tenantID, jobID).Scan(&status)
+		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE`, tenantID, jobID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantPushAttempt{}, ErrTenantPushRecipientDone
 	}

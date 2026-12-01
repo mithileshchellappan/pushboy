@@ -35,7 +35,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	store, err := storage.OpenPostgresStore(dsn, false)
+	store, err := storage.OpenPostgresStore(dsn, false, 50)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,11 +2,14 @@ package workers
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
@@ -21,6 +24,8 @@ type fakeTenantPushStore struct {
 	written      model.DeliveryReceipt
 	ambiguous    bool
 	failedWrites int
+	checkErrors  []error
+	checkCalls   int
 }
 
 func (s *fakeTenantPushStore) ClaimTenantPushRecipient(_ context.Context, _ uuid.UUID, _, _ string, claimID uuid.UUID) (storage.TenantPushAttempt, error) {
@@ -28,7 +33,7 @@ func (s *fakeTenantPushStore) ClaimTenantPushRecipient(_ context.Context, _ uuid
 	if s.claim == uuid.Nil {
 		s.claim = claimID
 		if s.ambiguous {
-			return storage.TenantPushAttempt{}, errors.New("connection lost after commit")
+			return storage.TenantPushAttempt{}, driver.ErrBadConn
 		}
 	}
 	if claimID != s.claim {
@@ -38,6 +43,10 @@ func (s *fakeTenantPushStore) ClaimTenantPushRecipient(_ context.Context, _ uuid
 }
 
 func (s *fakeTenantPushStore) CheckTenantPushRecipient(_ context.Context, _ uuid.UUID, _, _ string, claimID uuid.UUID) (storage.TenantPushAttempt, error) {
+	s.checkCalls++
+	if s.checkCalls <= len(s.checkErrors) {
+		return storage.TenantPushAttempt{}, s.checkErrors[s.checkCalls-1]
+	}
 	if claimID != s.claim {
 		return storage.TenantPushAttempt{}, storage.ErrTenantPushRecipientStale
 	}
@@ -47,7 +56,7 @@ func (s *fakeTenantPushStore) CheckTenantPushRecipient(_ context.Context, _ uuid
 func (s *fakeTenantPushStore) ApplyPushOutcomeBatch(_ context.Context, receipts []model.DeliveryReceipt) error {
 	s.writeCalls++
 	if s.writeCalls <= s.failedWrites {
-		return errors.New("connection retry")
+		return driver.ErrBadConn
 	}
 	s.written = receipts[0]
 	return nil
@@ -131,7 +140,7 @@ func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if receipt := delivery.Get().Receipt; receipt.Status != tt.status || receipt.StatusReason != tt.reason || receipt.InvalidateRegistration {
+			if receipt := delivery.Get().Receipt; routes.calls != 1 || receipt.Status != tt.status || receipt.StatusReason != tt.reason || receipt.InvalidateRegistration {
 				t.Fatalf("receipt = %+v, want %q %q", receipt, tt.status, tt.reason)
 			}
 		})
@@ -180,4 +189,81 @@ type tenantPushOutcomeWriterFunc func(context.Context, []model.DeliveryReceipt) 
 
 func (f tenantPushOutcomeWriterFunc) ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error {
 	return f(ctx, receipts)
+}
+
+func TestDispatchTenantPushRetriesAdmissionBeforeSending(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		name := "recovers"
+		if stale {
+			name = "fails closed after ownership changes"
+		}
+		t.Run(name, func(t *testing.T) {
+			task, store := newTenantPushWorkerFixture()
+			store.checkErrors = []error{&pq.Error{Code: "53300"}, context.DeadlineExceeded}
+			wantStatus, wantCalls := model.DeliveryStatusSuccess, 1
+			if stale {
+				store.checkErrors = append(store.checkErrors, storage.ErrTenantPushRecipientStale)
+				wantStatus, wantCalls = model.DeliveryStatusSkipped, 0
+			}
+			routes := &fakeTenantPushRoutes{}
+			outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
+				t.Fatal(err)
+			}
+			delivery, err := outcomes.Receive(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if receipt := delivery.Get().Receipt; receipt.Status != wantStatus || routes.calls != wantCalls || store.checkCalls != 3 {
+				t.Fatalf("receipt %+v, %d sends, %d admission checks", receipt, routes.calls, store.checkCalls)
+			}
+		})
+	}
+}
+
+func TestFanoutTenantPushRetriesCurrentPageAndFinalization(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	store := &fakeTenantPushFanoutStore{}
+	var emitted []string
+	err := FanoutTenantPush(ctx, store, 2, model.JobItem{ID: uuid.NewString()}, func(_ context.Context, task model.SendTask) error {
+		emitted = append(emitted, task.Target.ReceiptID)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(emitted, []string{"a", "b", "c"}) ||
+		!slices.Equal(store.cursors, []string{"", "", "b", "b"}) || store.finalizeCalls != 2 {
+		t.Fatalf("emitted %v with cursors %v and %d finalize attempts", emitted, store.cursors, store.finalizeCalls)
+	}
+}
+
+type fakeTenantPushFanoutStore struct {
+	cursors       []string
+	finalizeCalls int
+}
+
+func (s *fakeTenantPushFanoutStore) GetTenantPushRecipientBatch(_ context.Context, _ uuid.UUID, _, cursor string, _ int) ([]string, error) {
+	s.cursors = append(s.cursors, cursor)
+	switch len(s.cursors) {
+	case 1:
+		return nil, &pq.Error{Code: "53300"}
+	case 2:
+		return []string{"a", "b"}, nil
+	case 3:
+		return []string{"c"}, driver.ErrBadConn
+	default:
+		return []string{"c"}, nil
+	}
+}
+
+func (s *fakeTenantPushFanoutStore) FinalizeTenantJobDispatch(context.Context, uuid.UUID, string) error {
+	s.finalizeCalls++
+	if s.finalizeCalls == 1 {
+		return &pq.Error{Code: "57014"}
+	}
+	return nil
 }

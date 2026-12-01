@@ -32,7 +32,8 @@ type Config struct {
 	MaxRetryNotification int
 	//TODO: LA Add separate retry count for LA
 
-	DatabaseURL string
+	DatabaseURL          string
+	DatabaseMaxOpenConns int
 
 	ProviderEncryptionActiveKeyID string
 	ProviderEncryptionKeys        string
@@ -93,6 +94,7 @@ func Load() *Config {
 		LADLQQueueSize:       getNonNegativeIntEnv("LA_DLQ_QUEUE_SIZE", laDLQQueueDefault),
 		MaxRetryNotification: getNonNegativeIntEnv("MAX_RETRY_NOTIFICATION", 3),
 		DatabaseURL:          getEnv("DATABASE_URL", "postgres://localhost:5432/pushboy?sslmode=disable"),
+		DatabaseMaxOpenConns: getPositiveIntEnv("DATABASE_MAX_OPEN_CONNS", 50),
 		APNSKeyID:            getEnv("APNS_KEY_ID", ""),
 		APNSTeamID:           getEnv("APNS_TEAM_ID", ""),
 		APNSBundleID:         getEnv("APNS_BUNDLE_ID", getEnv("APNS_TOPIC_ID", "")),

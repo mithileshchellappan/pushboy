@@ -16,8 +16,14 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
+type tenantDispatchProviderStore interface {
+	DispatchVersion(context.Context, model.ProviderRef, model.Platform) (int64, error)
+	DispatchCredentials(context.Context, model.ProviderRef, model.Platform, int64) (storage.TenantProviderNamespace, []byte, error)
+	MarkAuthorizationFailed(context.Context, model.ProviderRef, int64) error
+}
+
 type TenantChannelRouter struct {
-	providers   *storage.TenantProviderStore
+	providers   tenantDispatchProviderStore
 	config      *config.Config
 	mu          sync.Mutex
 	clients     map[model.ProviderRef]*TenantChannelClient
@@ -30,12 +36,15 @@ type TenantChannelClient struct {
 }
 
 func NewTenantChannelRouter(providers *storage.TenantProviderStore, cfg *config.Config) *TenantChannelRouter {
-	return &TenantChannelRouter{
-		providers:   providers,
+	router := &TenantChannelRouter{
 		config:      cfg,
 		clients:     make(map[model.ProviderRef]*TenantChannelClient),
 		pushClients: make(map[model.ProviderRef]tenantPushClient),
 	}
+	if providers != nil {
+		router.providers = providers
+	}
+	return router
 }
 
 func (r *TenantChannelRouter) Resolve(ctx context.Context, ref model.ProviderRef) (*TenantChannelClient, error) {
@@ -122,7 +131,12 @@ func (r *TenantChannelRouter) resolvePush(ctx context.Context, ref model.Provide
 		(platform != model.APNS && platform != model.FCM) {
 		return tenantPushClient{}, storage.ErrProviderRouteUnavailable
 	}
-	version, err := r.providers.DispatchVersion(ctx, ref, platform)
+	var version int64
+	err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		var err error
+		version, err = r.providers.DispatchVersion(ctx, ref, platform)
+		return err
+	})
 	if err != nil {
 		return tenantPushClient{}, pushRouteError(err)
 	}
@@ -133,7 +147,13 @@ func (r *TenantChannelRouter) resolvePush(ctx context.Context, ref model.Provide
 		return cached, nil
 	}
 
-	namespace, credential, err := r.providers.DispatchCredentials(ctx, ref, platform, version)
+	var namespace storage.TenantProviderNamespace
+	var credential []byte
+	err = storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		var err error
+		namespace, credential, err = r.providers.DispatchCredentials(ctx, ref, platform, version)
+		return err
+	})
 	if err != nil {
 		return tenantPushClient{}, pushRouteError(err)
 	}

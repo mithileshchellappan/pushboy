@@ -105,11 +105,11 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("seed legacy job and receipt: %v", err)
 	}
 
-	if store, err := OpenPostgresStore(dsn.String(), false); err == nil {
+	if store, err := OpenPostgresStore(dsn.String(), false, 50); err == nil {
 		store.Close()
 		t.Fatal("starting the server upgraded an existing schema")
 	}
-	store, err := OpenPostgresStore(dsn.String(), true)
+	store, err := OpenPostgresStore(dsn.String(), true, 50)
 	if err != nil {
 		t.Fatalf("upgrade legacy database offline: %v", err)
 	}

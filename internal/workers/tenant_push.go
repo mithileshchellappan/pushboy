@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lib/pq"
 
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -14,13 +13,23 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
-func FanoutTenantPush(ctx context.Context, store *storage.PostgresStore, batchSize int, job model.JobItem, emit func(context.Context, model.SendTask) error) error {
+type tenantPushFanoutStore interface {
+	GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error)
+	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
+}
+
+func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSize int, job model.JobItem, emit func(context.Context, model.SendTask) error) error {
 	if batchSize < 1 {
 		return errors.New("tenant push batch size must be positive")
 	}
 	cursor := ""
 	for {
-		ids, err := store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+		var ids []string
+		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+			var err error
+			ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+			return err
+		})
 		if err != nil {
 			return err
 		}
@@ -34,7 +43,9 @@ func FanoutTenantPush(ctx context.Context, store *storage.PostgresStore, batchSi
 		}
 		cursor = ids[len(ids)-1]
 	}
-	return store.FinalizeTenantJobDispatch(ctx, job.TenantID, job.ID)
+	return storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		return store.FinalizeTenantJobDispatch(ctx, job.TenantID, job.ID)
+	})
 }
 
 type tenantPushDispatchStore interface {
@@ -52,7 +63,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	id := task.Target.ReceiptID
 	claimID := uuid.New()
 	var attempt storage.TenantPushAttempt
-	err := retryTenantPushDB(ctx, func(attemptCtx context.Context) error {
+	err := storage.RetryTenantPushDB(ctx, func(attemptCtx context.Context) error {
 		var err error
 		attempt, err = store.ClaimTenantPushRecipient(attemptCtx, job.TenantID, job.ID, id, claimID)
 		return err
@@ -65,7 +76,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	}
 	if err == nil {
 		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
-			current, e := store.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, id, claimID)
+			current, e := checkTenantPushRecipient(ctx, store, job, id, claimID)
 			switch {
 			case errors.Is(e, storage.ErrTenantPushRecipientStale), errors.Is(e, storage.ErrTenantPushRecipientDone):
 				return model.ErrProviderAdmission
@@ -77,7 +88,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 			return nil
 		})
 		if errors.Is(err, model.ErrProviderRouteUnavailable) {
-			if _, e := store.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, id, claimID); errors.Is(e, storage.ErrTenantPushRecipientStale) {
+			if _, e := checkTenantPushRecipient(ctx, store, job, id, claimID); errors.Is(e, storage.ErrTenantPushRecipientStale) {
 				err = e
 			}
 		}
@@ -120,49 +131,21 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	persist := func(ctx context.Context) error {
 		return store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{receipt})
 	}
-	err = retryTenantPushDB(ctx, persist)
+	err = storage.RetryTenantPushDB(ctx, persist)
 	if err == nil || ctx.Err() == nil {
 		return err
 	}
 	flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFlush()
-	return retryTenantPushDB(flushCtx, persist)
+	return storage.RetryTenantPushDB(flushCtx, persist)
 }
 
-func retryTenantPushDB(ctx context.Context, operation func(context.Context) error) error {
-	for delay := 50 * time.Millisecond; ; delay = min(2*delay, time.Second) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := operation(attemptCtx)
-		cancel()
-		if !retryableTenantPushDBError(err) {
-			return err
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		}
-	}
-}
-
-func retryableTenantPushDBError(err error) bool {
-	if err == nil || errors.Is(err, storage.ErrTenantPushRecipientDone) ||
-		errors.Is(err, storage.ErrTenantPushRecipientStale) || errors.Is(err, storage.ErrInvalidTenantResource) {
-		return false
-	}
-	var dbErr *pq.Error
-	if errors.As(err, &dbErr) {
-		switch dbErr.Code.Class() {
-		case "08", "40", "53", "55", "57":
-			return true
-		default:
-			return false
-		}
-	}
-	return true
+func checkTenantPushRecipient(ctx context.Context, store tenantPushDispatchStore, job *model.JobItem, id string, claimID uuid.UUID) (storage.TenantPushAttempt, error) {
+	var current storage.TenantPushAttempt
+	err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		var err error
+		current, err = store.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, id, claimID)
+		return err
+	})
+	return current, err
 }

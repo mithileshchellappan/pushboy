@@ -43,7 +43,7 @@ func main() {
 		os.Exit(2)
 	}
 	cfg := config.Load()
-	store, err := storage.OpenPostgresStore(cfg.DatabaseURL, upgrade)
+	store, err := storage.OpenPostgresStore(cfg.DatabaseURL, upgrade, cfg.DatabaseMaxOpenConns)
 	if err != nil {
 		log.Fatal(err)
 	}
