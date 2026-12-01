@@ -200,6 +200,10 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 	    AND normal_subscribed_at IS NULL AND legacy_normal_subscription_id IS NULL
 	    AND legacy_la_subscription_id = 'new-la-id' AND la_subscribed_at = $1)`, boundary)
 
+	exec(`DELETE FROM topics WHERE tenant_id IS NULL AND id = 'shared-topic'`)
+	verify(`SELECT NOT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE tenant_id IS NULL)
+	    AND (SELECT count(*) FROM user_topic_subscriptions WHERE tenant_id IS NOT NULL) = 2`)
+
 	var migrationErr database.Error
 	var pgErr *pq.Error
 	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {

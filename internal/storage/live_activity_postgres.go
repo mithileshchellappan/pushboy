@@ -1271,8 +1271,7 @@ WITH pending_start AS MATERIALIZED (
               lat.created_at, lat.last_seen_at, lat.expires_at, lat.invalidated_at
        FROM live_activity_tokens lat
        JOIN user_topic_subscriptions sub
-         ON sub.user_id = lat.user_id AND sub.topic_id = $2
-         AND sub.tenant_id IS NULL AND sub.la_subscribed_at IS NOT NULL
+         ON sub.user_id = lat.user_id AND sub.legacy_la_topic_id = $2
        WHERE lat.id > $3
          AND lat.invalidated_at IS NULL
          AND (lat.expires_at IS NULL OR lat.expires_at > NOW())
@@ -1286,8 +1285,7 @@ WITH pending_start AS MATERIALIZED (
        FROM live_activity_token_activities lata
        JOIN live_activity_tokens lat ON lat.id = lata.token_id
        JOIN user_topic_subscriptions sub
-         ON sub.user_id = lat.user_id AND sub.topic_id = $2
-         AND sub.tenant_id IS NULL AND sub.la_subscribed_at IS NOT NULL
+         ON sub.user_id = lat.user_id AND sub.legacy_la_topic_id = $2
        WHERE lata.activity_id = $1
          AND lata.token_id > $3
          AND lat.invalidated_at IS NULL
@@ -1321,8 +1319,7 @@ const laTokenBatchByTopicQuery = `
        FROM live_activity_tokens lat
        JOIN user_topic_subscriptions sub
          ON sub.user_id = lat.user_id
-         AND sub.topic_id = $1
-         AND sub.tenant_id IS NULL AND sub.la_subscribed_at IS NOT NULL
+         AND sub.legacy_la_topic_id = $1
        WHERE lat.id > $2
          AND lat.invalidated_at IS NULL
          AND (lat.expires_at IS NULL OR lat.expires_at > NOW())

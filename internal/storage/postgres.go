@@ -279,9 +279,7 @@ func (s *PostgresStore) GetTokenBatchForTopic(ctx context.Context, topicID strin
 		SELECT t.id, t.token, t.platform
 		FROM user_topic_subscriptions uts
 		JOIN tokens t ON t.user_id = uts.user_id
-		WHERE uts.topic_id = $1
-			AND uts.tenant_id IS NULL
-			AND uts.normal_subscribed_at IS NOT NULL
+		WHERE uts.legacy_normal_topic_id = $1
 			AND t.tenant_id IS NULL
 			AND t.is_deleted = FALSE
 			AND t.id > $2
@@ -358,7 +356,7 @@ func (s *PostgresStore) GetTokenCountForTopic(ctx context.Context, topicID strin
 		FROM tokens t
 		WHERE t.tenant_id IS NULL AND t.user_id IN (
 			SELECT user_id FROM user_topic_subscriptions
-			WHERE topic_id = $1 AND tenant_id IS NULL AND normal_subscribed_at IS NOT NULL
+			WHERE legacy_normal_topic_id = $1
 		)
 		AND t.is_deleted = FALSE`
 	if err := s.db.QueryRowContext(ctx, query, topicID).Scan(&count); err != nil {
@@ -585,7 +583,7 @@ func (s *PostgresStore) GetUserSubscriptions(ctx context.Context, userID string)
 func (s *PostgresStore) GetTopicSubscribers(ctx context.Context, topicID string) ([]User, error) {
 	query := `SELECT u.id, u.created_at FROM users u
 		INNER JOIN user_topic_subscriptions s ON u.id = s.user_id
-		WHERE s.topic_id = $1 AND s.tenant_id IS NULL AND s.normal_subscribed_at IS NOT NULL`
+		WHERE s.legacy_normal_topic_id = $1`
 	rows, err := s.db.QueryContext(ctx, query, topicID)
 	if err != nil {
 		return nil, fmt.Errorf("error getting topic subscribers: %w", err)
@@ -647,7 +645,7 @@ func (s *PostgresStore) ListTopicSubscribers(ctx context.Context, topicID string
 func (s *PostgresStore) GetTopicSubscriberCount(ctx context.Context, topicID string) (int, error) {
 	var count int
 	query := `SELECT COUNT(*) FROM user_topic_subscriptions
-		WHERE topic_id = $1 AND tenant_id IS NULL AND normal_subscribed_at IS NOT NULL`
+		WHERE legacy_normal_topic_id = $1`
 	err := s.db.QueryRowContext(ctx, query, topicID).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("error counting topic subscribers: %w", err)
