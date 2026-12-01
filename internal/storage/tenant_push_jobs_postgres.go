@@ -417,8 +417,8 @@ func (s *PostgresStore) FailTenantJobDispatch(ctx context.Context, tenantID uuid
 func completeTenantPushJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string) error {
 	_, err := tx.ExecContext(ctx, `
 		UPDATE publish_jobs SET completed_at = clock_timestamp(),
-			status = CASE WHEN status = 'DISPATCHED' THEN 'COMPLETED' ELSE status END
-		WHERE tenant_id = $1 AND id = $2 AND status IN ('DISPATCHED', 'FAILED')
+			status = CASE WHEN status = 'FAILED' THEN status ELSE 'COMPLETED' END
+		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
 			AND completed_at IS NULL AND success_count + failure_count + skipped_count + unknown_count = total_count`, tenantID, jobID)
 	return err
 }
