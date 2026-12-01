@@ -44,6 +44,17 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	}
 
 	first, second, foreign := enroll(tenant), enroll(tenant), enroll(otherTenant)
+	checkScrubbed := func(change InstallationOwnershipChange) {
+		t.Helper()
+		var scrubbed bool
+		err := store.db.QueryRowContext(ctx, `
+			SELECT request_digest = decode(repeat('00', 32), 'hex')
+			FROM tenant_device_ownership_operations WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
+		`, tenant, first.ID, change.OperationID).Scan(&scrubbed)
+		if err != nil || !scrubbed {
+			t.Fatalf("superseded operation digest scrubbed = %t, %v", scrubbed, err)
+		}
+	}
 	accountA := InstallationIdentification{Identity: &TenantUserIdentity{Namespace: "customer", ExternalID: "A"}}
 	accountB := InstallationIdentification{Identity: &TenantUserIdentity{Namespace: "customer", ExternalID: "B"}}
 	promote := change(1)
@@ -73,13 +84,21 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if err != nil || b.UID == a.UID || b.OwnershipVersion != 3 {
 		t.Fatalf("A → B = %+v, %v", b, err)
 	}
-	backA, err := store.IdentifyInstallation(ctx, tenant, first.ID, change(3), accountA)
+	checkScrubbed(promote)
+	if replay, err := store.IdentifyInstallation(ctx, tenant, first.ID, switchB, accountB); err != nil || replay != b {
+		t.Fatalf("switch replay = %+v, %v", replay, err)
+	}
+	switchA := change(3)
+	backA, err := store.IdentifyInstallation(ctx, tenant, first.ID, switchA, accountA)
 	if err != nil || backA.UID != a.UID || backA.OwnershipVersion != 4 {
 		t.Fatalf("B → A = %+v, %v", backA, err)
 	}
-	if same, err := store.IdentifyInstallation(ctx, tenant, first.ID, change(4), aByUID); err != nil || same != backA {
+	checkScrubbed(switchB)
+	sameAccount := change(4)
+	if same, err := store.IdentifyInstallation(ctx, tenant, first.ID, sameAccount, aByUID); err != nil || same != backA {
 		t.Fatalf("identify current account = %+v, %v", same, err)
 	}
+	checkScrubbed(switchA)
 	if _, err := store.IdentifyInstallation(ctx, tenant, first.ID, switchB, accountB); !errors.Is(err, ErrInstallationOwnershipConflict) {
 		t.Fatalf("old A → B replay = %v", err)
 	}
@@ -95,6 +114,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if err != nil || anonymous.UID == a.UID || anonymous.UID == b.UID || anonymous.OwnershipVersion != 5 {
 		t.Fatalf("logout = %+v, %v", anonymous, err)
 	}
+	checkScrubbed(sameAccount)
 	if replay, err := store.LogoutInstallation(ctx, tenant, first.ID, logout); err != nil || replay != anonymous {
 		t.Fatalf("logout replay = %+v, %v", replay, err)
 	}
@@ -147,6 +167,17 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	var users int
 	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE tenant_id = $1`, tenant).Scan(&users); err != nil || users != 4 {
 		t.Fatalf("user count after switches and retries = %d, %v", users, err)
+	}
+	if err := store.DeleteTenantUser(ctx, tenant, b.UID); err != nil {
+		t.Fatal(err)
+	}
+	checkScrubbed(switchB)
+	switchB.ExpectedOwnershipVersion = newGeneration.OwnershipVersion
+	if _, err := store.IdentifyInstallation(ctx, tenant, first.ID, switchB, accountB); !errors.Is(err, ErrInstallationOwnershipConflict) {
+		t.Fatalf("old switch after deleting B = %v", err)
+	}
+	if replay, err := store.LogoutInstallation(ctx, tenant, first.ID, secondLogout); err != nil || replay != newGeneration {
+		t.Fatalf("logout replay after deleting B = %+v, %v", replay, err)
 	}
 	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET retired_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, tenant, first.ID); err != nil {
 		t.Fatal(err)

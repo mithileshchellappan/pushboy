@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -272,15 +274,60 @@ func TestTenantUserDeletionMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
-	tenantID := createTenantResourceTestTenant(t, store)
+	tenantID := ownershipTestTenant(t, store)
 	uid := uuid.New()
 	if _, err := db.ExecContext(ctx, `
-		INSERT INTO users (tenant_id, uid, kind, traits) VALUES ($1, $2, 'identified', '{"x":true}')
+		WITH imported_user AS (
+			INSERT INTO users (tenant_id, uid, kind, traits) VALUES ($1, $2, 'identified', '{"x":true}')
+			RETURNING tenant_id, uid
+		)
+		INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id)
+		SELECT tenant_id, uid, 'account', 'current' FROM imported_user
 	`, tenantID, uid); err != nil {
 		t.Fatal(err)
 	}
+	deviceID, oldOp, latestOp := uuid.New(), uuid.New(), uuid.New()
+	oldDigest := sha256.Sum256([]byte("1\x00identity\x00account\x00old"))
+	latestDigest := sha256.Sum256([]byte("2\x00identity\x00account\x00current"))
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO tenant_devices (tenant_id, id, user_uid, origin, ownership_version)
+		VALUES ($1, $2, $3, 'registered', 3)
+	`, tenantID, deviceID, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO tenant_device_ownership_operations (tenant_id, device_id, operation_id, request_digest, ownership_version)
+		VALUES ($1, $2, $3, $4, 2), ($1, $2, $5, $6, 3)
+	`, tenantID, deviceID, oldOp, oldDigest[:], latestOp, latestDigest[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		UPDATE tenant_devices SET last_ownership_operation_id = $3 WHERE tenant_id = $1 AND id = $2
+	`, tenantID, deviceID, latestOp); err != nil {
+		t.Fatal(err)
+	}
+	checkDigests := func() {
+		t.Helper()
+		for operation, want := range map[uuid.UUID][]byte{oldOp: make([]byte, sha256.Size), latestOp: latestDigest[:]} {
+			var digest []byte
+			err := db.QueryRowContext(ctx, `
+				SELECT request_digest FROM tenant_device_ownership_operations
+				WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
+			`, tenantID, deviceID, operation).Scan(&digest)
+			if err != nil || !bytes.Equal(digest, want) {
+				t.Fatalf("digest for operation %v did not match expected value: %v", operation, err)
+			}
+		}
+	}
 	if err := m.Migrate(28); err != nil {
 		t.Fatal(err)
+	}
+	checkDigests()
+	replay, err := store.IdentifyInstallation(ctx, tenantID, deviceID, InstallationOwnershipChange{
+		OperationID: latestOp, ExpectedOwnershipVersion: 2,
+	}, InstallationIdentification{Identity: &TenantUserIdentity{Namespace: "account", ExternalID: "current"}})
+	if err != nil || replay.UID != uid || replay.OwnershipVersion != 3 {
+		t.Fatalf("latest historical operation replay = %+v, %v", replay, err)
 	}
 	if properties, err := store.GetTenantUserProperties(ctx, tenantID, uid); err != nil || string(properties.Traits) != `{"x": true}` {
 		t.Fatalf("live user properties after migration = %+v, %v", properties, err)
@@ -288,6 +335,7 @@ func TestTenantUserDeletionMigration(t *testing.T) {
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("roll back without tombstones: %v", err)
 	}
+	checkDigests()
 	if err := m.Migrate(28); err != nil {
 		t.Fatal(err)
 	}

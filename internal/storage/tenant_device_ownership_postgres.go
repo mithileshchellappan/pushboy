@@ -159,9 +159,13 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 		return TenantInstallation{}, fmt.Errorf("record installation ownership operation: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
+		WITH superseded AS (
+			UPDATE tenant_device_ownership_operations SET request_digest = decode(repeat('00', 32), 'hex')
+			WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $6
+		)
 		UPDATE tenant_devices SET user_uid = $3, ownership_version = $4, last_ownership_operation_id = $5
 		WHERE tenant_id = $1 AND id = $2
-	`, tenantID, deviceID, device.UID, device.OwnershipVersion, change.OperationID); err != nil {
+	`, tenantID, deviceID, device.UID, device.OwnershipVersion, change.OperationID, latest); err != nil {
 		return TenantInstallation{}, fmt.Errorf("update installation ownership: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
