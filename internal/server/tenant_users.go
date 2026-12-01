@@ -203,12 +203,10 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, tenant
 	switch {
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
-	case errors.Is(err, storage.Errors.Conflict):
-		http.Error(w, "User is still referenced by an installation or notification job", http.StatusConflict)
 	case err != nil:
 		http.Error(w, "Error deleting user", http.StatusInternalServerError)
 		log.Printf("Error deleting tenant user: %v", err)
 	default:
-		s.respond(w, r, nil, http.StatusNoContent)
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

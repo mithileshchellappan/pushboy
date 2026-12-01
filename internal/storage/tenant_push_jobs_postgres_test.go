@@ -37,7 +37,12 @@ func TestPostgresTenantSendWhileUserIsBeingDeleted(t *testing.T) {
 	}
 	defer deletion.Rollback()
 	var blocker int
-	if err := deletion.QueryRowContext(ctx, `DELETE FROM users WHERE tenant_id = $1 AND uid = $2 RETURNING pg_backend_pid()`, tenant, user.UID).Scan(&blocker); err != nil {
+	if err := deletion.QueryRowContext(ctx, `
+		SELECT pg_backend_pid() FROM users WHERE tenant_id = $1 AND uid = $2 FOR UPDATE`, tenant, user.UID).Scan(&blocker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deletion.ExecContext(ctx, `UPDATE users SET deleted_at = clock_timestamp() WHERE tenant_id = $1 AND uid = $2`,
+		tenant, user.UID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -69,6 +74,114 @@ func TestPostgresTenantSendWhileUserIsBeingDeleted(t *testing.T) {
 	}
 	if err := <-result; !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("send after deletion committed = %v, want not found", err)
+	}
+}
+
+func TestPostgresTenantUserDeletionRedactsPushJobsAndPreservesLateOutcome(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	device := enrollPushRegistrationTestDevice(t, store, tenant)
+	sibling := enrollPushRegistrationTestDevice(t, store, tenant)
+	firstOwner, err := store.IdentifyInstallation(ctx, tenant, device.ID, InstallationOwnershipChange{
+		OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
+	}, InstallationIdentification{Identity: &TenantUserIdentity{Namespace: "test", ExternalID: "delete-job-owner"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := firstOwner.UID
+	listQuery := NotificationListQuery{Limit: 10}
+	if jobs, err := store.ListTenantUserNotifications(ctx, tenant, uid, listQuery); err != nil || len(jobs) != 0 {
+		t.Fatalf("list notifications for existing user without jobs: %+v, %v", jobs, err)
+	}
+	if _, err := store.IdentifyInstallation(ctx, tenant, sibling.ID, InstallationOwnershipChange{
+		OperationID: uuid.New(), ExpectedOwnershipVersion: sibling.OwnershipVersion,
+	}, InstallationIdentification{UID: &uid}); err != nil {
+		t.Fatal(err)
+	}
+	payload := &model.NotificationPayload{Title: "Deletion test private payload", Body: "Redact all stored content"}
+	createJob := func(scheduledAt *time.Time) string {
+		t.Helper()
+		job, err := store.CreateTenantUserJob(ctx, tenant, uid, payload, scheduledAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job.ID
+	}
+	scheduledAt := time.Now().Add(-time.Minute)
+	emptyJob := createJob(&scheduledAt)
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "push-project")
+	for _, deviceID := range []uuid.UUID{device.ID, sibling.ID} {
+		if _, err := store.RegisterPush(ctx, tenant, deviceID, TenantPushRegistrationChange{
+			OperationID: uuid.New(), ProviderConfigID: route, Token: deviceID.String(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scheduledJob := createJob(&scheduledAt)
+	failedJob := createJob(nil)
+	if err := store.FailTenantJobDispatch(ctx, tenant, failedJob); err != nil {
+		t.Fatal(err)
+	}
+	jobID := createJob(nil)
+	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, jobID, "", 3)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("get recipients: %v, %v", ids, err)
+	}
+	claimID := uuid.New()
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, ids[0], claimID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CheckTenantPushRecipient(ctx, tenant, jobID, ids[0], claimID); err != nil {
+		t.Fatalf("pre-deletion admission: %v", err)
+	}
+
+	if err := store.DeleteTenantUser(ctx, tenant, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTenantUserJob(ctx, tenant, uid, payload, nil); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("create job for deleted user: %v", err)
+	}
+	if _, err := store.ListTenantUserNotifications(ctx, tenant, uid, listQuery); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("list notifications for deleted user: %v", err)
+	}
+	if _, err := store.CheckTenantPushRecipient(ctx, tenant, jobID, ids[0], claimID); !errors.Is(err, ErrTenantPushRecipientStale) {
+		t.Fatalf("recheck admission after deletion: %v", err)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, ids[1], uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
+		t.Fatalf("claim pending receipt after deletion: %v", err)
+	}
+	if jobs, err := store.GetScheduledJobs(ctx); err != nil || len(jobs) != 0 {
+		t.Fatalf("scheduler found redacted jobs: %+v, %v", jobs, err)
+	}
+
+	assertJob := func(id string, status model.NotificationJobStatus, total, skipped, succeeded int, completed bool) {
+		t.Helper()
+		job, err := store.GetTenantUserJob(ctx, tenant, id)
+		if err != nil || job.Payload != nil || job.Status != status || job.TotalCount != total || job.SkippedCount != skipped ||
+			job.SuccessCount != succeeded || job.FailureCount != 0 || job.UnknownCount != 0 || (job.CompletedAt != nil) != completed {
+			t.Fatalf("job %s after deletion: %+v, %v", id, job, err)
+		}
+	}
+	assertJob(emptyJob, model.NotificationJobStatusCompleted, 0, 0, 0, true)
+	assertJob(scheduledJob, model.NotificationJobStatusCompleted, 2, 2, 0, true)
+	assertJob(failedJob, model.NotificationJobStatusFailed, 2, 2, 0, true)
+	assertJob(jobID, model.NotificationJobStatusDispatched, 2, 1, 0, false)
+	if _, err := store.GetTenantUserJob(ctx, uuid.New(), jobID); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("cross-tenant job lookup after deletion: %v", err)
+	}
+
+	late := model.DeliveryReceipt{TenantID: tenant, JobID: jobID, ID: ids[0], ClaimID: claimID,
+		Status: model.DeliveryStatusSuccess, DispatchedAt: time.Now().UTC()}
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{late, late}); err != nil {
+		t.Fatal(err)
+	}
+	assertJob(jobID, model.NotificationJobStatusCompleted, 2, 1, 1, true)
+	receipts, err := store.ListTenantUserJobReceipts(ctx, tenant, jobID, "", 3)
+	if err != nil || len(receipts) != 2 || receipts[0].ID != ids[0] || receipts[0].Status != model.DeliveryStatusSuccess ||
+		receipts[1].ID != ids[1] || receipts[1].Status != model.DeliveryStatusSkipped ||
+		receipts[1].StatusReason != model.TenantPushReasonRecipientStale || receipts[1].DispatchedAt == nil {
+		t.Fatalf("retained receipts after deletion: %+v, %v", receipts, err)
 	}
 }
 

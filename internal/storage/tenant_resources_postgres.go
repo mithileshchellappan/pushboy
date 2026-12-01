@@ -96,7 +96,8 @@ func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID
 		var matches bool
 		err = tx.QueryRowContext(ctx, `
 			SELECT uid, creation_request_digest = $3 FROM users
-			WHERE tenant_id = $1 AND creation_request_id = $2`,
+			WHERE tenant_id = $1 AND creation_request_id = $2 AND deleted_at IS NULL
+			FOR KEY SHARE`,
 			tenantID, requestID, requestDigest).Scan(&uid, &matches)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -140,7 +141,7 @@ func (s *PostgresStore) LinkTenantUserIdentity(ctx context.Context, tenantID, ui
 	defer tx.Rollback()
 
 	var kind string
-	err = tx.QueryRowContext(ctx, `SELECT kind FROM users WHERE tenant_id = $1 AND uid = $2 FOR UPDATE`, tenantID, uid).Scan(&kind)
+	err = tx.QueryRowContext(ctx, `SELECT kind FROM users WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL FOR UPDATE`, tenantID, uid).Scan(&kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Errors.NotFound
 	}
@@ -175,7 +176,7 @@ func (s *PostgresStore) LinkTenantUserIdentity(ctx context.Context, tenantID, ui
 
 func (s *PostgresStore) GetTenantUser(ctx context.Context, tenantID, uid uuid.UUID) (TenantUser, error) {
 	user := TenantUser{UID: uid}
-	err := s.db.QueryRowContext(ctx, `SELECT kind FROM users WHERE tenant_id = $1 AND uid = $2`, tenantID, uid).Scan(&user.Kind)
+	err := s.db.QueryRowContext(ctx, `SELECT kind FROM users WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL`, tenantID, uid).Scan(&user.Kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantUser{}, Errors.NotFound
 	}
@@ -188,7 +189,7 @@ func (s *PostgresStore) GetTenantUser(ctx context.Context, tenantID, uid uuid.UU
 func (s *PostgresStore) GetTenantUserProperties(ctx context.Context, tenantID, uid uuid.UUID) (TenantUserProperties, error) {
 	var properties TenantUserProperties
 	err := s.db.QueryRowContext(ctx, `
-		SELECT traits, preferences FROM users WHERE tenant_id = $1 AND uid = $2`,
+		SELECT traits, preferences FROM users WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL`,
 		tenantID, uid,
 	).Scan(&properties.Traits, &properties.Preferences)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -249,7 +250,7 @@ func (s *PostgresStore) UpdateTenantUserProperties(ctx context.Context, tenantID
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE users
 		SET traits = COALESCE($3::jsonb, traits), preferences = COALESCE($4::jsonb, preferences)
-		WHERE tenant_id = $1 AND uid = $2`, tenantID, uid, traits, preferences)
+		WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL`, tenantID, uid, traits, preferences)
 	if err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) {
@@ -283,7 +284,7 @@ func (s *PostgresStore) ListTenantUsers(ctx context.Context, tenantID uuid.UUID,
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT uid, kind, created_at
 		FROM users
-		WHERE tenant_id = $1
+		WHERE tenant_id = $1 AND deleted_at IS NULL
 		  AND ($2::timestamptz IS NULL OR (created_at, uid) < ($2, NULLIF($3, '')::uuid))
 		ORDER BY created_at DESC, uid DESC
 		LIMIT $4`,
@@ -306,20 +307,75 @@ func (s *PostgresStore) ListTenantUsers(ctx context.Context, tenantID uuid.UUID,
 }
 
 func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid.UUID) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE tenant_id = $1 AND uid = $2`, tenantID, uid)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		var pqErr *pq.Error
-		if errors.As(err, &pqErr) && (pqErr.Code == "23001" || pqErr.Code == "23503") {
-			return Errors.Conflict
-		}
-		return fmt.Errorf("delete tenant user: %w", err)
+		return fmt.Errorf("begin tenant user deletion: %w", err)
 	}
-	deleted, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("count deleted tenant users: %w", err)
-	}
-	if deleted == 0 {
+	defer tx.Rollback()
+
+	var deleted bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT deleted_at IS NOT NULL FROM users
+		WHERE tenant_id = $1 AND uid = $2 FOR UPDATE
+	`, tenantID, uid).Scan(&deleted)
+	if errors.Is(err, sql.ErrNoRows) {
 		return Errors.NotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock tenant user for deletion: %w", err)
+	}
+	if deleted {
+		return nil
+	}
+
+	if err := s.redactTenantUserJobs(ctx, tx, tenantID, uid); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tenant_devices
+		SET retired_at = COALESCE(retired_at, clock_timestamp()),
+		    installation_created_at = NULL, last_seen_at = NULL, last_ownership_operation_id = NULL,
+		    os = NULL, os_version = NULL, app_version = NULL, locale = NULL, timezone = NULL,
+		    notification_permission = NULL, location_latitude = NULL, location_longitude = NULL,
+		    location_source = NULL, location_observed_at = NULL
+		WHERE tenant_id = $1 AND user_uid = $2
+	`, tenantID, uid); err != nil {
+		return fmt.Errorf("retire tenant user installations: %w", err)
+	}
+
+	for _, cleanup := range []struct {
+		name  string
+		query string
+	}{
+		{"push registrations", `
+			DELETE FROM tokens t USING tenant_devices d
+			WHERE t.tenant_id = $1 AND d.tenant_id = t.tenant_id AND d.id = t.device_id AND d.user_uid = $2
+		`},
+		{"push registration operations", `
+			DELETE FROM tenant_push_registration_operations o USING tenant_devices d
+			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
+		`},
+		{"installation ownership operations", `
+			DELETE FROM tenant_device_ownership_operations o USING tenant_devices d
+			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
+		`},
+		{"identities", `DELETE FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2`},
+	} {
+		if _, err := tx.ExecContext(ctx, cleanup.query, tenantID, uid); err != nil {
+			return fmt.Errorf("delete tenant user %s: %w", cleanup.name, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE users SET deleted_at = clock_timestamp(), traits = '{}', preferences = '{}',
+		    creation_request_id = NULL, creation_request_digest = NULL
+		WHERE tenant_id = $1 AND uid = $2
+	`, tenantID, uid); err != nil {
+		return fmt.Errorf("mark tenant user deleted: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tenant user deletion: %w", err)
 	}
 	return nil
 }

@@ -54,7 +54,7 @@ func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userU
 			failure_count, created_at, scheduled_at)
 		SELECT $3, u.tenant_id, u.uid, $4, $5, 0, 0, 0, clock_timestamp(), $6
 		FROM users u JOIN tenants a ON a.id = u.tenant_id
-		WHERE u.tenant_id = $1 AND u.uid = $2 AND a.disabled_at IS NULL
+		WHERE u.tenant_id = $1 AND u.uid = $2 AND u.deleted_at IS NULL AND a.disabled_at IS NULL
 		FOR KEY SHARE OF u`,
 		tenantID, userUID, jobID, payloadJSON, status, optionalTime(scheduledAt))
 	if err != nil {
@@ -104,9 +104,43 @@ func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userU
 	return job, nil
 }
 
+func (s *PostgresStore) redactTenantUserJobs(ctx context.Context, tx *sql.Tx, tenantID, uid uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `
+		SELECT id FROM publish_jobs WHERE tenant_id = $1 AND user_uid = $2 ORDER BY id FOR NO KEY UPDATE`,
+		tenantID, uid); err != nil {
+		return fmt.Errorf("lock deleted user's push jobs: %w", err)
+	}
+
+	_, err := tx.ExecContext(ctx, `
+		WITH skipped AS (
+			UPDATE delivery_receipts r
+			SET status = 'SKIPPED', status_reason = $3, dispatched_at = statement_timestamp()
+			FROM publish_jobs j
+			WHERE j.tenant_id = $1 AND j.user_uid = $2 AND r.tenant_id = j.tenant_id AND r.job_id = j.id
+				AND r.status = 'PENDING'
+			RETURNING r.job_id
+		), counts AS (
+			SELECT job_id, count(*) AS added FROM skipped GROUP BY job_id
+		), affected AS (
+			SELECT j.id, j.skipped_count + COALESCE(c.added, 0) AS skipped_count,
+				j.success_count + j.failure_count + j.skipped_count + j.unknown_count + COALESCE(c.added, 0) = j.total_count AS settled
+			FROM publish_jobs j LEFT JOIN counts c ON c.job_id = j.id
+			WHERE j.tenant_id = $1 AND j.user_uid = $2
+		)
+		UPDATE publish_jobs j SET payload = 'null'::jsonb, skipped_count = a.skipped_count,
+			status = CASE WHEN j.status IN ('COMPLETED', 'FAILED') THEN j.status
+				WHEN a.settled THEN 'COMPLETED' ELSE 'DISPATCHED' END,
+			completed_at = CASE WHEN a.settled THEN COALESCE(j.completed_at, statement_timestamp()) ELSE j.completed_at END
+		FROM affected a WHERE j.id = a.id`, tenantID, uid, model.TenantPushReasonRecipientStale)
+	if err != nil {
+		return fmt.Errorf("redact deleted user's push jobs: %w", err)
+	}
+	return nil
+}
+
 func (s *PostgresStore) GetTenantUserJob(ctx context.Context, tenantID uuid.UUID, jobID string) (*PublishJob, error) {
 	job, err := scanPublishJob(s.db.QueryRowContext(ctx, `
-		SELECT id, '', user_uid::text, payload, status, total_count, success_count, failure_count,
+		SELECT id, '', user_uid::text, NULLIF(payload, 'null'::jsonb), status, total_count, success_count, failure_count,
 			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
 		FROM publish_jobs
 		WHERE tenant_id = $1 AND id = $2`, tenantID, jobID))
@@ -120,10 +154,21 @@ func (s *PostgresStore) GetTenantUserJob(ctx context.Context, tenantID uuid.UUID
 }
 
 func (s *PostgresStore) ListTenantUserNotifications(ctx context.Context, tenantID, uid uuid.UUID, query NotificationListQuery) ([]PublishJob, error) {
-	if _, err := s.GetTenantUser(ctx, tenantID, uid); err != nil {
-		return nil, err
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin tenant user notification read: %w", err)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	defer tx.Rollback()
+
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL)`, tenantID, uid).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check tenant user: %w", err)
+	}
+	if !exists {
+		return nil, Errors.NotFound
+	}
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, '', user_uid::text, payload, status, total_count, success_count, failure_count,
 			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
 		FROM publish_jobs
@@ -143,7 +188,13 @@ func (s *PostgresStore) ListTenantUserNotifications(ctx context.Context, tenantI
 		}
 		jobs = append(jobs, *job)
 	}
-	return jobs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit tenant user notification read: %w", err)
+	}
+	return jobs, nil
 }
 
 func (s *PostgresStore) ListTenantUserJobReceipts(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, limit int) ([]TenantJobReceipt, error) {

@@ -93,5 +93,17 @@ for path in "users/$uid" "users/$uid/notifications" "notifications/$job" "notifi
 done
 expect_status 401 GET "notifications/$job"
 expect_status 404 POST "users/$uid/send" "${other[@]}" --json "$payload"
-expect_status 409 DELETE "users/$uid" "${tenant[@]}"
-echo "Verified tenant-scoped users, installation ownership, topics, and an HTTP job that completed with zero recipients."
+expect_status 404 DELETE "users/$uid" "${other[@]}"
+expect_status 204 DELETE "users/$uid" "${tenant[@]}"
+expect_status 204 DELETE "users/$uid" "${tenant[@]}"
+expect_status 404 DELETE "users/$uid" "${other[@]}"
+expect_status 404 GET "users/$uid" "${tenant[@]}"
+expect_status 404 GET "users/$uid/notifications" "${tenant[@]}"
+expect_status 404 POST "users/$uid/send" "${tenant[@]}" --json "$payload"
+curl -fsS "${tenant[@]}" "$api/notifications/$job" |
+  jq -e --arg uid "$uid" '.UserID == $uid and .Status == "COMPLETED" and .TotalCount == 0 and has("Payload") and .Payload == null' >/dev/null
+curl -fsS "${tenant[@]}" "$api/notifications/$job/receipts" | jq -e '.items == [] and .has_more == false' >/dev/null
+curl -fsS "${tenant[@]}" --json "$create" "$api/users" |
+  jq -e --arg uid "$uid" '.kind == "identified" and (.uid | type == "string" and length > 0) and .uid != $uid' >/dev/null
+curl -fsS "${other[@]}" --json "$create" "$api/users" | jq -e --arg uid "$other_uid" '.uid == $uid' >/dev/null
+echo "Verified tenant-scoped users, installation ownership, topics, account deletion, and retained notification history."

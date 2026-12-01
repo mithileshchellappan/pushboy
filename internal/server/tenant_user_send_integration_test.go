@@ -178,6 +178,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		request(method, aUserPath, b.bearer, "", http.StatusNotFound, nil)
 		request(method, bUserPath, a.bearer, "", http.StatusNotFound, nil)
 		request(method, usersPath+"/invalid-uid", a.bearer, "", http.StatusNotFound, nil)
+		request(method, usersPath+"/"+uuid.NewString(), a.bearer, "", http.StatusNotFound, nil)
 		request(method, aUserPath, "", "", http.StatusUnauthorized, nil)
 	}
 	request(http.MethodGet, usersPath, "", "", http.StatusUnauthorized, nil)
@@ -280,7 +281,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		path := usersPath + "/" + user.UID.String()
 		request(http.MethodDelete, path, writeKey, "", http.StatusNoContent, nil)
 		request(http.MethodGet, path, readKey, "", http.StatusNotFound, nil)
-		request(http.MethodDelete, path, writeKey, "", http.StatusNotFound, nil)
+		request(http.MethodDelete, path, writeKey, "", http.StatusNoContent, nil)
 	}
 
 	var firstPage, secondPage listResponse[storage.TenantUser]
@@ -376,7 +377,6 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		t.Fatal("tenants with the same installation UUID share an owner or registration")
 	}
 	phonePath, tabletPath := devicePath(phoneID), devicePath(tabletID)
-	request(http.MethodDelete, aUserPath, writeKey, "", http.StatusConflict, nil)
 
 	identifyTablet := ownershipBody(aTablet.OwnershipVersion, a.uid)
 	request(http.MethodPost, tabletPath+"/identify", devicesKey, identifyTablet, http.StatusForbidden, nil)
@@ -635,9 +635,6 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		t.Fatalf("stale ownership replay changed the phone: before=%+v after=%+v", returned, refreshed)
 	}
 
-	request(http.MethodDelete, aUserPath, writeKey, "", http.StatusConflict, nil)
-	request(http.MethodGet, aUserPath, readKey, "", http.StatusOK, nil)
-
 	counts := make(map[string]int)
 	for len(calls) > 0 {
 		counts[<-calls]++
@@ -818,6 +815,56 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	router = New(store, jobs, nil, providers).setupRouter()
 	assertMixedReadiness("provider_disabled")
+
+	request(http.MethodPost, phonePath+"/identify", a.bearer, ownershipBody(returned.OwnershipVersion, secondAccount.uid), http.StatusOK, &moved)
+	pending := submit(a, `{"title":"erase this payload","data":{"account":"shared-customer"}}`, 1)
+	otherRegistration := getRegistration(b, phoneID)
+
+	for range 2 {
+		if res := request(http.MethodDelete, aUserPath, writeKey, "", http.StatusNoContent, nil); res.Body.Len() != 0 {
+			t.Fatalf("delete returned a response body: %s", res.Body)
+		}
+	}
+	request(http.MethodDelete, aUserPath, b.bearer, "", http.StatusNotFound, nil)
+	request(http.MethodGet, aUserPath, readKey, "", http.StatusNotFound, nil)
+	request(http.MethodGet, firstProperties, readKey, "", http.StatusNotFound, nil)
+	request(http.MethodPatch, firstProperties, writeKey, firstUpdate, http.StatusNotFound, nil)
+	request(http.MethodPost, userSendPath(a.uid.String()), a.bearer, validBody, http.StatusNotFound, nil)
+	request(http.MethodPut, devicePath(healthyID), devicesKey, `{}`, http.StatusGone, nil)
+	request(http.MethodGet, devicePath(healthyID)+"/push-registration", readKey, "", http.StatusGone, nil)
+	request(http.MethodPut, phonePath, devicesKey, `{}`, http.StatusOK, &refreshed)
+	if refreshed != moved || refreshed.UID != secondAccount.uid || getRegistration(a, phoneID) != confirmedPhone ||
+		getRegistration(b, phoneID) != otherRegistration {
+		t.Fatal("account deletion changed an installation or registration belonging to another user")
+	}
+	request(http.MethodPut, phonePath, b.bearer, `{}`, http.StatusOK, &refreshed)
+	if refreshed != bPhone {
+		t.Fatalf("account deletion changed the other tenant's installation: %+v", refreshed)
+	}
+
+	if status := diagnoseJob(aJob.ID, a.bearer); status.Payload != nil || status.SuccessCount != 1 || status.SkippedCount != 1 {
+		t.Fatalf("account deletion changed delivery history or retained its payload: %+v", status)
+	}
+	if status := diagnoseJob(pending.ID, a.bearer); status.Payload != nil || status.Status != model.NotificationJobStatusCompleted ||
+		status.TotalCount != 1 || status.SkippedCount != 1 || status.CompletedAt == "" {
+		t.Fatalf("account deletion did not redact and settle the pending job: %+v", status)
+	}
+	var redactedReceipts listResponse[storage.TenantJobReceipt]
+	request(http.MethodGet, jobPath(pending.ID)+"/receipts", a.bearer, "", http.StatusOK, &redactedReceipts)
+	if len(redactedReceipts.Items) != 1 {
+		t.Fatalf("unexpected receipt count after account deletion: %d", len(redactedReceipts.Items))
+	}
+	assertReceipt(redactedReceipts.Items[0], healthyID, healthyRegistration.ID, model.DeliveryStatusSkipped, model.TenantPushReasonRecipientStale)
+	if status := diagnoseJob(bJob.ID, b.bearer); status.Payload == nil || status.SuccessCount != 1 {
+		t.Fatalf("account deletion changed the other tenant's job: %+v", status)
+	}
+
+	var recreated, otherReplay storage.TenantUser
+	request(http.MethodPost, usersPath, writeKey, identifiedRequest, http.StatusCreated, &recreated)
+	request(http.MethodPost, usersPath, b.bearer, identifiedRequest, http.StatusCreated, &otherReplay)
+	if recreated.UID == uuid.Nil || recreated.UID == a.uid || recreated.Kind != "identified" || otherReplay.UID != b.uid {
+		t.Fatalf("account deletion did not release its own identity and creation request ID: new=%+v other=%+v", recreated, otherReplay)
+	}
 }
 
 func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.PostgresStore {
