@@ -19,20 +19,28 @@ type installationWireStore struct {
 	t                              *testing.T
 	calls                          int
 	source                         storage.TenantPushClaimSource
+	owner                          *uuid.UUID
 }
 
 func (s *installationWireStore) AuthenticateServerKey(_ context.Context, key string) (storage.ServerKeyAccess, error) {
-	return storage.ServerKeyAccess{TenantID: s.tenantID, Scopes: []string{key}}, nil
+	return storage.ServerKeyAccess{TenantID: s.tenantID, Scopes: strings.Split(key, ",")}, nil
 }
 
-func (s *installationWireStore) EnrollInstallation(_ context.Context, tenantID, deviceID uuid.UUID, obs storage.InstallationObservations) (storage.TenantInstallation, bool, error) {
+func (s *installationWireStore) EnrollInstallation(_ context.Context, tenantID, deviceID uuid.UUID, obs storage.InstallationObservations, owner *uuid.UUID) (storage.TenantInstallation, bool, error) {
 	s.t.Helper()
 	s.calls++
 	if tenantID != s.tenantID || deviceID != s.deviceID || obs.Location == nil ||
 		obs.Location.Latitude != 0 || obs.Location.Longitude != 0 || obs.Location.Source != "🌍" {
 		s.t.Fatalf("enrollment observations or scope did not match")
 	}
-	return storage.TenantInstallation{ID: deviceID, UID: uuid.New(), OwnershipVersion: 1}, true, nil
+	uid := uuid.New()
+	if (owner == nil) != (s.owner == nil) || owner != nil && *owner != *s.owner {
+		s.t.Fatalf("enrollment owner = %v, want %v", owner, s.owner)
+	}
+	if owner != nil {
+		uid = *owner
+	}
+	return storage.TenantInstallation{ID: deviceID, UID: uid, OwnershipVersion: 1}, true, nil
 }
 
 func (s *installationWireStore) RegisterPush(_ context.Context, tenantID, deviceID uuid.UUID, req storage.TenantPushRegistrationChange) (storage.TenantPushRegistration, error) {
@@ -100,6 +108,43 @@ func TestInstallationRequestValidation(t *testing.T) {
 			router.ServeHTTP(res, req)
 			if res.Code != tc.status || store.calls != tc.calls {
 				t.Fatalf("status = %d, calls = %d, want %d and %d: %s", res.Code, store.calls, tc.status, tc.calls, res.Body)
+			}
+		})
+	}
+}
+
+func TestInstallationEnrollmentOwnerScope(t *testing.T) {
+	owner := uuid.New()
+	store := &installationWireStore{tenantID: uuid.New(), deviceID: uuid.New(), owner: &owner}
+	router := New(store, nil, nil, nil).setupRouter()
+	path := "/v1/devices/" + store.deviceID.String()
+	body := fmt.Sprintf(`{"uid":%q,"location":{"latitude":0,"longitude":0,"source":"🌍","observedAt":"2026-11-27T08:00:00Z"}}`, owner)
+	for _, tc := range []struct {
+		name, scope, body string
+		status            int
+	}{
+		{"both scopes", "devices:write,users:write", body, 201},
+		{"device scope only", "devices:write", body, 403},
+		{"user scope only", "users:write", body, 403},
+		{"zero UID", "devices:write,users:write", strings.Replace(body, owner.String(), uuid.Nil.String(), 1), 400},
+		{"null UID", "devices:write,users:write", `{"uid":null}`, 400},
+		{"invalid UID", "devices:write,users:write", `{"uid":"not-a-uuid"}`, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store.t, store.calls = t, 0
+			req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+tc.scope)
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, req)
+			if res.Code != tc.status {
+				t.Fatalf("status = %d, want %d: %s", res.Code, tc.status, res.Body)
+			}
+			if tc.status == 201 {
+				if store.calls != 1 || !strings.Contains(res.Body.String(), fmt.Sprintf(`"uid":%q`, owner)) {
+					t.Fatalf("calls = %d, response = %s, want owner %s", store.calls, res.Body, owner)
+				}
+			} else if store.calls != 0 {
+				t.Fatalf("unauthorized or invalid request reached the store")
 			}
 		})
 	}

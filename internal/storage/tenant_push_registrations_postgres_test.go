@@ -32,7 +32,7 @@ func pushRegistrationTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 func enrollPushRegistrationTestDevice(t *testing.T, store *PostgresStore, tenant uuid.UUID) TenantInstallation {
 	t.Helper()
 	os := "test-os"
-	device, _, err := store.EnrollInstallation(t.Context(), tenant, uuid.New(), InstallationObservations{OS: &os})
+	device, _, err := store.EnrollInstallation(t.Context(), tenant, uuid.New(), InstallationObservations{OS: &os}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

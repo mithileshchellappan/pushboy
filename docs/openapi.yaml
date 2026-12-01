@@ -576,8 +576,15 @@ paths:
       summary: Enroll an installation or refresh its observations
       description: |
         Requires devices:write on a trusted backend key. Generate a random UUID per
-        installation and reuse it on refresh. First enrollment creates an anonymous
-        Pushboy user. An empty object returns the current owner and records a heartbeat.
+        installation and reuse it on refresh. By default, first enrollment creates an
+        anonymous Pushboy user. To enroll directly under an existing identified tenant
+        user, verify the account in your backend and supply its Pushboy UID with both
+        devices:write and users:write. Supplying the current identified owner's UID on
+        refresh updates observations. A different active identified owner returns 409.
+        Unknown, deleted, anonymous and other-tenant owner UIDs return 404. If deleting
+        the owner retired the installation, a retry with that UID returns 404. A retry
+        that omits the UID returns 410.
+        An empty object returns the current owner and records a heartbeat.
         Omitted observations are preserved. Location is updated only by a newer observation.
       security: [{TenantKey: []}]
       requestBody:
@@ -588,6 +595,7 @@ paths:
               type: object
               additionalProperties: false
               properties:
+                uid: {$ref: "#/components/schemas/NonzeroUUID"}
                 os: {type: string, minLength: 1, maxLength: 64}
                 osVersion: {type: string, minLength: 1, maxLength: 64}
                 appVersion: {type: string, minLength: 1, maxLength: 64}
@@ -606,7 +614,7 @@ paths:
       responses:
         "200": {$ref: "#/components/responses/InstallationOwner"}
         "201":
-          description: A new installation and its anonymous user.
+          description: A new installation and its owner.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Installation"}
@@ -614,6 +622,7 @@ paths:
         "401": {$ref: "#/components/responses/TextError"}
         "403": {$ref: "#/components/responses/TextError"}
         "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
         "410": {$ref: "#/components/responses/TextError"}
         "500": {$ref: "#/components/responses/TextError"}
         "503": {$ref: "#/components/responses/TextError"}
