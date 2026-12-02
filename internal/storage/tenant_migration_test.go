@@ -603,15 +603,9 @@ func TestPostgresPushRegistrationInvalidationMigration(t *testing.T) {
 	if err := m.Steps(1); err != nil {
 		t.Fatalf("reapply migration 29: %v", err)
 	}
-	confirmed, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
-		OperationID: uuid.New(), ProviderConfigID: provider, Token: endpoint,
-		ExpectedRegistrationID: &registrationID, ExpectedRegistrationVersion: 1,
-	})
-	if err != nil || !confirmed.Valid || confirmed.ID != registrationID {
-		t.Fatalf("reconfirm historical registration: %+v, %v", confirmed, err)
-	}
-	if err := store.InvalidateTenantUserPushRegistration(ctx, tenant, device.UID, registrationID,
-		device.OwnershipVersion, confirmed.RegistrationVersion); err != nil {
+	if _, err := db.ExecContext(ctx, `
+		UPDATE tokens SET invalidated_at = statement_timestamp(), invalidation_reason = 'backend_request'
+		WHERE tenant_id = $1 AND registration_id = $2`, tenant, registrationID); err != nil {
 		t.Fatal(err)
 	}
 	var migrationErr database.Error

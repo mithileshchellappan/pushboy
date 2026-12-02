@@ -293,6 +293,8 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 		registration.ID = current.ID
 		err = tx.QueryRowContext(ctx, `
 			UPDATE tokens SET registration_version = $3, registration_operation_id = $4, is_deleted = false,
+			    registration_activation_version = CASE WHEN is_deleted THEN $3
+			        ELSE COALESCE(registration_activation_version, registration_version) END,
 			    registration_confirmed_at = clock_timestamp(), invalidated_at = NULL, invalidation_reason = NULL
 			WHERE tenant_id = $1 AND registration_id = $2
 			RETURNING registration_confirmed_at

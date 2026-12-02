@@ -45,7 +45,7 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 		return fmt.Errorf("read claimed tenant push receipt: %w", err)
 	}
 
-	if receipt.InvalidateRegistration && reason == model.TenantPushReasonInvalidRegistration {
+	if receipt.InvalidateRegistration && reason == model.TenantPushReasonInvalidRegistration && receipt.AdmittedRegistrationVersion > 0 {
 		current, err := readTenantPushRecipient(ctx, tx, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, true)
 		if err != nil && !errors.Is(err, ErrTenantPushRecipientStale) {
 			return err
@@ -54,9 +54,9 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tokens SET is_deleted = TRUE, invalidated_at = clock_timestamp(), invalidation_reason = 'provider_invalid_token'
 				WHERE tenant_id = $1 AND id = $2 AND provider_config_id = $3
-				  AND superseded_at IS NULL AND NOT is_deleted
-				  AND ($4::timestamptz IS NULL OR registration_confirmed_at <= $4)`,
-				receipt.TenantID, tokenID, current.ProviderRef.RouteID, optionalTime(receipt.TokenInvalidSince)); err != nil {
+				  AND superseded_at IS NULL AND NOT is_deleted AND registration_version = $4
+				  AND ($5::timestamptz IS NULL OR registration_confirmed_at <= $5)`,
+				receipt.TenantID, tokenID, current.ProviderRef.RouteID, receipt.AdmittedRegistrationVersion, optionalTime(receipt.TokenInvalidSince)); err != nil {
 				return fmt.Errorf("invalidate tenant push registration: %w", err)
 			}
 		}

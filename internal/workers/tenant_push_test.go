@@ -20,15 +20,16 @@ import (
 )
 
 type fakeTenantPushStore struct {
-	attempt     storage.TenantPushAttempt
-	claim       uuid.UUID
-	claimCalls  int
-	writeCalls  int
-	written     model.DeliveryReceipt
-	claimError  error
-	writeError  error
-	checkErrors []error
-	checkCalls  int
+	attempt         storage.TenantPushAttempt
+	claim           uuid.UUID
+	claimCalls      int
+	writeCalls      int
+	written         model.DeliveryReceipt
+	claimError      error
+	writeError      error
+	checkErrors     []error
+	checkCalls      int
+	admittedVersion int64
 }
 
 func (s *fakeTenantPushStore) ClaimTenantPushRecipient(_ context.Context, _ uuid.UUID, _, _ string, claimID uuid.UUID) (storage.TenantPushAttempt, error) {
@@ -53,7 +54,11 @@ func (s *fakeTenantPushStore) CheckTenantPushRecipient(_ context.Context, _ uuid
 	if claimID != s.claim {
 		return storage.TenantPushAttempt{}, storage.ErrTenantPushRecipientStale
 	}
-	return s.attempt, nil
+	current := s.attempt
+	if s.admittedVersion > 0 {
+		current.RegistrationVersion = s.admittedVersion
+	}
+	return current, nil
 }
 
 func (s *fakeTenantPushStore) ApplyPushOutcomeBatch(_ context.Context, receipts []model.DeliveryReceipt) error {
@@ -161,6 +166,27 @@ func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 				t.Fatalf("receipt = %+v, want %q %q", receipt, tt.status, tt.reason)
 			}
 		})
+	}
+}
+
+func TestDispatchTenantPushInvalidationUsesAdmissionVersion(t *testing.T) {
+	task, store := newTenantPushWorkerFixture()
+	store.attempt.RegistrationVersion = 2
+	store.admittedVersion = 3
+	routes := &fakeTenantPushRoutes{err: model.ErrProviderInvalidToken}
+	outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
+		t.Fatal(err)
+	}
+	delivery, err := outcomes.Receive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt := delivery.Get().Receipt; routes.calls != 1 || !receipt.InvalidateRegistration ||
+		receipt.AdmittedRegistrationVersion != store.admittedVersion {
+		t.Fatalf("provider rejection for the reconfirmed registration = %+v, %d sends", receipt, routes.calls)
 	}
 }
 
