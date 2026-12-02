@@ -244,7 +244,7 @@ func legacyBackfillText(value string) bool {
 }
 
 func lockLegacyRegistrationBackfillRows(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID) error {
-	var missingUser, missingRoute bool
+	var missingLine sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `
 		WITH requested AS (SELECT DISTINCT user_uid FROM pg_temp.legacy_registration_manifest),
 		     locked AS (
@@ -252,12 +252,13 @@ func lockLegacyRegistrationBackfillRows(ctx context.Context, tx *sql.Tx, tenantI
 			 WHERE u.tenant_id = $1 AND u.kind = 'identified' AND u.deleted_at IS NULL
 			 ORDER BY u.uid FOR NO KEY UPDATE OF u
 		     )
-		SELECT (SELECT count(*) FROM locked) <> (SELECT count(*) FROM requested)
-	`, tenantID).Scan(&missingUser); err != nil {
+		SELECT min(m.record_line) FROM pg_temp.legacy_registration_manifest m
+		WHERE NOT EXISTS (SELECT 1 FROM locked l WHERE l.uid = m.user_uid)
+	`, tenantID).Scan(&missingLine); err != nil {
 		return legacyRegistrationBackfillError("lock destination users", err)
 	}
-	if missingUser {
-		return errors.New("legacy registration backfill destination must be an existing identified user in this tenant")
+	if missingLine.Valid {
+		return fmt.Errorf("legacy registration backfill line %d: destination must be an existing identified user in this tenant", missingLine.Int64)
 	}
 
 	if err := tx.QueryRowContext(ctx, `
@@ -266,36 +267,37 @@ func lockLegacyRegistrationBackfillRows(ctx context.Context, tx *sql.Tx, tenantI
 			 SELECT p.id FROM provider_configs p JOIN requested r ON p.id = r.provider_config_id
 			 WHERE p.tenant_id = $1 ORDER BY p.id FOR SHARE OF p
 		     )
-		SELECT (SELECT count(*) FROM locked) <> (SELECT count(*) FROM requested)
-	`, tenantID).Scan(&missingRoute); err != nil {
+		SELECT min(m.record_line) FROM pg_temp.legacy_registration_manifest m
+		WHERE NOT EXISTS (SELECT 1 FROM locked l WHERE l.id = m.provider_config_id)
+	`, tenantID).Scan(&missingLine); err != nil {
 		return legacyRegistrationBackfillError("lock destination provider routes", err)
 	}
-	if missingRoute {
-		return errors.New("legacy registration backfill provider route is missing in this tenant")
+	if missingLine.Valid {
+		return fmt.Errorf("legacy registration backfill line %d: provider route is missing in this tenant", missingLine.Int64)
 	}
 
-	for _, source := range []struct{ lane, query string }{
-		{"push", `
-			SELECT t.id FROM pg_temp.legacy_registration_manifest m
-			JOIN tokens t ON t.id = m.legacy_registration_id
-			WHERE m.lane = 'push' ORDER BY t.id FOR UPDATE OF t
-		`},
-		{"live_activity", `
-			SELECT t.id FROM pg_temp.legacy_registration_manifest m
-			JOIN live_activity_tokens t ON t.id = m.legacy_registration_id
-			WHERE m.lane = 'live_activity' ORDER BY t.id FOR UPDATE OF t
-		`},
+	var firstMissingSource sql.NullInt64
+	for _, source := range []struct{ lane, table string }{
+		{"push", "tokens"},
+		{"live_activity", "live_activity_tokens"},
 	} {
-		var locked, requested int64
 		if err := tx.QueryRowContext(ctx, `
-			WITH locked AS (`+source.query+`)
-			SELECT count(*), (SELECT count(*) FROM pg_temp.legacy_registration_manifest WHERE lane = $1) FROM locked
-		`, source.lane).Scan(&locked, &requested); err != nil {
+			WITH locked AS (
+			    SELECT m.record_line FROM pg_temp.legacy_registration_manifest m
+			    JOIN `+source.table+` t ON t.id = m.legacy_registration_id
+			    WHERE m.lane = $1 ORDER BY t.id FOR UPDATE OF t
+			)
+			SELECT min(m.record_line) FROM pg_temp.legacy_registration_manifest m
+			WHERE m.lane = $1 AND NOT EXISTS (SELECT 1 FROM locked l WHERE l.record_line = m.record_line)
+		`, source.lane).Scan(&missingLine); err != nil {
 			return legacyRegistrationBackfillError("lock source registrations", err)
 		}
-		if locked != requested {
-			return errors.New("legacy registration backfill source registration is missing")
+		if missingLine.Valid && (!firstMissingSource.Valid || missingLine.Int64 < firstMissingSource.Int64) {
+			firstMissingSource = missingLine
 		}
+	}
+	if firstMissingSource.Valid {
+		return fmt.Errorf("legacy registration backfill line %d: source registration is missing", firstMissingSource.Int64)
 	}
 	return nil
 }

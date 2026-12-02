@@ -242,7 +242,7 @@ func TestPostgresLegacyBackfillRejectsBatchAtomically(t *testing.T) {
 	push := func(id, legacyUser string, owner, route uuid.UUID) string {
 		return legacyBackfillRow("push", id, legacyUser, owner, route)
 	}
-	reject := func(t *testing.T, records ...string) {
+	reject := func(t *testing.T, records ...string) string {
 		t.Helper()
 		before := legacyBackfillSnapshot(t, store, true)
 		_, _, err := BackfillLegacyRegistrations(t.Context(), store.db, tenant, legacyBackfillInput(records...))
@@ -257,19 +257,17 @@ func TestPostgresLegacyBackfillRejectsBatchAtomically(t *testing.T) {
 		if legacyBackfillSnapshot(t, store, true) != before {
 			t.Fatal("invalid batch partially committed")
 		}
+		return err.Error()
 	}
 	for _, tc := range []struct {
 		name, invalid string
 	}{
 		{"duplicate source", valid},
 		{"wrong historical owner", push("normal", "different:owner", owner, apns)},
-		{"foreign owner", push("normal", "old:owner", foreignOwner, apns)},
 		{"deleted owner", push("normal", "old:owner", deletedOwner.UID, apns)},
 		{"anonymous installation owner", push("normal", "old:owner", anonymousInstallation.UID, apns)},
-		{"foreign route", push("normal", "old:owner", owner, foreignAPNS)},
 		{"route platform mismatch", push("normal", "old:owner", owner, fcm)},
 		{"native endpoint conflict", push("normal", "old:owner", owner, otherAPNS)},
-		{"missing source", push("missing-normal", "old:owner", owner, apns)},
 		{"wrapped user UUID", fmt.Sprintf("push,normal,old:owner,x%sy,%s", owner, apns)},
 		{"wrapped provider UUID", fmt.Sprintf("push,normal,old:owner,%s,x%sy", owner, apns)},
 		{"normalized source line break", push("\"line\r\nsource\"", "old:owner", owner, apns)},
@@ -278,6 +276,23 @@ func TestPostgresLegacyBackfillRejectsBatchAtomically(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reject(t, valid, tc.invalid)
+		})
+	}
+	for _, tc := range []struct {
+		name, firstBad, secondBad, reason string
+	}{
+		{"foreign owner", push("normal", "old:owner", foreignOwner, apns),
+			push("dead-normal", "old:owner", uuid.New(), apns), "destination must be an existing identified user in this tenant"},
+		{"foreign route", push("normal", "old:owner", owner, foreignAPNS),
+			push("dead-normal", "old:owner", owner, uuid.New()), "provider route is missing in this tenant"},
+		{"missing source across lanes", legacyBackfillRow("live_activity", "missing-la", "old:owner", owner, fcm),
+			push("missing-normal", "old:owner", owner, apns), "source registration is missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := reject(t, valid, tc.firstBad, tc.secondBad)
+			if want := "legacy registration backfill line 2: " + tc.reason; got != want {
+				t.Fatalf("diagnostic = %q, want %q", got, want)
+			}
 		})
 	}
 	if mapped, replay, err := BackfillLegacyRegistrations(ctx, store.db, tenant,
