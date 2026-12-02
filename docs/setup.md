@@ -185,6 +185,10 @@ Confirm preserved topic jobs and validated checks both report true and the recei
 
 Stop older Live Activity writers before applying migration 34. This migration scopes legacy token uniqueness separately so the same provider token can exist in a tenant registration. Rolling back is supported while tenant Live Activity registrations and settings are empty. If a rollback is refused, keep Pushboy stopped and inspect the intended database schema and the constraints in [migration 34](../db/migrations/postgres/000034_add_tenant_live_activity_registrations.up.sql). Resume the schema 34 release after verifying the transaction preserved its schema and data and restoring the migration marker to clean 34.
 
+### Migration 35 rollback
+
+Migration 35 adds private Live Activity instances and dispatch receipts while preserving legacy activities, public channels, and normal notification receipts. The 35 → 34 downgrade refuses to run while any private job history exists (SQLSTATE `55000`). A refused downgrade can leave a dirty version 34 marker with schema 35 intact. Keep Pushboy stopped and inspect the intended database and schema. Confirm the schema matches [migration 35](../db/migrations/postgres/000035_add_private_live_activity_instances.up.sql) and the private job, instance, and receipt data are intact before running `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 35` from the schema 35 release. Verify the marker is clean 35 and `./pushboy migrate` succeeds before restarting. If you cannot establish the schema and data state, restore a verified backup before restarting.
+
 ## Tenant bootstrap
 
 Set `DATABASE_URL` to the intended PostgreSQL database before creating the app and its first key.
