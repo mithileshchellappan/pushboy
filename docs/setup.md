@@ -140,9 +140,19 @@ The migration runs offline. It preserves unassigned legacy jobs, activities, dis
 
 On the restored copy, compare token counts, invalidation state, and topic memberships in each delivery lane. Use a test provider and an active mapped legacy registration subscribed to a topic. For both a user send and a topic publish, require a `SUCCESS` receipt for that `RegistrationID` from `GET /v1/notifications/{jobID}/receipts`. A job can reach `COMPLETED` with zero recipients or a `SKIPPED` receipt. Check that the same account can claim its old endpoint on a new installation and another tenant cannot. Production cutover stays blocked until these checks pass. [Issue #52](https://github.com/mithileshchellappan/pushboy/issues/52)
 
-After cutover, re-create only approved jobs still `SCHEDULED` at shutdown with no legacy receipts. Verify the owning tenant, mapped user or topic, and eligible recipients. Submit the payload to `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` with a top-level `scheduled_at` in RFC 3339 format. If the time has passed, re-evaluate the send and choose a future time. Record the returned `job_id` against the legacy ID and verify its target, time, and `SCHEDULED` status with `GET /v1/notifications/{jobID}`. If the POST response is lost, check for the new job before retrying to avoid duplicate sends.
+After cutover, re-create only approved jobs still `SCHEDULED` at shutdown with no legacy receipts. Verify the owning tenant, mapped user or topic, and eligible recipients. Submit the payload to `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` with a top-level `scheduled_at` in RFC 3339 format. If the time has passed, re-evaluate the send and choose a future time. Record the returned `job_id` against the legacy ID and verify its target, time, and `SCHEDULED` status with `GET /v1/notifications/{jobID}`.
 
-Migration 26 is forward-only. To roll back, stop Pushboy and restore the pre-upgrade backup. Restoring discards later writes. Reconcile sends made since the backup before restarting the old scheduler so it does not send them again. Keep the provider encryption keys referenced by your backups.
+If the POST response is lost, query the upgraded primary through a read-only connection for a matching job. For a topic publish, set the following `psql` variables to the tenant, mapped topic, submitted schedule, and time window of the attempt.
+
+```sql
+SELECT id, status FROM publish_jobs
+WHERE tenant_id = :'tenant_id' AND tenant_topic_id = :'topic_id'
+  AND scheduled_at = :'scheduled_at' AND created_at BETWEEN :'attempt_start' AND :'attempt_end';
+```
+
+For a user send, use `user_uid = :'uid'` in place of the topic predicate. Verify the candidate's payload and target through the tenant API. Keep the replacement on hold while the original request's outcome is uncertain. A second POST creates another job.
+
+Migration 26 is forward-only. To roll back, stop Pushboy and back up the upgraded database, including replacement jobs and their receipts, before restoring the pre-upgrade backup. Use the saved job-ID mapping and delivery outcomes to reconcile restored schedules. Keep the old scheduler stopped while a restored job could repeat a send. Retain the provider encryption keys referenced by both backups.
 
 Migration 30 combines both legacy subscription tables in `user_topic_subscriptions`. Stop older binaries before upgrading. Each lane keeps its original ID and subscription time. Historical memberships stay unassigned to a tenant. The downgrade can reconstruct the old tables while all memberships are unassigned. While tenant memberships exist, use the pre-upgrade backup to return to the older release.
 
