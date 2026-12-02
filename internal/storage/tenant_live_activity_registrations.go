@@ -152,14 +152,14 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 			return registration, fmt.Errorf("read live activity provider: %w", err)
 		}
 		if registration.Provider == model.APNS {
+			if change.Role != model.LiveActivityTokenTypeStart {
+				return registration, ErrInvalidTenantResource
+			}
 			if _, err := hex.DecodeString(token); err != nil {
 				return registration, ErrInvalidTenantResource
 			}
 			token = strings.ToLower(token)
-		}
-		if (registration.Provider == model.FCM && change.Role != model.LiveActivityTokenTypeUpdate) ||
-			(source != nil && registration.Provider == model.APNS && change.Role == model.LiveActivityTokenTypeUpdate) ||
-			(change.SupportsBroadcastChannels && (registration.Provider != model.APNS || change.Role != model.LiveActivityTokenTypeStart)) {
+		} else if registration.Provider != model.FCM || change.Role != model.LiveActivityTokenTypeUpdate || change.SupportsBroadcastChannels {
 			return registration, ErrInvalidTenantResource
 		}
 	}
@@ -195,6 +195,9 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 		&current.RegistrationVersion, &current.Valid, &current.SupportsBroadcastChannels, &current.ConfirmedAt, &invalidatedAt, &currentToken)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return registration, fmt.Errorf("read current live activity registration: %w", err)
+	}
+	if current.Provider == model.APNS && current.Role == model.LiveActivityTokenTypeUpdate {
+		return registration, ErrInvalidTenantResource
 	}
 	if replay {
 		if errors.Is(err, sql.ErrNoRows) {

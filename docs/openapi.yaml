@@ -838,8 +838,9 @@ paths:
       description: |
         Requires devices:write. Use an existing installation, its current ownership version,
         and a provider configuration from the same tenant. Use role update for FCM and start
-        or update for APNs. An installation has one current FCM endpoint across all of its
-        provider routes. Each new endpoint starts at version 1. Confirmation keeps its ID.
+        for APNs. APNs per-activity updates require a binding to a reserved activity
+        instance. An installation has one current FCM endpoint across all of its provider
+        routes. Each new endpoint starts at version 1. Confirmation keeps its ID.
         Rotation keeps the provider kind and role, creates a new ID and preserves the old
         row. Rotation within the same route moves explicit start settings to the replacement.
         Changing the route or disabling the endpoint clears settings that selected it.
@@ -1836,7 +1837,10 @@ components:
         expectedRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
         expectedRegistrationVersion: {type: integer, format: int64, minimum: 0}
         providerConfigId: {$ref: "#/components/schemas/NonzeroUUID"}
-        role: {type: string, enum: [start, update]}
+        role:
+          type: string
+          enum: [start, update]
+          description: Use start for APNs push-to-start or update for FCM.
         supportsBroadcastChannels:
           type: boolean
           default: false

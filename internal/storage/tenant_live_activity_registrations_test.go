@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"crypto/sha256"
 	"errors"
 	"testing"
 
@@ -94,13 +95,57 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatalf("normalized APNs endpoint did not replay: %+v, %v", replay, err)
 	}
 	apnsChange.OperationID, apnsChange.Role, apnsChange.SupportsBroadcastChannels = uuid.New(), model.LiveActivityTokenTypeUpdate, false
-	update, err := store.UpdateLiveActivityRegistration(ctx, tenant, device.ID, apnsChange)
-	if err != nil || update.ID == start.ID || update.Role != model.LiveActivityTokenTypeUpdate {
-		t.Fatalf("APNs update registration: %+v, %v", update, err)
+	if _, err := store.UpdateLiveActivityRegistration(ctx, tenant, device.ID, apnsChange); !errors.Is(err, ErrInvalidTenantResource) {
+		t.Fatalf("registered an APNs per-activity endpoint without an instance: %v", err)
+	}
+
+	updateID, updateOperation := uuid.New(), uuid.New()
+	digest := sha256.Sum256([]byte("aabb"))
+	if _, err := db.ExecContext(ctx, `
+		WITH operation AS (
+			INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+			VALUES ($1, $2, $3, $6) RETURNING tenant_id, device_id, operation_id
+		)
+		INSERT INTO live_activity_tokens (id, tenant_id, device_id, provider_config_id, platform, token_type,
+		    token, token_fingerprint, registration_version, registration_operation_id, created_at, last_seen_at)
+		SELECT $4, tenant_id, device_id, $5, 'apns', 'update', 'aabb', $6, 1, operation_id, now(), now()
+		FROM operation
+	`, tenant, device.ID, updateOperation, updateID.String(), apns, digest[:]); err != nil {
+		t.Fatal(err)
+	}
+	disableUpdate, rotateUpdate := uuid.New(), uuid.New()
+	for _, change := range []TenantLiveActivityRegistrationChange{
+		{
+			TenantPushRegistrationChange: TenantPushRegistrationChange{
+				OperationID: disableUpdate, ExpectedRegistrationID: &updateID, ExpectedRegistrationVersion: 1,
+			},
+			ExpectedOwnershipVersion: device.OwnershipVersion, Disable: true,
+		},
+		{
+			TenantPushRegistrationChange: TenantPushRegistrationChange{
+				OperationID: rotateUpdate, ExpectedRegistrationID: &updateID, ExpectedRegistrationVersion: 1,
+				ProviderConfigID: apns, Token: "bbcc",
+			},
+			ExpectedOwnershipVersion: device.OwnershipVersion, Role: model.LiveActivityTokenTypeStart,
+		},
+	} {
+		if _, err := store.UpdateLiveActivityRegistration(ctx, tenant, device.ID, change); !errors.Is(err, ErrInvalidTenantResource) {
+			t.Fatalf("generic registration wrote to an APNs per-activity endpoint: %v", err)
+		}
+	}
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM live_activity_tokens WHERE tenant_id = $1 AND device_id = $2
+		    AND platform = 'apns' AND token_type = 'update') = 1
+		AND EXISTS (SELECT 1 FROM live_activity_tokens WHERE id = $3 AND registration_version = 1 AND token = 'aabb'
+		    AND invalidated_at IS NULL AND superseded_at IS NULL)
+		AND NOT EXISTS (SELECT 1 FROM tenant_push_registration_operations WHERE tenant_id = $1 AND device_id = $2
+		    AND operation_id IN ($4, $5, $6))
+	`, tenant, device.ID, updateID.String(), apnsChange.OperationID, disableUpdate, rotateUpdate).Scan(&preserved); err != nil || !preserved {
+		t.Fatalf("rejected mutations changed APNs per-activity registration state: %t, %v", preserved, err)
 	}
 	setting := TenantLiveActivitySettingChange{
 		OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
-		AutoStartEnabled: true, SelectedStartRegistrationID: &update.ID,
+		AutoStartEnabled: true, SelectedStartRegistrationID: &updateID,
 	}
 	if _, err := store.UpdateLiveActivitySetting(ctx, tenant, device.ID, "Event", setting); !errors.Is(err, ErrInvalidTenantResource) {
 		t.Fatalf("APNs update registration selected for starts: %v", err)
@@ -153,7 +198,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatalf("source setting was not cleared: %+v, %v", sourceSetting, err)
 	}
 	if _, err := store.ClaimLiveActivityRegistration(ctx, tenant, other.ID, apnsChange, TenantPushClaimSource{
-		RegistrationID: update.ID, RegistrationVersion: update.RegistrationVersion, OwnershipVersion: device.OwnershipVersion,
+		RegistrationID: updateID, RegistrationVersion: 1, OwnershipVersion: device.OwnershipVersion,
 	}); !errors.Is(err, ErrInvalidTenantResource) {
 		t.Fatalf("claimed an APNs per-activity update endpoint: %v", err)
 	}
@@ -203,7 +248,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		    AND invalidated_at IS NOT NULL AND superseded_at IS NOT NULL) = 2
 		AND NOT EXISTS (SELECT 1 FROM device_live_activity_settings WHERE tenant_id = $1 AND device_id = $2)
 		AND NOT EXISTS (SELECT 1 FROM tenant_push_registration_operations WHERE tenant_id = $1 AND device_id = $2)
-	`, tenant, device.ID, start.ID.String(), update.ID.String()).Scan(&preserved); err != nil || !preserved {
+	`, tenant, device.ID, start.ID.String(), updateID.String()).Scan(&preserved); err != nil || !preserved {
 		t.Fatalf("deleted account's raw tokens and settings erased, historical rows preserved: %t, %v", preserved, err)
 	}
 

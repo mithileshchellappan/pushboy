@@ -372,7 +372,7 @@ Use the same provider route and token as the PUT. If the target has a registrati
 
 ### Live Activity registrations
 
-On the trusted backend, register the endpoint issued to an enrolled installation. Set `PUSHBOY_LA_ROLE` to `start` for an APNs push-to-start token or `update` for an APNs per-activity token or an FCM registration token. Use the application's provider configuration, the installation's current ownership version, a fresh operation ID, and a key with `devices:write`.
+On the trusted backend, register the endpoint issued to an enrolled installation. Set `PUSHBOY_LA_ROLE` to `start` for an APNs push-to-start token or `update` for an FCM registration token. APNs per-activity update tokens require a binding to a reserved activity instance. Use the application's provider configuration, the installation's current ownership version, a fresh operation ID, and a key with `devices:write`.
 
 ```bash
 la_registration=$(jq -n --arg operationId "$PUSHBOY_OPERATION_ID" \

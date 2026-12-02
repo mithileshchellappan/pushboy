@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -122,6 +124,28 @@ func TestTenantLiveActivityRegistrationHTTP(t *testing.T) {
 		return fmt.Sprintf(`{"operationId":%q,"expectedOwnershipVersion":%d,"expectedRegistrationVersion":0,"providerConfigId":%q,"role":%q,"token":%q}`,
 			uuid.New(), device.OwnershipVersion, route, role, token)
 	}
+	signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedKey, err := x509.MarshalECPrivateKey(signingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apnsCredentials, err := json.Marshal(storage.APNsCredentials{
+		KeyID: "AAAAAAAAAA", TeamID: "BBBBBBBBBB",
+		PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: encodedKey})),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apns, err := providers.Create(ctx, actor.TenantID, storage.TenantProviderNamespace{
+		Provider: "apns", Environment: "sandbox", ApplicationID: "com.example.fixture",
+	}, true, apnsCredentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request("PUT", registrations, key, registerBody(apns.ID, "update", "deadbeef"), 400, nil)
 	start := registerBody(routeID, "update", firstToken)
 	request("GET", registrations, "", "", 401, nil)
 	request("GET", firstType, foreignKey, "", 404, nil)

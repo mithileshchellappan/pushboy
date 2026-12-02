@@ -8,7 +8,6 @@ import (
 	"math"
 
 	"github.com/google/uuid"
-	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 type LiveActivityEndpointBoundError struct {
@@ -43,7 +42,7 @@ func checkLAEndpointBinding(ctx context.Context, tx *sql.Tx, tenantID, deviceID 
 	if err != nil {
 		return fmt.Errorf("check live activity endpoint binding: %w", err)
 	}
-	if claimable && (registration.Provider == model.FCM || registration.Role == model.LiveActivityTokenTypeStart) {
+	if claimable {
 		return &LiveActivityEndpointBoundError{Source: source}
 	}
 	return ErrLiveActivityRegistrationConflict
