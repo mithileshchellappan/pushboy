@@ -97,10 +97,11 @@ Back up PostgreSQL and retain the matching pre-upgrade release. Rehearse the mig
 
 ### Before stopping the pre-tenant release
 
-On v0.1.0, pause new sends and Live Activity requests. Run this inventory while the old workers drain queued work.
+On v0.1.0, pause new sends and Live Activity requests. Run this inventory while the old workers drain queued work. Connect `psql` to the old database and set `migration_schema` to the schema used by Pushboy, for example `-v migration_schema=public`.
 
 ```sql
 BEGIN READ ONLY;
+SET LOCAL search_path TO :"migration_schema";
 SELECT id, user_id, topic_id, status, scheduled_at
 FROM publish_jobs
 WHERE status IN ('SCHEDULED', 'QUEUED', 'IN_PROGRESS', 'DISPATCHED')
@@ -142,15 +143,15 @@ On the restored copy, compare token counts, invalidation state, and topic member
 
 After cutover, re-create only approved jobs still `SCHEDULED` at shutdown with no legacy receipts. Verify the owning tenant, mapped user or topic, and eligible recipients. Submit the payload to `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` with a top-level `scheduled_at` in RFC 3339 format. If the time has passed, re-evaluate the send and choose a future time. Record the returned `job_id` against the legacy ID and verify its target, time, and `SCHEDULED` status with `GET /v1/notifications/{jobID}`.
 
-If the POST response is lost, query the upgraded primary through a read-only connection for a matching job. For a topic publish, set the following `psql` variables to the tenant, mapped topic, submitted schedule, and time window of the attempt.
+If the POST response is lost, query the upgraded primary through a read-only connection for a matching job. Set `migration_schema` to the upgraded Pushboy schema. For a topic publish, supply the tenant, mapped topic, submitted schedule, and attempt window as `psql` variables.
 
 ```sql
-SELECT id, status FROM publish_jobs
+SELECT id, status FROM :"migration_schema".publish_jobs
 WHERE tenant_id = :'tenant_id' AND tenant_topic_id = :'topic_id'
   AND scheduled_at = :'scheduled_at' AND created_at BETWEEN :'attempt_start' AND :'attempt_end';
 ```
 
-For a user send, use `user_uid = :'uid'` in place of the topic predicate. Verify the candidate's payload and target through the tenant API. Keep the replacement on hold while the original request's outcome is uncertain. A second POST creates another job.
+For a user send, use `user_uid = :'uid'` in place of the topic predicate. If one candidate can be verified against the request, confirm its payload and target through the tenant API and record its ID against the legacy job ID. Keep the replacement on hold while the original request's outcome is uncertain. A second POST creates another job.
 
 Migration 26 is forward-only. To roll back, stop Pushboy and back up the upgraded database, including replacement jobs and their receipts, before restoring the pre-upgrade backup. Use the saved job-ID mapping and delivery outcomes to reconcile restored schedules. Keep the old scheduler stopped while a restored job could repeat a send. Retain the provider encryption keys referenced by both backups.
 
