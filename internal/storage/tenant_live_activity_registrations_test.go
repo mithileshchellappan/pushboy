@@ -230,14 +230,8 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatalf("cross-route rotation preserved prior consent: %+v, %v", afterRotation, err)
 	}
 
-	var migrationErr database.Error
-	var pgErr *pq.Error
-	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
-		t.Fatalf("populated rollback must refuse: %v", err)
-	}
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM live_activity_tokens WHERE tenant_id = $1)`,
-		tenant).Scan(&preserved); err != nil || !preserved {
-		t.Fatalf("registration preserved after refused rollback: %t, %v", preserved, err)
+	if err := m.Migrate(35); err != nil {
+		t.Fatalf("migrate to the current deletion schema: %v", err)
 	}
 	if err := store.DeleteTenantUser(ctx, tenant, device.UID); err != nil {
 		t.Fatalf("delete user with LA settings and endpoints: %v", err)
@@ -252,4 +246,16 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatalf("deleted account's raw tokens and settings erased, historical rows preserved: %t, %v", preserved, err)
 	}
 
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("restore registration-only schema: %v", err)
+	}
+	var migrationErr database.Error
+	var pgErr *pq.Error
+	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
+		t.Fatalf("populated rollback must refuse: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM live_activity_tokens WHERE tenant_id = $1)`,
+		tenant).Scan(&preserved); err != nil || !preserved {
+		t.Fatalf("registration preserved after refused rollback: %t, %v", preserved, err)
+	}
 }

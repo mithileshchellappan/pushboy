@@ -28,7 +28,7 @@ func TestTenantPushRouteRetriesDatabaseReads(t *testing.T) {
 			router := NewTenantChannelRouter(nil, &config.Config{APNSClientPool: 1})
 			router.providers = providers
 			ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
-			client, err := router.resolvePush(ctx, ref, model.APNS)
+			client, err := router.resolveDelivery(ctx, ref, model.APNS, false)
 			if unavailable {
 				if !errors.Is(err, model.ErrProviderRouteUnavailable) || client.dispatcher != nil {
 					t.Fatalf("resolved unavailable route: %v", err)

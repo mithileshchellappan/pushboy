@@ -14,11 +14,28 @@ import (
 const laTopicSuffix = ".push-type.liveactivity"
 
 func (c *Client) SendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest) error {
+	return c.SendLiveActivityWithAdmission(ctx, token, request, nil)
+}
+
+func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
+	if admit != nil {
+		if request == nil || request.InputPushChannel != "" {
+			return model.ErrProviderFailed
+		}
+		return safeAdmittedError(c.sendLiveActivity(ctx, token, request, admit), admit)
+	}
+	return c.sendLiveActivity(ctx, token, request, nil)
+}
+
+func (c *Client) sendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
 	if token == "" {
 		return fmt.Errorf("apns live activity token is required")
 	}
 	if request == nil {
 		return fmt.Errorf("live activity request is required")
+	}
+	if request.Private != nil && (!request.Private.Valid() || request.InputPushChannel != "") {
+		return model.ErrProviderFailed
 	}
 
 	jwtToken, err := c.getJWT()
@@ -37,7 +54,7 @@ func (c *Client) SendLiveActivity(ctx context.Context, token string, request *mo
 	}
 
 	url := fmt.Sprintf("%s/3/device/%s", c.endpoint, token)
-	return c.sendWithRetry(ctx, url, payloadBytes, jwtToken, headers)
+	return c.sendWithRetryAdmission(ctx, url, payloadBytes, jwtToken, headers, admit)
 }
 
 func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options model.ParsedLiveActivityOptions) ([]byte, map[string]string, error) {
@@ -46,7 +63,7 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 	}
 
 	now := time.Now().UTC()
-	timestamp, ok, err := parseLATime(options.Timestamp)
+	timestamp, ok, err := model.ParseLiveActivityTime(options.Timestamp)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid la options.timestamp: %w", err)
 	}
@@ -72,6 +89,9 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 
 	switch request.Action {
 	case model.LiveActivityActionStart:
+		if request.Private != nil && !options.ValidAPNsStart() {
+			return nil, nil, fmt.Errorf("private APNs start requires an alert, attributes type, and attributes object")
+		}
 		if request.InputPushChannel != "" && request.RequestUpdateToken {
 			return nil, nil, fmt.Errorf("apns live activity start cannot include both input-push-channel and input-push-token")
 		}
@@ -87,6 +107,16 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 		}
 		if attributes == nil {
 			return nil, nil, fmt.Errorf("apns live activity start requires options.attributes")
+		}
+		if identity := request.Private; identity != nil {
+			fields, ok := attributes.(map[string]any)
+			if !ok {
+				return nil, nil, fmt.Errorf("private live activity start requires an attributes object")
+			}
+			fields["pushboyActivityId"] = request.ActivityID
+			fields["pushboyInstanceId"] = identity.InstanceID.String()
+			fields["pushboyInstallationId"] = identity.InstallationID.String()
+			fields["pushboyOwnershipVersion"] = identity.OwnershipVersion
 		}
 		aps["attributes-type"] = options.AttributesType
 		aps["attributes"] = attributes
@@ -106,12 +136,12 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 	if options.RelevanceScore != nil {
 		aps["relevance-score"] = *options.RelevanceScore
 	}
-	if staleDate, ok, err := parseLATime(options.StaleDate); err != nil {
+	if staleDate, ok, err := model.ParseLiveActivityTime(options.StaleDate); err != nil {
 		return nil, nil, fmt.Errorf("invalid la options.staleDate: %w", err)
 	} else if ok {
 		aps["stale-date"] = staleDate
 	}
-	if dismissalDate, ok, err := parseLATime(options.DismissalDate); err != nil {
+	if dismissalDate, ok, err := model.ParseLiveActivityTime(options.DismissalDate); err != nil {
 		return nil, nil, fmt.Errorf("invalid la options.dismissalDate: %w", err)
 	} else if ok {
 		aps["dismissal-date"] = dismissalDate
@@ -134,7 +164,7 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 	case "high":
 		headers["apns-priority"] = "10"
 	}
-	if expiration, ok, err := parseLATime(options.Expiration); err != nil {
+	if expiration, ok, err := model.ParseLiveActivityTime(options.Expiration); err != nil {
 		return nil, nil, fmt.Errorf("invalid la options.expiration: %w", err)
 	} else {
 		switch {
@@ -179,28 +209,4 @@ func decodeOptionalJSON(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return value, nil
-}
-
-func parseLATime(value any) (int64, bool, error) {
-	switch v := value.(type) {
-	case nil:
-		return 0, false, nil
-	case float64:
-		return int64(v), true, nil
-	case string:
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return 0, false, nil
-		}
-		if unix, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return unix, true, nil
-		}
-		t, err := time.Parse(time.RFC3339, v)
-		if err != nil {
-			return 0, false, fmt.Errorf("must be unix seconds or RFC3339")
-		}
-		return t.Unix(), true, nil
-	default:
-		return 0, false, fmt.Errorf("must be unix seconds or RFC3339")
-	}
 }

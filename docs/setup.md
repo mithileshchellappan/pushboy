@@ -185,6 +185,10 @@ Confirm preserved topic jobs and validated checks both report true and the recei
 
 Stop older Live Activity writers before applying migration 34. This migration scopes legacy token uniqueness separately so the same provider token can exist in a tenant registration. Rolling back is supported while tenant Live Activity registrations and settings are empty. If a rollback is refused, keep Pushboy stopped and inspect the intended database schema and the constraints in [migration 34](../db/migrations/postgres/000034_add_tenant_live_activity_registrations.up.sql). Resume the schema 34 release after verifying the transaction preserved its schema and data and restoring the migration marker to clean 34.
 
+### Migration 35 rollback
+
+Migration 35 adds private Live Activity instances and dispatch receipts while preserving legacy activities, public channels, and normal notification receipts. The 35 → 34 downgrade refuses to run while any private job history exists (SQLSTATE `55000`). A refused downgrade can leave a dirty version 34 marker with schema 35 intact. Keep Pushboy stopped and inspect the intended database and schema. Confirm the schema matches [migration 35](../db/migrations/postgres/000035_add_private_live_activity_instances.up.sql) and the private job, instance, and receipt data are intact before running `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 35` from the schema 35 release. Verify the marker is clean 35 and `./pushboy migrate` succeeds before restarting. If you cannot establish the schema and data state, restore a verified backup before restarting.
+
 ## Tenant bootstrap
 
 Set `DATABASE_URL` to the intended PostgreSQL database before creating the app and its first key.
@@ -461,6 +465,59 @@ To manage public broadcast channels, use a tenant key with `providers:manage` an
 - Sandbox at `api-manage-broadcast.sandbox.push.apple.com:2195`
 - Production at `api-manage-broadcast.push.apple.com:2196`
 
+## Private Live Activities
+
+Use the trusted backend to enroll each installation, register its Live Activity transport, and configure opt-in for each activity type. APNs starts use a start registration. FCM starts use an update registration selected by the enabled activity-type setting. A topic start also requires the account's Live Activity membership in that topic.
+
+Send a start with a tenant key that has `send` scope. Use a new logical activity ID for a new run and an idempotency key unique to the operation. Set exactly one of `userId` and `topicId`.
+
+```bash
+operation_id=$(uuidgen)
+curl -fsS -X POST "$PUSHBOY_URL/v1/live-activity/activities/order-123/start" \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
+  -H "Idempotency-Key: $operation_id" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{
+    "topicId": "order-events",
+    "activityType": "OrderAttributes",
+    "payload": {"state": "preparing"},
+    "options": {
+      "alert": {"title": "Order received"},
+      "attributesType": "OrderAttributes",
+      "attributes": {"orderId": "123"}
+    }
+  }'
+```
+
+Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`, `pushboyInstallationId`, and the numeric `pushboyOwnershipVersion`. Include these fields in the app's ActivityKit attributes. The app and widget can compare the installation and ownership version with the current session to reconcile stale activities. ActivityKit may display an already-admitted start after logout before the app can dismiss it or the widget can hide its private content. APNs starts set `input-push-token` when the start registration reports `supportsBroadcastChannels`.
+
+FCM sends `activity_id`, `instance_id`, `installation_id`, `ownership_version`, and `dispatch_version` as top-level data strings. Use these fields for delivery checks and read app content from `payload`. Discard messages for a different installation or ownership version. Within an instance, discard dispatch versions at or below the highest version already processed. Keep that version after an end so a delayed start or update cannot recreate the activity.
+
+Private FCM ends omit the collapse key, even when the request specifies one, so different activities' queued ends can stay independent. [FCM message collapsing](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types)
+
+On the trusted backend, forward the instance ID from the start, the installation's ownership version, the local activity ID, and the APNs update token to the binding endpoint. Use a tenant key with `devices:write`. This request authorizes the exact private instance and stores its update token in one transaction. The provider route comes from the instance.
+
+```bash
+jq -n --arg instanceId "$PUSHBOY_INSTANCE_ID" --arg localActivityId "$PUSHBOY_LOCAL_ACTIVITY_ID" \
+  --arg token "$PUSHBOY_APNS_UPDATE_TOKEN" --argjson expectedOwnershipVersion "$PUSHBOY_OWNERSHIP_VERSION" \
+  '{$instanceId,$localActivityId,$token,$expectedOwnershipVersion}' |
+  curl -fsS -X PUT \
+    "$PUSHBOY_URL/v1/devices/$PUSHBOY_INSTALLATION_ID/live-activities/order-123/update-binding" \
+    -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" -H 'Content-Type: application/json' --data-binary @-
+```
+
+The response returns `registrationId` and `bindingVersion`. The first binding uses version zero by default. To rotate the token, send the returned version as `expectedBindingVersion`. To report a local FCM activity or change its endpoint, send the existing FCM update `registrationId` in place of `token`. FCM can receive updates on the endpoint that accepted the start before a separate client binding.
+
+An accepted start returns HTTP 202. If it finds no eligible installation, both the activity and the dispatch have status `FAILED`. Replaying the same start returns the same dispatch. Use a new logical activity ID for a new run.
+
+Send changes with `POST /v1/live-activity/activities/{activityID}/update` and an object `payload`. Each update uses the bindings eligible at submission time. If no binding is ready and at least one current start is awaiting its update token, Pushboy returns HTTP 409. Retry the same update and key after a binding is ready. An activity with no remaining eligible starts or bindings completes an empty update. A device that binds later participates in future updates.
+
+Send an explicit `POST .../{activityID}/end` with the final payload, or an empty request object to reuse the latest content state. End closes the activity to late starts and bindings and targets the eligible instances already bound. Use a fresh idempotency key for each operation and repeat that key and request if you retry.
+
+With `read` scope, use `GET .../{activityID}` for logical state and `GET .../{activityID}/dispatches/{dispatchID}` with the returned dispatch ID for provider outcomes. `successCount` records provider acceptance. `failureCount` includes all other terminal outcomes. Its `skippedCount` subset changed eligibility before send, and the `unknownCount` subset has an unconfirmed provider outcome. Use client telemetry to confirm presentation or local dismissal.
+
+Account changes stop private delivery to the activity under the previous ownership version, including when the same account returns later. The client handles local dismissal and cleanup on logout. Public APNs channels use their own routes and are for public event data.
+
 ## Configuration
 
 The main runtime settings are:
@@ -480,8 +537,12 @@ The main runtime settings are:
 | `SHUTDOWN_TIMEOUT_SECONDS` | Maximum seconds spent draining in-memory work on shutdown. |
 | `APNS_CLIENT_POOL` | Number of push-lane APNs HTTP/2 client transports. |
 | `APNS_MAX_CONCURRENT` | Push-lane APNs in-flight cap; `0` derives from the pool size. |
-| `LA_APNS_CLIENT_POOL` | APNs channel-management transports. Defaults to `APNS_CLIENT_POOL`. |
-| `LA_APNS_MAX_CONCURRENT` | APNs channel-management in-flight cap. Defaults to `APNS_MAX_CONCURRENT`. |
+| `LA_WORKER_COUNT` | Number of private Live Activity fanout workers. |
+| `LA_SENDER_COUNT` | Number of private Live Activity senders. |
+| `LA_APNS_CLIENT_POOL` | APNs channel-management and private Live Activity transports per route pool. Defaults to `APNS_CLIENT_POOL`. |
+| `LA_APNS_MAX_CONCURRENT` | APNs Live Activity in-flight cap per route pool. Defaults to `APNS_MAX_CONCURRENT`. |
+| `LA_FCM_CLIENT_POOL` | Private Live Activity FCM transports per route. Defaults to `FCM_CLIENT_POOL`. |
+| `LA_FCM_MAX_CONCURRENT` | Private Live Activity FCM in-flight cap per route. Defaults to `FCM_MAX_CONCURRENT`. |
 | `FCM_CLIENT_POOL` | Number of push-lane FCM HTTP client transports. |
 | `FCM_MAX_CONCURRENT` | Push-lane FCM in-flight cap; `0` derives from the pool size. |
 | `MAX_RETRY_NOTIFICATION` | Provider retries after the initial APNS or FCM attempt. |

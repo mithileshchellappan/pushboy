@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -13,11 +14,26 @@ import (
 const defaultFcmLATTLSeconds = 3600
 
 func (c *Client) SendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest) error {
+	return c.SendLiveActivityWithAdmission(ctx, token, request, nil)
+}
+
+func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
+	err := c.sendLiveActivity(ctx, token, request, admit)
+	if admit != nil {
+		return model.SafeProviderError(err)
+	}
+	return err
+}
+
+func (c *Client) sendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
 	if token == "" {
 		return fmt.Errorf("fcm live activity token is required")
 	}
 	if request == nil {
 		return fmt.Errorf("live activity request is required")
+	}
+	if request.Private != nil && !request.Private.Valid() {
+		return model.ErrProviderFailed
 	}
 	if request.ActivityID == "" {
 		return fmt.Errorf("live activity activityId is required")
@@ -61,10 +77,12 @@ func (c *Client) SendLiveActivity(ctx context.Context, token string, request *mo
 		Priority: priority,
 		TTL:      fmt.Sprintf("%ds", ttl),
 	}
-	if options.CollapseID != "" {
-		android.CollapseKey = options.CollapseID
-	} else if request.Action == model.LiveActivityActionUpdate || request.Action == model.LiveActivityActionEnd {
-		android.CollapseKey = request.ActivityID
+	if request.Private == nil || request.Action != model.LiveActivityActionEnd {
+		if options.CollapseID != "" {
+			android.CollapseKey = options.CollapseID
+		} else if request.Action == model.LiveActivityActionUpdate || request.Action == model.LiveActivityActionEnd {
+			android.CollapseKey = request.ActivityID
+		}
 	}
 
 	data := map[string]string{
@@ -73,6 +91,12 @@ func (c *Client) SendLiveActivity(ctx context.Context, token string, request *mo
 		"activity_id":   request.ActivityID,
 		"activity_type": request.ActivityType,
 		"payload":       payloadJSON,
+	}
+	if identity := request.Private; identity != nil {
+		data["instance_id"] = identity.InstanceID.String()
+		data["installation_id"] = identity.InstallationID.String()
+		data["ownership_version"] = strconv.FormatInt(identity.OwnershipVersion, 10)
+		data["dispatch_version"] = strconv.FormatInt(identity.DispatchVersion, 10)
 	}
 	var payloadFields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payloadJSON), &payloadFields); err == nil {
@@ -96,7 +120,7 @@ func (c *Client) SendLiveActivity(ctx context.Context, token string, request *mo
 		Android: android,
 	}
 
-	return c.sendMessage(ctx, message)
+	return c.sendMessageWithAdmission(ctx, message, admit)
 }
 
 func compactLAPayload(raw json.RawMessage) (string, error) {

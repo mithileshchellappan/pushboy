@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"golang.org/x/oauth2"
 )
@@ -498,5 +500,109 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 	}
 	if exchanges.Load() != 2 || deliveries.Load() != 2 {
 		t.Fatalf("expected one successful cached refresh and two deliveries, exchanges=%d deliveries=%d", exchanges.Load(), deliveries.Load())
+	}
+}
+
+func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
+	attempts, checks := 0, 0
+	identity := model.PrivateLiveActivityIdentity{
+		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 12, DispatchVersion: 5,
+	}
+	client := &Client{
+		httpClients: []*http.Client{{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			attempts++
+			var body FcmRequest
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			data := body.Message.Data
+			if attempts != checks || req.Header.Get("Authorization") != "Bearer synthetic" ||
+				req.URL.Path != "/v1/projects/tenant-project/messages:send" ||
+				data["instance_id"] != identity.InstanceID.String() || data["activity_id"] != "order" ||
+				data["installation_id"] != identity.InstallationID.String() ||
+				data["ownership_version"] != strconv.FormatInt(identity.OwnershipVersion, 10) ||
+				data["dispatch_version"] != strconv.FormatInt(identity.DispatchVersion, 10) ||
+				data["state"] != "new" || data["action"] != "update" {
+				t.Fatalf("unexpected private FCM data: %+v", data)
+			}
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"device-token-sentinel"}}`))}, nil
+		})}},
+		oauthGate: make(chan struct{}, 1),
+		loadToken: func(context.Context) (*oauth2.Token, error) {
+			return &oauth2.Token{AccessToken: "synthetic"}, nil
+		},
+		projectID:  "tenant-project",
+		sem:        make(chan struct{}, 1),
+		maxRetries: 1,
+	}
+	err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", &model.LiveActivityRequest{
+		Action: model.LiveActivityActionUpdate, ActivityID: "order", ActivityType: "Order", Private: &identity,
+		Payload: []byte(`{"state":"new","instance_id":"forged","installation_id":"first","installation_id":"second","ownership_version":99,"dispatch_version":100,"activity_id":"bogus","action":"end"}`),
+	}, func(context.Context) error {
+		checks++
+		if checks > 1 {
+			return model.ErrProviderAdmission
+		}
+		return nil
+	})
+	if err != model.ErrProviderAdmission || checks != 2 || attempts != 1 {
+		t.Fatalf("private FCM send returned %v, attempts=%d checks=%d", err, attempts, checks)
+	}
+}
+
+func TestLiveActivityFCMCollapseKey(t *testing.T) {
+	identity := &model.PrivateLiveActivityIdentity{
+		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 1, DispatchVersion: 2,
+	}
+	for _, test := range []struct {
+		name    string
+		action  model.LiveActivityAction
+		private *model.PrivateLiveActivityIdentity
+		options json.RawMessage
+		wantKey string
+	}{
+		{name: "private end default", action: model.LiveActivityActionEnd, private: identity},
+		{name: "private end explicit", action: model.LiveActivityActionEnd, private: identity, options: json.RawMessage(`{"collapse_id":"shared"}`)},
+		{name: "private update default", action: model.LiveActivityActionUpdate, private: identity, wantKey: "event"},
+		{name: "private update explicit", action: model.LiveActivityActionUpdate, private: identity, options: json.RawMessage(`{"collapse_id":"shared"}`), wantKey: "shared"},
+		{name: "legacy end default", action: model.LiveActivityActionEnd, wantKey: "event"},
+		{name: "legacy end explicit", action: model.LiveActivityActionEnd, options: json.RawMessage(`{"collapse_id":"shared"}`), wantKey: "shared"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &Client{
+				httpClients: []*http.Client{{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					var wire struct {
+						Message struct {
+							Android map[string]json.RawMessage `json:"android"`
+							Data    map[string]string          `json:"data"`
+						} `json:"message"`
+					}
+					if err := json.NewDecoder(req.Body).Decode(&wire); err != nil {
+						t.Fatal(err)
+					}
+					got, present := wire.Message.Android["collapse_key"]
+					if present != (test.wantKey != "") || present && string(got) != strconv.Quote(test.wantKey) {
+						t.Errorf("android collapse_key = %s (present=%t), want %q", got, present, test.wantKey)
+					}
+					if wire.Message.Data["action"] != string(test.action) {
+						t.Errorf("wire action = %q, want %q", wire.Message.Data["action"], test.action)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})}},
+				projectID: "tenant-project",
+				sem:       make(chan struct{}, 1),
+			}
+			request := &model.LiveActivityRequest{
+				Action: test.action, ActivityID: "event", ActivityType: "Order", Private: test.private, Options: test.options,
+			}
+			var admit model.ProviderAdmission
+			if test.private != nil {
+				admit = func(context.Context) error { return nil }
+			}
+			if err := client.SendLiveActivityWithAdmission(t.Context(), "synthetic-token", request, admit); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

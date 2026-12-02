@@ -120,6 +120,7 @@ func main() {
 		o.Start(workerCtx)
 	}(outcomeWorker)
 
+	laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
 	httpServer := server.New(store, jobPipeline, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {
@@ -140,16 +141,17 @@ func main() {
 	httpShutdownCancel()
 
 	scheduler.Stop()
+	stopLAScheduler()
 	shutdownCtx, cancel := newShutdownPhaseContext(shutdownTimeout)
 	defer cancel()
 	gracefulDone := make(chan struct{})
 
 	go func() {
-		drainChain(shutdownCtx, []drainStage{
+		drainChain(shutdownCtx, append([]drainStage{
 			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
 			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
 			{name: "outcome pipeline", pipe: dlqPipeline, workers: &outcomeWg},
-		})
+		}, laStages...))
 		if err := store.Close(); err != nil {
 			log.Printf("Error closing database: %v", err)
 		}

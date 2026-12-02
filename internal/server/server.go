@@ -101,6 +101,10 @@ func (s *Server) setupRouter() chi.Router {
 			r.Put("/{providerID}", s.tenantRoute("providers:manage", s.handleUpdateTenantProvider))
 		})
 
+		if privateActivities, ok := s.store.(privateLAStore); ok {
+			s.mountPrivateLiveActivity(r, privateActivities)
+		}
+
 		r.Route("/live-activity/channels/{activityID}", func(r chi.Router) {
 			r.Put("/", s.tenantRoute("providers:manage", s.handleProvisionLAChannel))
 			r.Get("/", s.tenantRoute("read", s.handleGetLAChannel))

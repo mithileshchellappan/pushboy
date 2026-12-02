@@ -132,6 +132,9 @@ type LiveActivityChannel struct {
 }
 
 type LiveActivityJob struct {
+	TenantID      uuid.UUID
+	UserUID       uuid.UUID
+	TenantTopicID string
 	ID            string
 	ActivityID    string
 	ActivityType  string
@@ -147,6 +150,8 @@ type LiveActivityJob struct {
 }
 
 type LiveActivityDispatch struct {
+	TenantID          uuid.UUID
+	OperationID       uuid.UUID
 	ID                string
 	LiveActivityJobID string
 	Action            model.LiveActivityAction
@@ -156,6 +161,8 @@ type LiveActivityDispatch struct {
 	TotalCount        int
 	SuccessCount      int
 	FailureCount      int
+	SkippedCount      int
+	UnknownCount      int
 	CreatedAt         time.Time
 	CompletedAt       *time.Time
 }
