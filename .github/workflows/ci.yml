@@ -69,6 +69,8 @@ jobs:
             if ! jq -es '. as $events |
                 all([
                   ["storage", "TestPostgresLegacyPublishJob"],
+                  ["storage", "TestPostgresLegacyUpgradeToLatest/empty"],
+                  ["storage", "TestPostgresLegacyUpgradeToLatest/populated"],
                   ["storage", "TestPostgresResourceConsolidation/from-16"],
                   ["storage", "TestPostgresResourceConsolidation/from-25"],
                   ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],

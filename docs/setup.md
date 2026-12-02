@@ -109,6 +109,8 @@ docker compose run --rm pushboy migrate
 
 The command applies migrations without starting the API, scheduler, or workers. Migration 26 preserves unassigned legacy rows without assigning them to a tenant. They remain unavailable through the tenant API until an explicit migration binds them to the correct tenants and provider routes. An upgrade does not replay jobs or provision, publish to, or end Live Activities.
 
+On the restored copy, compare token counts, invalidation state, and topic memberships in each delivery lane before and after the upgrade. Before cutover, use a test provider and a known active legacy registration to exercise a user send and a topic publish. Check the recipient count and receipt for that registration. A job can reach `COMPLETED` with zero recipients. Also verify that a newly enrolled installation for the same account can claim its old endpoint while a different tenant cannot access it.
+
 Migration 26 is forward-only. To return to an older release, stop Pushboy, restore the pre-upgrade database backup, and start the matching release. Restoring the backup discards writes made after the backup. Keep the provider encryption keys referenced by your backups.
 
 Migration 30 combines both legacy subscription tables in `user_topic_subscriptions`. Stop older binaries before upgrading. Each lane keeps its original ID and subscription time. Historical memberships stay unassigned to a tenant. The downgrade can reconstruct the old tables while all memberships are unassigned. While tenant memberships exist, use the pre-upgrade backup to return to the older release.
