@@ -32,7 +32,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("legacy-only rollback: %v", err)
 	}
-	if err := m.Migrate(34); err != nil {
+	if err := m.Up(); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
@@ -230,9 +230,6 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatalf("cross-route rotation preserved prior consent: %+v, %v", afterRotation, err)
 	}
 
-	if err := m.Migrate(35); err != nil {
-		t.Fatalf("migrate to the current deletion schema: %v", err)
-	}
 	if err := store.DeleteTenantUser(ctx, tenant, device.UID); err != nil {
 		t.Fatalf("delete user with LA settings and endpoints: %v", err)
 	}
@@ -246,7 +243,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatalf("deleted account's raw tokens and settings erased, historical rows preserved: %t, %v", preserved, err)
 	}
 
-	if err := m.Steps(-1); err != nil {
+	if err := m.Migrate(34); err != nil {
 		t.Fatalf("restore registration-only schema: %v", err)
 	}
 	var migrationErr database.Error

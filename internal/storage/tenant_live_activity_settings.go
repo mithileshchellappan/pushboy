@@ -33,7 +33,7 @@ func (s *PostgresStore) GetLiveActivitySetting(ctx context.Context, tenantID, de
 		       COALESCE(s.binding_version, 0), s.selected_start_registration_id
 		FROM tenant_devices d
 		LEFT JOIN device_live_activity_settings s
-		  ON s.tenant_id = d.tenant_id AND s.device_id = d.id AND s.activity_type = $3
+		  ON s.tenant_id = d.tenant_id AND s.device_id = d.id AND s.activity_type = $3 AND d.origin = 'registered'
 		WHERE d.tenant_id = $1 AND d.id = $2
 	`, tenantID, deviceID, activityType).Scan(&origin, &retired, &setting.AutoStartEnabled, &setting.BindingVersion, &selectedID)
 	if err := checkPushRegistrationDevice(origin, retired, err); err != nil {

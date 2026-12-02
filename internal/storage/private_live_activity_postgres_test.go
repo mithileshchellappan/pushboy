@@ -15,7 +15,7 @@ import (
 func privateLAFixture(t *testing.T) (*PostgresStore, uuid.UUID) {
 	t.Helper()
 	m, db := newTenantMigrationFixture(t)
-	if err := m.Migrate(35); err != nil {
+	if err := m.Up(); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}

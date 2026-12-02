@@ -219,8 +219,8 @@ paths:
         Requires a backend key with users:write scope. Deletion removes the user's identities
         and properties, releases the creation request ID, and retires installations the
         user still owns. Normal registrations and Live Activity settings for those installations
-        are removed, and Live Activity token values are erased while historical registration IDs
-        are retained. Pending deliveries for the user are skipped. The tenant can still read
+        are removed. Live Activity token values are erased. Issued registration IDs and
+        historical activity associations are retained. Pending deliveries for the user are skipped. The tenant can still read
         notification jobs and receipts by job ID, with each affected job's payload set to null.
         An invalid, unknown, or foreign-tenant UID returns 404.
       security:
@@ -736,8 +736,10 @@ paths:
         advances on a new operation and rotation returns a new ID. Reconfirming an
         active endpoint leaves its pending normal push deliveries eligible. Deliveries
         accepted before an invalidation stay stale when the endpoint is reactivated.
-        If this exact endpoint is active on another installation in the same app and
-        provider route, the 409 response supplies the source for a reinstall claim.
+        If this exact endpoint is active on another eligible installation in the same
+        app and provider route, the 409 response supplies the source for a reinstall
+        claim. A mapped legacy installation is eligible when it belongs to the target
+        installation's current user.
         Registration leaves the installation's account unchanged.
       security: [{TenantKey: []}]
       requestBody:
@@ -783,9 +785,10 @@ paths:
         expectedRegistrationId and send registration version 0 for an empty target slot.
         A successful claim invalidates the source registration and advances its version.
         The target's registration version advances, with a new ID unless its slot already
-        holds the same endpoint. Both installations keep their owners, and registrations
-        on other installations stay active. An identical retry of the latest accepted claim
-        returns its result while the target ownership and registration remain current.
+        holds the same endpoint. Both installations keep their owners. A mapped legacy
+        source must have the same current user as the target. It is retired once all its
+        claimable endpoint bindings are released. An identical retry of the latest accepted
+        claim returns its result while the target ownership and registration remain current.
       security: [{TenantKey: []}]
       requestBody:
         required: true
@@ -895,6 +898,10 @@ paths:
         be reconciled, including a disabled current endpoint. Supply both installations'
         current ownership and registration versions. The claim retires the source endpoint,
         clears its start selections, and leaves other endpoints and account owners intact.
+        A mapped legacy source must have the same current user as the target. It is retired
+        once all its claimable endpoint bindings are released. The source returned in a
+        registration conflict uses an opaque registration ID. Use the activity binding
+        and per-type settings APIs to manage participation and auto-start consent.
         Only the target's own existing settings can follow a same-route rotation.
         Retry the latest accepted claim with the same operation ID and body while the
         target ownership and registration remain current.
