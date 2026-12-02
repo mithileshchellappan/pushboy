@@ -1080,7 +1080,7 @@ func (s *PostgresStore) RecordDeliveryReceipt(ctx context.Context, receipt *mode
 }
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
-	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (SELECT id FROM publish_jobs WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW() FOR UPDATE SKIP LOCKED) RETURNING id, COALESCE(topic_id, ''), COALESCE(user_id, user_uid::text, ''), payload,
+	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (SELECT id FROM publish_jobs WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW() FOR UPDATE SKIP LOCKED) RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload,
 		    status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`
 
 	rows, err := s.db.QueryContext(ctx, query)

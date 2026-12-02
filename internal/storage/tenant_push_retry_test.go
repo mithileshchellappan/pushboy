@@ -127,7 +127,7 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 		}
 	})
 
-	queued, err := store.GetTenantUserJob(ctx, tenant, job.ID)
+	queued, err := store.GetTenantJob(ctx, tenant, job.ID)
 	if err != nil || queued.Status != model.NotificationJobStatusQueued {
 		t.Fatalf("unsuccessful terminal write changed job: %+v, %v", queued, err)
 	}
@@ -154,11 +154,11 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT last_value FROM fanout_failure_attempts`).Scan(&attempts); err != nil || attempts != 2 {
 		t.Fatalf("terminal write attempts = %d, %v", attempts, err)
 	}
-	failed, err := store.GetTenantUserJob(ctx, tenant, job.ID)
+	failed, err := store.GetTenantJob(ctx, tenant, job.ID)
 	if err != nil || failed.Status != model.NotificationJobStatusFailed || failed.SkippedCount != 1 || failed.CompletedAt == nil {
 		t.Fatalf("terminal job = %+v, %v", failed, err)
 	}
-	receipts, err := store.ListTenantUserJobReceipts(ctx, tenant, job.ID, "", 2)
+	receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 2)
 	if err != nil || len(receipts) != 1 || receipts[0].Status != model.DeliveryStatusSkipped ||
 		receipts[0].StatusReason != model.TenantPushReasonEnqueueFailed {
 		t.Fatalf("terminal receipts = %+v, %v", receipts, err)

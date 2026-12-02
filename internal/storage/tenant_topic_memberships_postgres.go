@@ -41,11 +41,13 @@ func (s *PostgresStore) SetTenantTopicMembership(ctx context.Context, tenantID, 
 
 	if subscribed {
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO user_topic_subscriptions (tenant_id, user_uid, topic_id, normal_subscribed_at, la_subscribed_at)
-			VALUES ($1, $2, $3, CASE WHEN $4 THEN statement_timestamp() END, CASE WHEN $5 THEN statement_timestamp() END)
+			INSERT INTO user_topic_subscriptions (tenant_id, user_uid, topic_id, normal_subscribed_at, la_subscribed_at, normal_membership_id)
+			VALUES ($1, $2, $3, CASE WHEN $4 THEN statement_timestamp() END, CASE WHEN $5 THEN statement_timestamp() END,
+			        CASE WHEN $4 THEN gen_random_uuid() END)
 			ON CONFLICT (tenant_id, user_uid, topic_id) DO UPDATE
 			SET normal_subscribed_at = COALESCE(user_topic_subscriptions.normal_subscribed_at, EXCLUDED.normal_subscribed_at),
-			    la_subscribed_at = COALESCE(user_topic_subscriptions.la_subscribed_at, EXCLUDED.la_subscribed_at)
+			    la_subscribed_at = COALESCE(user_topic_subscriptions.la_subscribed_at, EXCLUDED.la_subscribed_at),
+			    normal_membership_id = COALESCE(user_topic_subscriptions.normal_membership_id, EXCLUDED.normal_membership_id)
 			WHERE (user_topic_subscriptions.normal_subscribed_at IS NULL AND $4)
 			   OR (user_topic_subscriptions.la_subscribed_at IS NULL AND $5)
 		`, tenantID, uid, topicID, normal, liveActivity)
@@ -58,7 +60,8 @@ func (s *PostgresStore) SetTenantTopicMembership(ctx context.Context, tenantID, 
 			)
 			UPDATE user_topic_subscriptions
 			SET normal_subscribed_at = CASE WHEN $4 THEN NULL ELSE normal_subscribed_at END,
-			    la_subscribed_at = CASE WHEN $5 THEN NULL ELSE la_subscribed_at END
+			    la_subscribed_at = CASE WHEN $5 THEN NULL ELSE la_subscribed_at END,
+			    normal_membership_id = CASE WHEN $4 THEN NULL ELSE normal_membership_id END
 			WHERE tenant_id = $1 AND user_uid = $2 AND topic_id = $3 AND NOT ($4 AND $5)
 			  AND normal_subscribed_at IS NOT NULL AND la_subscribed_at IS NOT NULL
 		`, tenantID, uid, topicID, normal, liveActivity)

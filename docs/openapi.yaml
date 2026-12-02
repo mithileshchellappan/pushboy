@@ -8,8 +8,8 @@ info:
     url: https://opensource.org/license/mit/
   description: |
     Use a tenant backend bearer key to manage users, installations, normal push
-    registrations, provider routes, topics and public APNs channels, and send direct user
-    notifications. The liveness check is public.
+    registrations, provider routes, topics and public APNs channels, and send notifications
+    to users and topics. The liveness check is public.
 servers:
   - url: http://localhost:8080
     description: Local development
@@ -1045,6 +1045,48 @@ paths:
         "503":
           $ref: "#/components/responses/TextError"
 
+  /v1/topics/{topicID}/publish:
+    parameters:
+      - $ref: "#/components/parameters/TopicID"
+    post:
+      tags: [Notifications, Topics]
+      summary: Publish or schedule a normal push notification to a tenant topic
+      description: |
+        Requires send scope. Percent-encode the topic ID as a single path segment.
+        The job snapshots active registrations of users subscribed to the normal lane
+        at acceptance, including for scheduled sends. Disabled routes and routes with
+        known authorization failures produce SKIPPED receipts at acceptance. Before each
+        provider attempt, Pushboy checks that the registration and original normal
+        subscription are still eligible. An existing topic with no recipients can still
+        return a job. Use the job ID to read its status and receipts.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendNotificationRequest"
+      responses:
+        "202":
+          description: Job accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueuedJobResponse"
+        "400":
+          $ref: "#/components/responses/TextError"
+        "401":
+          $ref: "#/components/responses/TextError"
+        "403":
+          $ref: "#/components/responses/TextError"
+        "404":
+          $ref: "#/components/responses/TextError"
+        "500":
+          $ref: "#/components/responses/TextError"
+        "503":
+          $ref: "#/components/responses/TextError"
+
   /v1/notifications/{jobID}:
     parameters:
       - $ref: "#/components/parameters/JobID"
@@ -1077,7 +1119,7 @@ paths:
       - $ref: "#/components/parameters/JobID"
     get:
       tags: [Notifications]
-      summary: Read receipt states for a tenant user send
+      summary: Read receipt states for a tenant notification job
       description: Requires read scope. Receipts include pending recipients. Poll the job until it completes to read final outcomes.
       security:
         - TenantKey: []
@@ -1636,10 +1678,12 @@ components:
           type: string
         TopicID:
           type: string
+          description: Topic ID for a topic publish. Empty for direct user sends.
         UserID:
           type: string
+          description: User UID for a direct user send. Empty for topic publishes.
         Payload:
-          description: The original notification payload, or null after account deletion.
+          description: The original notification payload. A direct user job has a null payload after account deletion.
           oneOf:
             - $ref: "#/components/schemas/NotificationPayload"
             - type: "null"

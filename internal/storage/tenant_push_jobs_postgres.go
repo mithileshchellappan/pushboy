@@ -34,6 +34,17 @@ type TenantPushAttempt struct {
 }
 
 func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userUID uuid.UUID, payload *model.NotificationPayload, scheduledAt *time.Time) (*PublishJob, error) {
+	return s.createTenantPushJob(ctx, tenantID, uuid.NullUUID{UUID: userUID, Valid: true}, "", payload, scheduledAt)
+}
+
+func (s *PostgresStore) CreateTenantTopicJob(ctx context.Context, tenantID uuid.UUID, topicID string, payload *model.NotificationPayload, scheduledAt *time.Time) (*PublishJob, error) {
+	if !validTenantResourceText(topicID, 128) || topicID == "." || topicID == ".." {
+		return nil, Errors.NotFound
+	}
+	return s.createTenantPushJob(ctx, tenantID, uuid.NullUUID{}, topicID, payload, scheduledAt)
+}
+
+func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.UUID, userUID uuid.NullUUID, topicID string, payload *model.NotificationPayload, scheduledAt *time.Time) (*PublishJob, error) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("serialize tenant push payload: %w", err)
@@ -50,13 +61,22 @@ func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userU
 	defer tx.Rollback()
 
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO publish_jobs (id, tenant_id, user_uid, payload, status, total_count, success_count,
-			failure_count, created_at, scheduled_at)
-		SELECT $3, u.tenant_id, u.uid, $4, $5, 0, 0, 0, clock_timestamp(), $6
-		FROM users u JOIN tenants a ON a.id = u.tenant_id
-		WHERE u.tenant_id = $1 AND u.uid = $2 AND u.deleted_at IS NULL AND a.disabled_at IS NULL
-		FOR KEY SHARE OF u`,
-		tenantID, userUID, jobID, payloadJSON, status, optionalTime(scheduledAt))
+		WITH target_user AS (
+			SELECT uid FROM users WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL
+			FOR KEY SHARE
+		), target_topic AS (
+			SELECT id FROM topics WHERE $2 IS NULL AND tenant_id = $1 AND id = $3
+			FOR KEY SHARE
+		), target AS (
+			SELECT uid, NULL::text AS topic_id FROM target_user
+			UNION ALL
+			SELECT NULL::uuid, id FROM target_topic
+		)
+		INSERT INTO publish_jobs (id, tenant_id, user_uid, tenant_topic_id, payload, status, total_count,
+			success_count, failure_count, created_at, scheduled_at)
+		SELECT $4, a.id, target.uid, target.topic_id, $5, $6, 0, 0, 0, clock_timestamp(), $7
+		FROM target JOIN tenants a ON a.id = $1 AND a.disabled_at IS NULL`,
+		tenantID, userUID, topicID, jobID, payloadJSON, status, optionalTime(scheduledAt))
 	if err != nil {
 		return nil, fmt.Errorf("create tenant push job: %w", err)
 	}
@@ -69,21 +89,31 @@ func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userU
 	}
 
 	job, err := scanPublishJob(tx.QueryRowContext(ctx, `
-		WITH recipients AS (
+		WITH target_users AS (
+			SELECT $2::uuid AS uid, NULL::uuid AS normal_membership_id WHERE $2 IS NOT NULL
+			UNION ALL
+			SELECT m.user_uid, m.normal_membership_id
+			FROM user_topic_subscriptions m
+			JOIN users u ON u.tenant_id = m.tenant_id AND u.uid = m.user_uid AND u.deleted_at IS NULL
+			WHERE $2 IS NULL AND m.tenant_id = $1 AND m.topic_id = $3 AND m.normal_subscribed_at IS NOT NULL
+		), recipients AS (
 			INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
-				ownership_version, registration_id, registration_version, provider_config_id, credential_version)
-			SELECT gen_random_uuid()::text, $3, t.id,
+				ownership_version, registration_id, registration_version, provider_config_id, credential_version,
+				user_uid, normal_membership_id)
+			SELECT gen_random_uuid()::text, $4, t.id,
 				CASE WHEN route.skip_reason IS NULL THEN 'PENDING' ELSE 'SKIPPED' END,
 				route.skip_reason, CASE WHEN route.skip_reason IS NOT NULL THEN statement_timestamp() END,
-				d.tenant_id, d.id, d.ownership_version, t.registration_id, t.registration_version, p.id, p.credential_version
-			FROM tenant_devices d
+				d.tenant_id, d.id, d.ownership_version, t.registration_id, t.registration_version, p.id, p.credential_version,
+				CASE WHEN u.normal_membership_id IS NOT NULL THEN u.uid END, u.normal_membership_id
+			FROM target_users u
+			JOIN tenant_devices d ON d.tenant_id = $1 AND d.user_uid = u.uid
+				AND d.origin = 'registered' AND d.retired_at IS NULL
 			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 			CROSS JOIN LATERAL (
-				SELECT CASE WHEN NOT p.enabled THEN $4::text WHEN p.authorization_failed THEN $5::text END AS skip_reason
+				SELECT CASE WHEN NOT p.enabled THEN $5::text WHEN p.authorization_failed THEN $6::text END AS skip_reason
 			) route
-			WHERE d.tenant_id = $1 AND d.user_uid = $2 AND d.origin = 'registered' AND d.retired_at IS NULL
-				AND t.superseded_at IS NULL AND NOT t.is_deleted
+			WHERE t.superseded_at IS NULL AND NOT t.is_deleted
 			RETURNING status
 		), counts AS (
 			SELECT count(*) AS total, count(*) FILTER (WHERE status = 'SKIPPED') AS skipped FROM recipients
@@ -91,10 +121,10 @@ func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userU
 		UPDATE publish_jobs
 		SET total_count = counts.total, skipped_count = counts.skipped
 		FROM counts
-		WHERE tenant_id = $1 AND id = $3
-		RETURNING id, '', user_uid::text, payload, status, total_count, success_count, failure_count,
+		WHERE tenant_id = $1 AND id = $4
+		RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload, status, total_count, success_count, failure_count,
 			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`,
-		tenantID, userUID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed))
+		tenantID, userUID, topicID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed))
 	if err != nil {
 		return nil, fmt.Errorf("snapshot tenant push recipients: %w", err)
 	}
@@ -138,9 +168,9 @@ func (s *PostgresStore) redactTenantUserJobs(ctx context.Context, tx *sql.Tx, te
 	return nil
 }
 
-func (s *PostgresStore) GetTenantUserJob(ctx context.Context, tenantID uuid.UUID, jobID string) (*PublishJob, error) {
+func (s *PostgresStore) GetTenantJob(ctx context.Context, tenantID uuid.UUID, jobID string) (*PublishJob, error) {
 	job, err := scanPublishJob(s.db.QueryRowContext(ctx, `
-		SELECT id, '', user_uid::text, NULLIF(payload, 'null'::jsonb), status, total_count, success_count, failure_count,
+		SELECT id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), NULLIF(payload, 'null'::jsonb), status, total_count, success_count, failure_count,
 			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
 		FROM publish_jobs
 		WHERE tenant_id = $1 AND id = $2`, tenantID, jobID))
@@ -197,7 +227,7 @@ func (s *PostgresStore) ListTenantUserNotifications(ctx context.Context, tenantI
 	return jobs, nil
 }
 
-func (s *PostgresStore) ListTenantUserJobReceipts(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, limit int) ([]TenantJobReceipt, error) {
+func (s *PostgresStore) ListTenantJobReceipts(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, limit int) ([]TenantJobReceipt, error) {
 	var exists bool
 	if err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS (SELECT 1 FROM publish_jobs WHERE tenant_id = $1 AND id = $2)`, tenantID, jobID).Scan(&exists); err != nil {
@@ -248,17 +278,25 @@ func (s *PostgresStore) GetTenantPushRecipientBatch(ctx context.Context, tenantI
 	return ids, rows.Err()
 }
 
+const tenantPushMembershipFilter = `WHERE d.tenant_topic_id IS NULL OR EXISTS (
+				SELECT 1 FROM user_topic_subscriptions m
+				WHERE m.tenant_id = d.tenant_id AND m.topic_id = d.tenant_topic_id AND m.user_uid = d.user_uid
+					AND m.normal_membership_id = d.normal_membership_id AND m.normal_subscribed_at IS NOT NULL
+				%s
+			)`
+
 var (
-	tenantPushRecipientSelect    = tenantPushRecipientQuery("", "", "", "")
-	tenantPushAdmissionSelect    = tenantPushRecipientQuery("FOR SHARE OF d", "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
-	tenantPushInvalidationSelect = tenantPushRecipientQuery("FOR SHARE OF d", "FOR NO KEY UPDATE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
+	tenantPushRecipientSelect    = tenantPushRecipientQuery("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "")
+	tenantPushAdmissionSelect    = tenantPushRecipientQuery("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
+	tenantPushInvalidationSelect = tenantPushRecipientQuery("FOR SHARE OF d", "", "FOR NO KEY UPDATE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
 )
 
-func tenantPushRecipientQuery(installationLock, registrationLock, routeLock, tenantLock string) string {
+func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
 	return fmt.Sprintf(`
 		WITH recipient AS MATERIALIZED (
 			SELECT r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
-				r.registration_version, r.provider_config_id, r.credential_version, j.user_uid
+				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id,
+				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid
 			FROM delivery_receipts r
 			JOIN publish_jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id
 			WHERE r.tenant_id = $1 AND r.job_id = $2 AND r.id = $3 AND r.claim_id = $4 AND r.status = 'SENDING'
@@ -274,6 +312,7 @@ func tenantPushRecipientQuery(installationLock, registrationLock, routeLock, ten
 				AND t.registration_id = d.registration_id AND t.registration_version = d.registration_version
 				AND t.provider_config_id = d.provider_config_id AND t.superseded_at IS NULL AND NOT t.is_deleted
 			%s
+			%s
 		), route AS MATERIALIZED (
 			SELECT t.tenant_id, t.token, t.platform, p.id, p.credential_version
 			FROM registration t
@@ -283,7 +322,7 @@ func tenantPushRecipientQuery(installationLock, registrationLock, routeLock, ten
 		)
 		SELECT r.token, r.platform, r.id, r.credential_version
 		FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
-		%s`, installationLock, registrationLock, routeLock, tenantLock)
+		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock)
 }
 
 type tenantPushRecipientReader interface {

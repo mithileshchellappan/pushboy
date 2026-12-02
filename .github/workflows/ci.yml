@@ -72,7 +72,9 @@ jobs:
                   ["storage", "TestPostgresResourceConsolidation/from-16"],
                   ["storage", "TestPostgresResourceConsolidation/from-25"],
                   ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
+                  ["storage", "TestPostgresTenantTopicPublishMigration"],
                   ["server", "TestTenantUserSendIsolation"],
+                  ["server", "TestTenantTopicPublish"],
                   ["server", "TestTenantTopicCRUD"],
                   ["server", "TestTenantServerKeyManagement"],
                   ["server", "TestTenantLiveActivityChannelHTTP"]

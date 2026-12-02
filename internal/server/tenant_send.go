@@ -41,8 +41,9 @@ type tenantStore interface {
 	UpdateTenantUserProperties(context.Context, uuid.UUID, uuid.UUID, storage.TenantUserProperties) error
 	DeleteTenantUser(context.Context, uuid.UUID, uuid.UUID) error
 	CreateTenantUserJob(context.Context, uuid.UUID, uuid.UUID, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error)
-	GetTenantUserJob(context.Context, uuid.UUID, string) (*storage.PublishJob, error)
-	ListTenantUserJobReceipts(context.Context, uuid.UUID, string, string, int) ([]storage.TenantJobReceipt, error)
+	CreateTenantTopicJob(context.Context, uuid.UUID, string, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error)
+	GetTenantJob(context.Context, uuid.UUID, string) (*storage.PublishJob, error)
+	ListTenantJobReceipts(context.Context, uuid.UUID, string, string, int) ([]storage.TenantJobReceipt, error)
 	FailTenantJobDispatch(context.Context, uuid.UUID, string) error
 }
 
@@ -86,7 +87,7 @@ func writeUnauthorizedServerKey(w http.ResponseWriter) {
 	http.Error(w, "Unauthorized", http.StatusUnauthorized)
 }
 
-func (s *Server) handleUserJobReceipts(w http.ResponseWriter, r *http.Request, tid uuid.UUID) {
+func (s *Server) handleJobReceipts(w http.ResponseWriter, r *http.Request, tid uuid.UUID) {
 	q := r.URL.Query()
 	limit, err := parseLimit(q.Get("limit"))
 	if err != nil {
@@ -100,7 +101,7 @@ func (s *Server) handleUserJobReceipts(w http.ResponseWriter, r *http.Request, t
 			return
 		}
 	}
-	items, err := s.store.ListTenantUserJobReceipts(r.Context(), tid, chi.URLParam(r, "jobID"), cursor, limit+1)
+	items, err := s.store.ListTenantJobReceipts(r.Context(), tid, chi.URLParam(r, "jobID"), cursor, limit+1)
 	if errors.Is(err, storage.Errors.NotFound) {
 		http.Error(w, "Job not found", http.StatusNotFound)
 		return

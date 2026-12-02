@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/openapi.yaml)
 
-Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, push registrations, topics, direct notifications and receipts, provider routes, and public APNs Live Activity channels.
+Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, push registrations, topics, user and topic notifications and receipts, provider routes, and public APNs Live Activity channels.
 
-For global token registration, topic sends, and Live Activity jobs, use the [v0.1.0 release and its documentation](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for development endpoints and the [setup guide](docs/setup.md#upgrade-and-rollback) before moving an existing database.
+For the API that predates tenant authentication, use the [v0.1.0 release and its documentation](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for development endpoints and the [setup guide](docs/setup.md#upgrade-and-rollback) before moving an existing database.
 
 ## Contents
 
@@ -165,7 +165,7 @@ Use the [setup guide](docs/setup.md#configuration) for the tenant runtime. The g
 
 ## API Examples
 
-Examples for the global token, subscription, topic-send, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints.
+Examples for the global token, subscription, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints.
 
 Create, list, fetch, and delete tenant users with a backend bearer key. Pushboy assigns each tenant user a UUID. See the [tenant user API examples](docs/setup.md#tenant-user-api).
 
@@ -226,8 +226,11 @@ curl -X POST "http://localhost:8080/v1/users/$PUSHBOY_USER_UID/send" \
 <details>
 <summary>Publish to a topic</summary>
 
+Create the topic in your tenant and use a `PUSHBOY_SERVER_KEY` with `send` scope. The job targets active registrations of users subscribed to the topic's normal lane.
+
 ```bash
 curl -X POST http://localhost:8080/v1/topics/broadcast/publish \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "title": "Maintenance complete",
@@ -240,14 +243,19 @@ curl -X POST http://localhost:8080/v1/topics/broadcast/publish \
 <details>
 <summary>Schedule a future notification</summary>
 
+Set `PUSHBOY_SCHEDULED_AT` to a future RFC3339 timestamp. Use the returned `job_id` to read the job or its receipts with a key that has `read` scope.
+
 ```bash
 curl -X POST http://localhost:8080/v1/topics/broadcast/publish \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{
-    "title": "Reminder",
-    "body": "Your session starts soon.",
-    "scheduled_at": "2026-05-01T18:00:00Z"
-  }'
+  -d @- <<EOF
+{
+  "title": "Reminder",
+  "body": "Your session starts soon.",
+  "scheduled_at": "$PUSHBOY_SCHEDULED_AT"
+}
+EOF
 ```
 
 </details>
