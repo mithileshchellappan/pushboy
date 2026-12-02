@@ -55,7 +55,7 @@ func (s *Server) setupRouter() chi.Router {
 		r.Delete("/keys/{keyID}", s.actorRoute("keys:manage", s.handleRevokeServerKey))
 		r.Get("/ping", s.handlePing)
 		r.Get("/notifications/{jobID}", s.tenantRoute("read", s.handleGetJobStatus))
-		r.Get("/notifications/{jobID}/receipts", s.tenantRoute("read", s.handleUserJobReceipts))
+		r.Get("/notifications/{jobID}/receipts", s.tenantRoute("read", s.handleJobReceipts))
 
 		r.Route("/users", func(r chi.Router) {
 			r.Get("/", s.tenantRoute("read", s.handleListUsers))
@@ -86,6 +86,7 @@ func (s *Server) setupRouter() chi.Router {
 			r.Post("/", s.tenantRoute("topics:write", s.handleCreateTopic))
 			r.Get("/{topicID}", s.tenantRoute("read", s.handleGetTopicByID))
 			r.Delete("/{topicID}", s.tenantRoute("topics:write", s.handleDeleteTopic))
+			r.Post("/{topicID}/publish", s.tenantRoute("send", s.handlePublishToTopic))
 		})
 
 		r.Route("/providers", func(r chi.Router) {
@@ -173,10 +174,26 @@ func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenant
 		http.Error(w, "User not found", http.StatusNotFound)
 		return
 	}
+	s.handleSendNotification(w, r, tenantID, "User not found", func(payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
+		return s.store.CreateTenantUserJob(r.Context(), tenantID, userID, payload, scheduledAt)
+	})
+}
 
+func (s *Server) handlePublishToTopic(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	topicID, err := decodedPathParam(r, "topicID")
+	if err != nil || topicID == "" {
+		http.Error(w, "Topic not found", http.StatusNotFound)
+		return
+	}
+	s.handleSendNotification(w, r, tenantID, "Topic not found", func(payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
+		return s.store.CreateTenantTopicJob(r.Context(), tenantID, topicID, payload, scheduledAt)
+	})
+}
+
+func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID, notFound string, createJob func(*model.NotificationPayload, *time.Time) (*storage.PublishJob, error)) {
 	var req SendNotificationRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
-		log.Printf("Error decoding JSON payload for user %s: %v", userID, err)
+		log.Printf("Error decoding notification payload: %v", err)
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
@@ -192,14 +209,14 @@ func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenant
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	job, err := s.store.CreateTenantUserJob(r.Context(), tenantID, userID, payload, scheduledAt)
+	job, err := createJob(payload, scheduledAt)
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {
-			http.Error(w, "User not found", http.StatusNotFound)
+			http.Error(w, notFound, http.StatusNotFound)
 			return
 		}
 		http.Error(w, "Error sending notification", http.StatusInternalServerError)
-		log.Printf("Error sending notification to user: %v", err)
+		log.Printf("Error creating notification job: %v", err)
 		return
 	}
 
@@ -209,12 +226,13 @@ func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenant
 		MaxRetry: 3,
 		Payload:  payload,
 		TenantID: tenantID,
-		UserID:   userID.String(),
+		UserID:   job.UserID,
+		TopicID:  job.TopicID,
 	}
 
 	if job.ScheduledAt == nil {
 		if err := s.enqueueImmediateJob(job.ID, jobItem); err != nil {
-			log.Printf("Error enqueueing immediate user job %s: %v", job.ID, err)
+			log.Printf("Error enqueueing immediate notification job %s: %v", job.ID, err)
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pipeline.ErrClosed) {
 				http.Error(w, "Job queue unavailable", http.StatusServiceUnavailable)
 				return
@@ -228,7 +246,7 @@ func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenant
 }
 
 func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
-	job, err := s.store.GetTenantUserJob(r.Context(), tenantID, chi.URLParam(r, "jobID"))
+	job, err := s.store.GetTenantJob(r.Context(), tenantID, chi.URLParam(r, "jobID"))
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {
 			http.Error(w, "Job not found", http.StatusNotFound)

@@ -121,7 +121,7 @@ func TestPostgresTenantUserDeletionRedactsPushJobsAndPreservesLateOutcome(t *tes
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if job, err := store.GetTenantUserJob(ctx, tenant, emptyJob); err != nil || job.Status != model.NotificationJobStatusScheduled || job.CompletedAt != nil {
+	if job, err := store.GetTenantJob(ctx, tenant, emptyJob); err != nil || job.Status != model.NotificationJobStatusScheduled || job.CompletedAt != nil {
 		t.Fatalf("outcome settlement changed an empty scheduled job: %+v, %v", job, err)
 	}
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "push-project")
@@ -171,7 +171,7 @@ func TestPostgresTenantUserDeletionRedactsPushJobsAndPreservesLateOutcome(t *tes
 
 	assertJob := func(id string, status model.NotificationJobStatus, total, skipped, succeeded int, completed bool) {
 		t.Helper()
-		job, err := store.GetTenantUserJob(ctx, tenant, id)
+		job, err := store.GetTenantJob(ctx, tenant, id)
 		if err != nil || job.Payload != nil || job.Status != status || job.TotalCount != total || job.SkippedCount != skipped ||
 			job.SuccessCount != succeeded || job.FailureCount != 0 || job.UnknownCount != 0 || (job.CompletedAt != nil) != completed {
 			t.Fatalf("job %s after deletion: %+v, %v", id, job, err)
@@ -181,7 +181,7 @@ func TestPostgresTenantUserDeletionRedactsPushJobsAndPreservesLateOutcome(t *tes
 	assertJob(scheduledJob, model.NotificationJobStatusCompleted, 2, 2, 0, true)
 	assertJob(failedJob, model.NotificationJobStatusFailed, 2, 2, 0, true)
 	assertJob(jobID, model.NotificationJobStatusDispatched, 2, 1, 0, false)
-	if _, err := store.GetTenantUserJob(ctx, uuid.New(), jobID); !errors.Is(err, Errors.NotFound) {
+	if _, err := store.GetTenantJob(ctx, uuid.New(), jobID); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("cross-tenant job lookup after deletion: %v", err)
 	}
 
@@ -191,7 +191,7 @@ func TestPostgresTenantUserDeletionRedactsPushJobsAndPreservesLateOutcome(t *tes
 		t.Fatal(err)
 	}
 	assertJob(jobID, model.NotificationJobStatusCompleted, 2, 1, 1, true)
-	receipts, err := store.ListTenantUserJobReceipts(ctx, tenant, jobID, "", 3)
+	receipts, err := store.ListTenantJobReceipts(ctx, tenant, jobID, "", 3)
 	if err != nil || len(receipts) != 2 || receipts[0].ID != ids[0] || receipts[0].Status != model.DeliveryStatusSuccess ||
 		receipts[1].ID != ids[1] || receipts[1].Status != model.DeliveryStatusSkipped ||
 		receipts[1].StatusReason != model.TenantPushReasonRecipientStale || receipts[1].DispatchedAt == nil {
@@ -265,10 +265,10 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if err != nil || job.TenantID != tenant || job.UserID != legacyID || job.Status != model.NotificationJobStatusScheduled || job.TotalCount != 2 {
 		t.Fatalf("scheduled snapshot: %+v, %v", job, err)
 	}
-	if _, err := store.GetTenantUserJob(ctx, otherTenant, job.ID); !errors.Is(err, Errors.NotFound) {
+	if _, err := store.GetTenantJob(ctx, otherTenant, job.ID); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("cross-tenant job lookup: %v", err)
 	}
-	if _, err := store.ListTenantUserJobReceipts(ctx, otherTenant, job.ID, "", 1); !errors.Is(err, Errors.NotFound) {
+	if _, err := store.ListTenantJobReceipts(ctx, otherTenant, job.ID, "", 1); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("cross-tenant receipt lookup: %v", err)
 	}
 	if _, err := store.GetJobStatus(ctx, job.ID); !errors.Is(err, Errors.NotFound) {
@@ -284,11 +284,11 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	receipts, err := store.ListTenantUserJobReceipts(ctx, tenant, job.ID, "", 1)
+	receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 1)
 	if err != nil || len(receipts) != 1 || receipts[0].Status != model.DeliveryStatusPending || receipts[0].DispatchedAt != nil {
 		t.Fatalf("first pending public receipt: %+v, %v", receipts, err)
 	}
-	page, err := store.ListTenantUserJobReceipts(ctx, tenant, job.ID, receipts[0].ID, 1)
+	page, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, receipts[0].ID, 1)
 	if err != nil || len(page) != 1 || page[0].ID == receipts[0].ID {
 		t.Fatalf("second pending public receipt: %+v, %v", page, err)
 	}
@@ -351,7 +351,7 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{outcome, outcome}); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := store.GetTenantUserJob(ctx, tenant, job.ID)
+	pending, err := store.GetTenantJob(ctx, tenant, job.ID)
 	if err != nil || pending.Status != model.NotificationJobStatusQueued || pending.TotalCount != 2 || pending.SkippedCount != 1 ||
 		pending.SuccessCount != 0 || pending.CompletedAt != nil {
 		t.Fatalf("job with one pending receipt: %+v, %v", pending, err)
@@ -363,7 +363,7 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{success, success}); err != nil {
 		t.Fatal(err)
 	}
-	finished, err := store.GetTenantUserJob(ctx, tenant, job.ID)
+	finished, err := store.GetTenantJob(ctx, tenant, job.ID)
 	if err != nil || finished.TotalCount != 2 || finished.SuccessCount != 1 || finished.FailureCount != 0 || finished.SkippedCount != 1 ||
 		finished.Status != model.NotificationJobStatusCompleted || finished.CompletedAt == nil {
 		t.Fatalf("scheduled job before fanout finalization: %+v, %v", finished, err)
@@ -371,7 +371,7 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	receipts, err = store.ListTenantUserJobReceipts(ctx, tenant, job.ID, "", 3)
+	receipts, err = store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 3)
 	if err != nil || len(receipts) != 2 {
 		t.Fatalf("finished scheduled receipts: %+v, %v", receipts, err)
 	}
@@ -396,14 +396,14 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if err := store.FailTenantJobDispatch(ctx, otherTenant, partialJob.ID); err != nil {
 		t.Fatal(err)
 	}
-	if stillQueued, err := store.GetTenantUserJob(ctx, tenant, partialJob.ID); err != nil ||
+	if stillQueued, err := store.GetTenantJob(ctx, tenant, partialJob.ID); err != nil ||
 		stillQueued.Status != model.NotificationJobStatusQueued {
 		t.Fatalf("foreign enqueue failure changed job: %+v, %v", stillQueued, err)
 	}
 	if err := store.FailTenantJobDispatch(ctx, tenant, partialJob.ID); err != nil {
 		t.Fatal(err)
 	}
-	if failed, err := store.GetTenantUserJob(ctx, tenant, partialJob.ID); err != nil ||
+	if failed, err := store.GetTenantJob(ctx, tenant, partialJob.ID); err != nil ||
 		failed.Status != model.NotificationJobStatusFailed || failed.SkippedCount != 2 || failed.CompletedAt != nil {
 		t.Fatalf("enqueue failure did not preserve outstanding claim: %+v, %v", failed, err)
 	}
@@ -413,12 +413,12 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{unknown, unknown}); err != nil {
 		t.Fatal(err)
 	}
-	if failed, err := store.GetTenantUserJob(ctx, tenant, partialJob.ID); err != nil ||
+	if failed, err := store.GetTenantJob(ctx, tenant, partialJob.ID); err != nil ||
 		failed.Status != model.NotificationJobStatusFailed || failed.SkippedCount != 2 ||
 		failed.UnknownCount != 1 || failed.FailureCount != 0 || failed.CompletedAt == nil {
 		t.Fatalf("late outcome did not settle failed job: %+v, %v", failed, err)
 	}
-	receipts, err = store.ListTenantUserJobReceipts(ctx, tenant, partialJob.ID, "", 3)
+	receipts, err = store.ListTenantJobReceipts(ctx, tenant, partialJob.ID, "", 3)
 	if err != nil || len(receipts) != 3 || receipts[0].ID != unknown.ID ||
 		receipts[0].Status != model.DeliveryStatusUnknown || receipts[0].StatusReason != model.TenantPushReasonDeliveryUnknown ||
 		receipts[1].StatusReason != model.TenantPushReasonEnqueueFailed || receipts[2].StatusReason != model.TenantPushReasonEnqueueFailed {
@@ -528,7 +528,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current != refreshed {
 		t.Fatalf("old outcome changed refreshed registration: %+v, %v", current, err)
 	}
-	if job, err := store.GetTenantUserJob(ctx, tenant, jobID); err != nil || job.FailureCount != 1 ||
+	if job, err := store.GetTenantJob(ctx, tenant, jobID); err != nil || job.FailureCount != 1 ||
 		job.Status != model.NotificationJobStatusCompleted {
 		t.Fatalf("old outcome double-counted: %+v, %v", job, err)
 	}
@@ -602,7 +602,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if finished, err := store.GetTenantUserJob(ctx, tenant, job.ID); err != nil ||
+	if finished, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil ||
 		finished.Status != model.NotificationJobStatusCompleted || finished.CompletedAt == nil {
 		t.Fatalf("empty job did not finish: %+v, %v", finished, err)
 	}
@@ -821,7 +821,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	if err := <-failure; err != nil {
 		t.Fatal(err)
 	}
-	updated, err := store.GetTenantUserJob(ctx, tenant, job.ID)
+	updated, err := store.GetTenantJob(ctx, tenant, job.ID)
 	if err != nil || updated.Status != model.NotificationJobStatusFailed || updated.SkippedCount != 0 {
 		t.Fatalf("enqueue failure unexpectedly skipped claimed receipts: %+v, %v", updated, err)
 	}

@@ -179,7 +179,7 @@ func TestPostgresPushClaimGenerationsAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipients, err := store.ListTenantUserJobReceipts(ctx, tenant, job.ID, "", 4)
+	recipients, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 4)
 	if err != nil || len(recipients) != 3 {
 		t.Fatalf("recipients before claim: %+v, %v", recipients, err)
 	}

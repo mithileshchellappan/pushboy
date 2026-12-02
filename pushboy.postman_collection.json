@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "pushboy-api-collection",
 		"name": "Pushboy API",
-		"description": "Tenant-scoped users, installation and push registration lifecycle, topics, direct notification sends, provider routes, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
+		"description": "Tenant-scoped users, installation and push registration lifecycle, topics, user and topic notifications, provider routes, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -628,6 +628,27 @@
 			"name": "Notifications",
 			"item": [
 				{
+					"name": "Publish to Topic",
+					"request": {
+						"method": "POST",
+						"header": [
+							{"key": "Authorization", "value": "Bearer {{tenantServerKey}}"},
+							{"key": "Content-Type", "value": "application/json"}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"title\": \"Maintenance complete\",\n    \"body\": \"All systems are back online.\"\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/v1/topics/{{topicID}}/publish",
+							"host": ["{{baseUrl}}"],
+							"path": ["v1", "topics", "{{topicID}}", "publish"]
+						},
+						"description": "Requires send scope. Targets the topic's normal push subscribers and returns job_id. Add scheduled_at with a future RFC3339 timestamp to schedule delivery."
+					},
+					"response": []
+				},
+				{
 					"name": "Send to User (basic)",
 					"request": {
 						"method": "POST",
@@ -774,7 +795,7 @@
 					"response": []
 				}
 			],
-			"description": "Set tenantUserUID to the target user. Copy job_id from a send response into jobID to inspect the job and receipts."
+			"description": "Set tenantUserUID or topicID for the target. Copy job_id from the response into jobID to inspect the job and receipts."
 		},
 		{
 			"name": "Tenant Providers",

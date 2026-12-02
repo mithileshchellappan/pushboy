@@ -2,7 +2,7 @@
 
 This guide covers the tenant API and database upgrade for the development branch. For the pre-tenant release, use the [v0.1.0 setup guide](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md).
 
-All API operations except the liveness check require a tenant backend server key. Legacy token registration, topic publishing, subscriptions, and Live Activity job routes are unavailable on this release. Run Pushboy on a private network or behind an authenticated gateway. The deployment handles TLS termination and rate limiting.
+All API operations except the liveness check require a tenant backend server key. Legacy token registration, subscriptions, and Live Activity job routes are unavailable on this release. Run Pushboy on a private network or behind an authenticated gateway. The deployment handles TLS termination and rate limiting.
 
 ## Requirements
 
@@ -113,6 +113,8 @@ Migration 26 is forward-only. To return to an older release, stop Pushboy, resto
 
 Migration 30 combines both legacy subscription tables in `user_topic_subscriptions`. Stop older binaries before upgrading. Each lane keeps its original ID and subscription time. Historical memberships stay unassigned to a tenant. The downgrade can reconstruct the old tables while all memberships are unassigned. While tenant memberships exist, use the pre-upgrade backup to return to the older release.
 
+Migration 33 supports tenant topic jobs. Before the first such job is accepted, the down migration can restore schema 32. Once a tenant topic job exists, the down migration refuses to discard its delivery history. To return to schema 32 at that point, restore the pre-upgrade backup.
+
 ### Recover from a refused migration 29 rollback
 
 If a 29 → 28 rollback fails with `cannot roll back push invalidation diagnostics while invalidation metadata exists` (SQLSTATE `55000`), PostgreSQL leaves the schema at 29 and golang-migrate records version 28 as dirty. Keep all Pushboy processes stopped. From the release directory for schema 29, export `DATABASE_URL` for the affected database and schema, using the same target as the failed rollback.
@@ -163,6 +165,21 @@ WHERE conrelid = 'user_topic_subscriptions'::regclass
 ```
 
 Confirm the old table is absent and all four constraints are validated and match migration 30. Only then, from the schema 30 release directory, run `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 30`. Verify `migrate -path db/migrations/postgres -database "$DATABASE_URL" version` reports clean 30 and `./pushboy migrate` succeeds before restarting the schema 30 release.
+
+### Recover from a refused migration 33 rollback
+
+If the 33 → 32 downgrade reports `cannot roll back tenant topic publish jobs while topic jobs exist` (SQLSTATE `55000`), schema 33 remains intact and golang-migrate marks version 32 dirty. Keep Pushboy stopped. From the matching schema 33 release directory, use the same `DATABASE_URL` as the failed rollback, including its exact `search_path`. Follow the read-only inspection for migration 29 above. Confirm the database, schema, and single `32 | t` marker, then run this in place of its column and constraint checks:
+
+```sql
+SELECT EXISTS (SELECT 1 FROM publish_jobs WHERE tenant_topic_id IS NOT NULL) AS topic_jobs_preserved,
+       pg_get_indexdef('delivery_receipts_job_page_idx'::regclass) AS receipt_index,
+       (SELECT count(*) FROM pg_constraint WHERE convalidated
+        AND (conrelid, conname) IN (
+            ('delivery_receipts'::regclass, 'delivery_receipts_topic_recipient_check'),
+            ('user_topic_subscriptions'::regclass, 'user_topic_subscriptions_normal_membership_check'))) = 2 AS checks_validated;
+```
+
+Confirm preserved topic jobs and validated checks both report true and the receipt index matches [migration 33](../db/migrations/postgres/000033_add_tenant_topic_publish_jobs.up.sql). If anything differs, keep Pushboy stopped and investigate. Otherwise run `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 33` in a fresh invocation. Verify `migrate -path db/migrations/postgres -database "$DATABASE_URL" version` reports clean 33, then run `./pushboy migrate`. Restart the matching release after it succeeds.
 
 ## Tenant bootstrap
 
@@ -253,9 +270,9 @@ curl -fsS -X DELETE "http://localhost:8080/v1/users/$PUSHBOY_USER_UID" \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```
 
-Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID returns HTTP 404. Deletion removes the user's identities, properties, and topic memberships, retires installations the user still owns, and deletes their push registrations. Pending deliveries for the user are skipped. The tenant can still read notification jobs and receipts by job ID, with each affected job's payload set to `null`.
+Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID returns HTTP 404. Deletion removes the user's identities, properties, and topic memberships, retires installations the user still owns, and deletes their push registrations. Pushboy immediately skips pending receipts for the user's direct-send jobs and sets their payloads to `null`. The user's topic receipts become ineligible and can stay pending until the worker checks them. The topic job continues for other eligible recipients. The tenant can still read jobs and receipts by job ID.
 
-Use a key with `send` for `POST /v1/users/{uid}/send` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
+Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
 
 Pushboy skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
 
@@ -271,6 +288,8 @@ curl -fsS -X DELETE "$memberships/announcements?lane=liveActivity" -H "Authoriza
 ```
 
 Changing accounts on an installation leaves each account’s subscriptions in place. The per-lane timestamps record when each subscription began. Retrying preserves them.
+
+Topic publishing uses the normal lane. Pushboy snapshots the active registrations of its members at acceptance. A recipient whose normal subscription ends before delivery is skipped. Topic deletions preserve accepted jobs and receipts. See the [publish and scheduling examples](../README.md#api-examples).
 
 ## Installation API
 
