@@ -77,10 +77,12 @@ func (c *Client) sendLiveActivity(ctx context.Context, token string, request *mo
 		Priority: priority,
 		TTL:      fmt.Sprintf("%ds", ttl),
 	}
-	if options.CollapseID != "" {
-		android.CollapseKey = options.CollapseID
-	} else if request.Action == model.LiveActivityActionUpdate || request.Action == model.LiveActivityActionEnd {
-		android.CollapseKey = request.ActivityID
+	if request.Private == nil || request.Action != model.LiveActivityActionEnd {
+		if options.CollapseID != "" {
+			android.CollapseKey = options.CollapseID
+		} else if request.Action == model.LiveActivityActionUpdate || request.Action == model.LiveActivityActionEnd {
+			android.CollapseKey = request.ActivityID
+		}
 	}
 
 	data := map[string]string{

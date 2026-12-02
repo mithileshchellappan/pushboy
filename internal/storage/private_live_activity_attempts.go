@@ -105,16 +105,54 @@ func (s *PostgresStore) ClaimPrivateLAAttempt(ctx context.Context, tenantID uuid
 }
 
 func (s *PostgresStore) CheckPrivateLAAttempt(ctx context.Context, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID) (PrivateLAAttempt, error) {
-	return readPrivateLAAttempt(ctx, s.db, tenantID, dispatchID, receiptID, claimID)
+	return readPrivateLAAttempt(ctx, s.db, tenantID, dispatchID, receiptID, claimID, false)
 }
 
-func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID) (PrivateLAAttempt, error) {
+func (s *PostgresStore) AdmitPrivateLAAttempt(ctx context.Context, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, expected PrivateLAAttempt) error {
+	if expected.Job.Action != model.LiveActivityActionStart {
+		current, err := s.CheckPrivateLAAttempt(ctx, tenantID, dispatchID, receiptID, claimID)
+		if err != nil {
+			return err
+		}
+		if !expected.MatchesAdmission(current) {
+			return ErrPrivateLAAttemptStale
+		}
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := readPrivateLAAttempt(ctx, tx, tenantID, dispatchID, receiptID, claimID, false)
+	if err != nil {
+		return err
+	}
+	if !expected.MatchesAdmission(current) {
+		return ErrPrivateLAAttemptStale
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE delivery_receipts SET la_admitted_at = clock_timestamp()
+		WHERE tenant_id = $1 AND la_dispatch_id = $2 AND id = $3 AND claim_id = $4 AND la_admitted_at IS NULL`,
+		tenantID, dispatchID, receiptID, claimID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (a PrivateLAAttempt) MatchesAdmission(current PrivateLAAttempt) bool {
+	return a.Job.Action == current.Job.Action && a.TenantPushAttempt == current.TenantPushAttempt && a.TokenID == current.TokenID &&
+		a.PrivateLiveActivityIdentity == current.PrivateLiveActivityIdentity &&
+		a.SupportsBroadcastChannels == current.SupportsBroadcastChannels
+}
+
+func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, startOutcome bool) (PrivateLAAttempt, error) {
 	var attempt PrivateLAAttempt
 	attempt.ProviderRef.TenantID = tenantID
 	attempt.Job.TenantID = tenantID
 	attempt.Job.DispatchID = dispatchID
 	var payload, options []byte
-	err := db.QueryRowContext(ctx, readPrivateLAAttemptSQL, tenantID, dispatchID, receiptID, claimID).Scan(
+	err := db.QueryRowContext(ctx, readPrivateLAAttemptSQL, tenantID, dispatchID, receiptID, claimID, startOutcome).Scan(
 		&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion,
 		&attempt.TokenID, &attempt.InstanceID, &attempt.InstallationID, &attempt.OwnershipVersion, &attempt.DispatchVersion,
 		&attempt.SupportsBroadcastChannels, &attempt.Job.JobID, &attempt.Job.ActivityID, &attempt.Job.Activity,
@@ -143,7 +181,7 @@ const readPrivateLAAttemptSQL = `
 	    FOR SHARE OF j
 	), claimed AS MATERIALIZED (
 	    SELECT j.*, r.device_id, r.ownership_version, r.la_instance_id, r.provider_config_id,
-	           r.token_id, r.registration_id, r.registration_version, r.credential_version, r.la_binding_version
+	           r.token_id, r.registration_id, r.registration_version, r.credential_version, r.la_binding_version, r.la_admitted_at
 	    FROM dispatch_scope j
 	    JOIN delivery_receipts r ON r.tenant_id = j.tenant_id AND r.la_dispatch_id = $2
 	    WHERE r.id = $3 AND r.claim_id = $4 AND r.status = 'SENDING'
@@ -182,12 +220,14 @@ const readPrivateLAAttemptSQL = `
 	    SELECT i.*, t.token, t.supports_broadcast_channels
 	    FROM participation i
 	    JOIN live_activity_tokens t ON t.tenant_id = i.tenant_id AND t.device_id = i.device_id
-	        AND t.id = i.token_id AND t.id = i.registration_id::text AND t.registration_version = i.registration_version
+	        AND t.id = i.token_id AND t.id = i.registration_id::text
+	        AND (t.registration_version = i.registration_version OR $5::boolean)
 	        AND t.provider_config_id = i.provider_config_id AND t.platform = i.platform
 	        AND t.superseded_at IS NULL AND t.invalidated_at IS NULL
 	        AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp())
-	    WHERE (i.action = 'start' AND i.platform = 'apns' AND t.token_type = 'start')
-	        OR ((i.action <> 'start' OR i.platform = 'fcm') AND t.token_type = 'update')
+	    WHERE (NOT $5::boolean OR (i.action = 'start' AND i.platform = 'fcm' AND i.la_admitted_at IS NOT NULL))
+	        AND ((i.action = 'start' AND i.platform = 'apns' AND t.token_type = 'start')
+	        OR ((i.action <> 'start' OR i.platform = 'fcm') AND t.token_type = 'update'))
 	    FOR SHARE OF t
 	), route AS MATERIALIZED (
 	    SELECT t.*
@@ -302,19 +342,17 @@ func applyCurrentPrivateLAOutcome(ctx context.Context, tx *sql.Tx, receipt model
 			receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, receipt.TokenInvalidSince)
 		return err
 	}
-	attempt, err := readPrivateLAAttempt(ctx, tx, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID)
+	attempt, err := readPrivateLAAttempt(ctx, tx, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, true)
 	if errors.Is(err, ErrPrivateLAAttemptStale) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if attempt.Job.Action == model.LiveActivityActionStart && attempt.Platform == model.FCM {
-		_, err = tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 			UPDATE live_activity_token_activities SET update_token_id = $3, state = 'active', last_seen_at = now()
 			WHERE tenant_id = $1 AND instance_id = $2 AND state = 'start_requested'`,
-			receipt.TenantID, attempt.InstanceID, attempt.TokenID)
-	}
+		receipt.TenantID, attempt.InstanceID, attempt.TokenID)
 	return err
 }
 

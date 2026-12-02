@@ -318,6 +318,7 @@ func startPrivateLAJob(ctx context.Context, tx *sql.Tx, req PrivateLADispatchReq
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = now(), updated_at = now()
 		WHERE tenant_id = $1 AND activity_type = $2 AND status = 'ACTIVE'
+		    AND ending_at IS NULL AND closed_at IS NULL
 		    AND (user_uid = $3 OR tenant_topic_id = $4)`, req.TenantID, req.ActivityType, userUID, nullableString(req.TopicID)); err != nil {
 		return nil, err
 	}
@@ -429,11 +430,13 @@ const hasPendingPrivateLAStart = `
 	SELECT EXISTS (
 	    SELECT 1
 	    FROM live_activity_jobs j
+	    JOIN tenants tenant ON tenant.id = j.tenant_id AND tenant.disabled_at IS NULL
 	    JOIN live_activity_token_activities i ON i.tenant_id = j.tenant_id AND i.job_id = j.id
 	        AND i.state = 'start_requested'
 	    JOIN tenant_devices d ON d.tenant_id = i.tenant_id AND d.id = i.device_id AND d.origin = 'registered'
 	        AND d.retired_at IS NULL AND d.user_uid = i.original_user_uid AND d.ownership_version = i.ownership_version
 	        AND d.notification_permission IN ('authorized', 'provisional', 'ephemeral')
+	    JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid AND u.deleted_at IS NULL
 	    JOIN live_activity_dispatches start ON start.tenant_id = j.tenant_id AND start.live_activity_job_id = j.id
 	        AND start.action = 'start'
 	    JOIN delivery_receipts r ON r.tenant_id = start.tenant_id AND r.la_dispatch_id = start.id
@@ -442,7 +445,9 @@ const hasPendingPrivateLAStart = `
 	        AND settings.activity_type = j.activity_type AND settings.auto_start_enabled
 	        AND settings.binding_version = r.la_binding_version AND settings.selected_start_registration_id = r.token_id
 	    JOIN live_activity_tokens t ON t.tenant_id = i.tenant_id AND t.device_id = i.device_id AND t.id = r.token_id
-	        AND t.registration_version = r.registration_version AND t.superseded_at IS NULL AND t.invalidated_at IS NULL
+	        AND t.provider_config_id = i.provider_config_id AND t.platform = i.platform
+	        AND ((i.platform = 'apns' AND t.token_type = 'start') OR (i.platform = 'fcm' AND t.token_type = 'update'))
+	        AND t.superseded_at IS NULL AND t.invalidated_at IS NULL
 	        AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp())
 	    JOIN provider_configs p ON p.tenant_id = i.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 	        AND p.id = r.provider_config_id AND p.credential_version = r.credential_version AND p.enabled AND NOT p.authorization_failed
@@ -452,7 +457,10 @@ const hasPendingPrivateLAStart = `
 	            WHERE m.tenant_id = i.tenant_id AND m.user_uid = i.original_user_uid AND m.topic_id = j.tenant_topic_id
 	                AND m.la_membership_id = i.membership_id
 	        ))
-	        AND r.status IN ('PENDING', 'SENDING', 'UNKNOWN', 'SUCCESS')
+	        AND (
+	            (r.status IN ('PENDING', 'SENDING') AND t.registration_version = r.registration_version)
+	            OR (r.status IN ('SENDING', 'UNKNOWN', 'SUCCESS') AND r.la_admitted_at IS NOT NULL)
+	        )
 	)`
 
 func redactDeletedUserPrivateLA(ctx context.Context, tx *sql.Tx, tenantID, userUID uuid.UUID) error {

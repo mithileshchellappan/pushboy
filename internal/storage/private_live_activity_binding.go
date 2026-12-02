@@ -116,12 +116,14 @@ func (s *PostgresStore) BindPrivateLAUpdate(ctx context.Context, req PrivateLAUp
 		            AND settings.activity_type = j.activity_type AND settings.auto_start_enabled
 		            AND settings.binding_version = r.la_binding_version AND settings.selected_start_registration_id = r.token_id
 		        JOIN live_activity_tokens start_token ON start_token.tenant_id = i.tenant_id AND start_token.device_id = i.device_id
-		            AND start_token.id = r.token_id AND start_token.registration_version = r.registration_version
+		            AND start_token.id = r.token_id
 		            AND start_token.provider_config_id = i.provider_config_id AND start_token.platform = i.platform
+		            AND ((i.platform = 'apns' AND start_token.token_type = 'start')
+		                OR (i.platform = 'fcm' AND start_token.token_type = 'update'))
 		            AND start_token.superseded_at IS NULL AND start_token.invalidated_at IS NULL
 		            AND (start_token.expires_at IS NULL OR start_token.expires_at > statement_timestamp())
 		        WHERE r.tenant_id = i.tenant_id AND r.la_instance_id = i.instance_id
-		            AND r.la_claimed_at IS NOT NULL AND r.status IN ('SENDING', 'SUCCESS', 'UNKNOWN')
+		            AND r.la_admitted_at IS NOT NULL AND r.status IN ('SENDING', 'SUCCESS', 'UNKNOWN')
 		            AND r.provider_config_id = p.id AND r.credential_version = p.credential_version
 		        FOR SHARE OF r, settings, start_token
 		    ))

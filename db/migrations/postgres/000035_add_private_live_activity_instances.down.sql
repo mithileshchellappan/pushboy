@@ -21,6 +21,7 @@ ALTER TABLE delivery_receipts
     DROP COLUMN la_instance_id,
     DROP COLUMN la_binding_version,
     DROP COLUMN la_claimed_at,
+    DROP COLUMN la_admitted_at,
     ALTER COLUMN job_id SET NOT NULL;
 
 ALTER TABLE live_activity_token_activities

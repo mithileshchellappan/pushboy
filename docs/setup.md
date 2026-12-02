@@ -493,6 +493,8 @@ Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`,
 
 FCM sends `activity_id`, `instance_id`, `installation_id`, `ownership_version`, and `dispatch_version` as top-level data strings. Use these fields for delivery checks and read app content from `payload`. Discard messages for a different installation or ownership version. Within an instance, discard dispatch versions at or below the highest version already processed. Keep that version after an end so a delayed start or update cannot recreate the activity.
 
+Private FCM ends omit the collapse key, even when the request specifies one, so different activities' queued ends can stay independent. [FCM message collapsing](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types)
+
 On the trusted backend, forward the instance ID from the start, the installation's ownership version, the local activity ID, and the APNs update token to the binding endpoint. Use a tenant key with `devices:write`. This request authorizes the exact private instance and stores its update token in one transaction. The provider route comes from the instance.
 
 ```bash

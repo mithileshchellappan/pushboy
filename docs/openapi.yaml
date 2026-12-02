@@ -1455,8 +1455,9 @@ paths:
       description: |
         Requires send scope. Omit payload to reuse the current content state.
         End closes the activity to late starts, bindings and updates. Only
-        eligible bound instances receive the end. Reusing the idempotency key
-        with the same request returns the original dispatch.
+        eligible bound instances receive the end. A new run for the same target
+        and activity type can start while this end finishes. Reusing the same
+        idempotency key and request returns the original dispatch.
       security:
         - TenantKey: []
       requestBody:
@@ -1832,7 +1833,10 @@ components:
         expiration: {type: [integer, string]}
         priority: {enum: [5, 10, "5", "10", normal, high]}
         ttl: {type: integer, minimum: 0}
-        collapse_id: {type: string, maxLength: 64}
+        collapse_id:
+          type: string
+          maxLength: 64
+          description: Private FCM end messages always omit the collapse key.
         relevanceScore: {type: number}
 
     PrivateLiveActivityBinding:

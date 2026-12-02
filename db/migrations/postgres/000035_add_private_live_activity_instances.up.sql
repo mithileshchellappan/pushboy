@@ -24,9 +24,9 @@ ALTER TABLE live_activity_jobs
 
 CREATE UNIQUE INDEX live_activity_jobs_legacy_activity_idx ON live_activity_jobs(activity_id) WHERE tenant_id IS NULL;
 CREATE UNIQUE INDEX live_activity_jobs_private_user_idx ON live_activity_jobs(tenant_id, user_uid, activity_type)
-    WHERE user_uid IS NOT NULL AND status = 'ACTIVE' AND closed_at IS NULL;
+    WHERE user_uid IS NOT NULL AND status = 'ACTIVE' AND closed_at IS NULL AND ending_at IS NULL;
 CREATE UNIQUE INDEX live_activity_jobs_private_topic_idx ON live_activity_jobs(tenant_id, tenant_topic_id, activity_type)
-    WHERE tenant_topic_id IS NOT NULL AND status = 'ACTIVE' AND closed_at IS NULL;
+    WHERE tenant_topic_id IS NOT NULL AND status = 'ACTIVE' AND closed_at IS NULL AND ending_at IS NULL;
 
 ALTER TABLE live_activity_dispatches
     ADD COLUMN tenant_id UUID,
@@ -110,12 +110,14 @@ ALTER TABLE delivery_receipts
     ADD COLUMN la_instance_id UUID,
     ADD COLUMN la_binding_version BIGINT,
     ADD COLUMN la_claimed_at TIMESTAMPTZ,
+    ADD COLUMN la_admitted_at TIMESTAMPTZ,
     ADD FOREIGN KEY (tenant_id, la_dispatch_id) REFERENCES live_activity_dispatches(tenant_id, id) ON DELETE CASCADE,
     ADD FOREIGN KEY (tenant_id, la_instance_id) REFERENCES live_activity_token_activities(tenant_id, instance_id) ON DELETE CASCADE,
     ADD CONSTRAINT delivery_receipts_lane_check CHECK (
-        (job_id IS NOT NULL AND num_nonnulls(la_dispatch_id, la_instance_id, la_binding_version, la_claimed_at) = 0)
+        (job_id IS NOT NULL AND num_nonnulls(la_dispatch_id, la_instance_id, la_binding_version, la_claimed_at, la_admitted_at) = 0)
         OR (job_id IS NULL AND num_nonnulls(tenant_id, la_dispatch_id, la_instance_id, la_binding_version) = 4
-            AND la_binding_version >= 0 AND (claim_id IS NULL) = (la_claimed_at IS NULL))
+            AND la_binding_version >= 0 AND (claim_id IS NULL) = (la_claimed_at IS NULL)
+            AND (la_admitted_at IS NULL OR la_claimed_at IS NOT NULL))
     );
 
 CREATE UNIQUE INDEX delivery_receipts_la_dispatch_instance_idx

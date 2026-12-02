@@ -45,6 +45,7 @@ func FanoutPrivateLA(ctx context.Context, store privateLAFanoutStore, job model.
 type privateLADispatchStore interface {
 	ClaimPrivateLAAttempt(context.Context, uuid.UUID, string, string, uuid.UUID) (storage.PrivateLAAttempt, error)
 	CheckPrivateLAAttempt(context.Context, uuid.UUID, string, string, uuid.UUID) (storage.PrivateLAAttempt, error)
+	AdmitPrivateLAAttempt(context.Context, uuid.UUID, string, string, uuid.UUID, storage.PrivateLAAttempt) error
 	ApplyPrivateLAOutcome(context.Context, model.DeliveryReceipt) error
 }
 
@@ -96,32 +97,27 @@ func sendPrivateLA(ctx context.Context, store privateLADispatchStore, routes pri
 		Private:            &attempt.PrivateLiveActivityIdentity,
 		RequestUpdateToken: attempt.Platform == model.APNS && attempt.Job.Action == model.LiveActivityActionStart && attempt.SupportsBroadcastChannels,
 	}
-	check := func(ctx context.Context) (storage.PrivateLAAttempt, error) {
-		var current storage.PrivateLAAttempt
-		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
-			var err error
-			current, err = store.CheckPrivateLAAttempt(ctx, job.TenantID, job.DispatchID, id, claimID)
-			return err
-		})
-		return current, err
-	}
 	err := routes.SendPrivateLiveActivity(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, request, func(ctx context.Context, ref model.ProviderRef, version int64) error {
-		current, err := check(ctx)
+		if ref != attempt.ProviderRef || version != attempt.CredentialVersion {
+			return model.ErrProviderAdmission
+		}
+		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+			return store.AdmitPrivateLAAttempt(ctx, job.TenantID, job.DispatchID, id, claimID, attempt)
+		})
 		switch {
 		case errors.Is(err, storage.ErrPrivateLAAttemptStale), errors.Is(err, storage.ErrPrivateLAAttemptDone):
 			return model.ErrProviderAdmission
 		case err != nil:
 			return model.ErrProviderAdmissionCheck
-		case ref != current.ProviderRef || version != current.CredentialVersion || attempt.Token != current.Token ||
-			attempt.TokenID != current.TokenID || attempt.PrivateLiveActivityIdentity != current.PrivateLiveActivityIdentity ||
-			attempt.Platform != current.Platform ||
-			attempt.SupportsBroadcastChannels != current.SupportsBroadcastChannels:
-			return model.ErrProviderAdmission
 		}
 		return nil
 	})
 	if errors.Is(err, model.ErrProviderRouteUnavailable) {
-		if _, checkErr := check(ctx); errors.Is(checkErr, storage.ErrPrivateLAAttemptStale) {
+		checkErr := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+			_, err := store.CheckPrivateLAAttempt(ctx, job.TenantID, job.DispatchID, id, claimID)
+			return err
+		})
+		if errors.Is(checkErr, storage.ErrPrivateLAAttemptStale) {
 			return checkErr
 		}
 	}

@@ -33,6 +33,17 @@ func (s *privateLATestStore) CheckPrivateLAAttempt(_ context.Context, tenant uui
 	return s.check()
 }
 
+func (s *privateLATestStore) AdmitPrivateLAAttempt(ctx context.Context, tenant uuid.UUID, dispatchID, id string, claim uuid.UUID, expected storage.PrivateLAAttempt) error {
+	current, err := s.CheckPrivateLAAttempt(ctx, tenant, dispatchID, id, claim)
+	if err != nil {
+		return err
+	}
+	if !expected.MatchesAdmission(current) {
+		return storage.ErrPrivateLAAttemptStale
+	}
+	return nil
+}
+
 func (s *privateLATestStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model.DeliveryReceipt) error {
 	if err := ctx.Err(); err != nil {
 		return err

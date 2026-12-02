@@ -97,6 +97,9 @@ func privateLAClaims(t *testing.T, store *PostgresStore, d *LiveActivityDispatch
 		if err != nil || attempt.InstanceID == uuid.Nil {
 			t.Fatalf("claim: %+v, %v", attempt, err)
 		}
+		if err := store.AdmitPrivateLAAttempt(t.Context(), d.TenantID, d.ID, id, claimID, attempt); err != nil {
+			t.Fatalf("admit private LA attempt: %v", err)
+		}
 		receipts[attempt.TokenID] = model.DeliveryReceipt{TenantID: d.TenantID, JobID: d.ID, ID: id, ClaimID: claimID,
 			Status: model.DeliveryStatusSuccess}
 	}
@@ -277,6 +280,144 @@ func TestPostgresPrivateLAFCMTopicMembershipAndEndpointReuse(t *testing.T) {
 		SELECT invalidated_at IS NOT NULL FROM live_activity_tokens WHERE tenant_id = $1 AND id = $2`,
 		tenant, token).Scan(&invalidated); err != nil || !invalidated {
 		t.Fatalf("late definitive rejection after topic deletion = %t, %v", invalidated, err)
+	}
+}
+
+func TestPostgresPrivateLAStartConfirmationAfterAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		platform  model.Platform
+		claimed   bool
+		admitted  bool
+		outcome   model.DeliveryStatus
+		revoke    string
+		noRefresh bool
+		wantBound bool
+	}{
+		{name: "accepted APNs", claimed: true, admitted: true, outcome: model.DeliveryStatusSuccess, wantBound: true},
+		{name: "admitted APNs", claimed: true, admitted: true, wantBound: true},
+		{name: "unknown admitted APNs", claimed: true, admitted: true, outcome: model.DeliveryStatusUnknown, wantBound: true},
+		{name: "unknown unadmitted APNs", claimed: true, outcome: model.DeliveryStatusUnknown},
+		{name: "claimed unadmitted APNs", claimed: true},
+		{name: "pending APNs"},
+		{name: "rotated APNs", claimed: true, admitted: true, outcome: model.DeliveryStatusSuccess, revoke: "rotation"},
+		{name: "changed APNs owner", claimed: true, admitted: true, outcome: model.DeliveryStatusSuccess, revoke: "owner"},
+		{name: "revoked APNs consent", claimed: true, admitted: true, outcome: model.DeliveryStatusSuccess, revoke: "consent"},
+		{name: "late FCM success", platform: model.FCM, claimed: true, admitted: true, outcome: model.DeliveryStatusSuccess, wantBound: true},
+		{name: "unadmitted FCM success", platform: model.FCM, claimed: true, outcome: model.DeliveryStatusSuccess, noRefresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, tenant := privateLAFixture(t)
+			ctx := t.Context()
+			device := privateLADevice(t, store, tenant, nil)
+			platform, role := model.APNS, model.LiveActivityTokenTypeStart
+			if tc.platform == model.FCM {
+				platform, role = model.FCM, model.LiveActivityTokenTypeUpdate
+			}
+			route := pushRegistrationTestProvider(t, store, tenant, platform, "production", "project")
+			registrationID := privateLAToken(t, store, tenant, device.ID, route, platform, string(role), "aabb", "match")
+			start := privateLARequest(tenant, "activity", model.LiveActivityActionStart)
+			start.UserUID, start.ActivityType = device.UID, "match"
+			start.Options = []byte(`{"alert":{"title":"Match"},"attributesType":"MatchAttributes","attributes":{}}`)
+			dispatch := privateLADispatch(t, store, start, 1)
+			var instanceID uuid.UUID
+			receipt := model.DeliveryReceipt{TenantID: tenant, JobID: dispatch.ID, ClaimID: uuid.New(), Status: tc.outcome}
+			if err := store.db.QueryRowContext(ctx, `
+				SELECT id, la_instance_id FROM delivery_receipts WHERE tenant_id = $1 AND la_dispatch_id = $2`,
+				tenant, dispatch.ID).Scan(&receipt.ID, &instanceID); err != nil {
+				t.Fatal(err)
+			}
+			var attempt PrivateLAAttempt
+			if tc.claimed {
+				var err error
+				attempt, err = store.ClaimPrivateLAAttempt(ctx, tenant, dispatch.ID, receipt.ID, receipt.ClaimID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.admitted {
+				if err := store.AdmitPrivateLAAttempt(ctx, tenant, dispatch.ID, receipt.ID, receipt.ClaimID, attempt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.outcome != "" && platform == model.APNS {
+				if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if !tc.noRefresh {
+				id := uuid.MustParse(registrationID)
+				rawToken := "aabb"
+				if tc.revoke == "rotation" {
+					rawToken = "ccdd"
+				}
+				confirmed, err := store.UpdateLiveActivityRegistration(ctx, tenant, device.ID, TenantLiveActivityRegistrationChange{
+					TenantPushRegistrationChange: TenantPushRegistrationChange{
+						OperationID: uuid.New(), ProviderConfigID: route, Token: rawToken,
+						ExpectedRegistrationID: &id, ExpectedRegistrationVersion: 1,
+					},
+					ExpectedOwnershipVersion: device.OwnershipVersion, Role: role,
+				})
+				if err != nil || confirmed.RegistrationVersion != 2 || (confirmed.ID != id) != (tc.revoke == "rotation") {
+					t.Fatalf("confirm or rotate start endpoint = %+v, %v", confirmed, err)
+				}
+			}
+			switch tc.revoke {
+			case "owner":
+				owner, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "account", ExternalID: "new"}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.IdentifyInstallation(ctx, tenant, device.ID, InstallationOwnershipChange{
+					OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
+				}, InstallationIdentification{UID: &owner.UID}); err != nil {
+					t.Fatal(err)
+				}
+			case "consent":
+				if _, err := store.UpdateLiveActivitySetting(ctx, tenant, device.ID, "match", TenantLiveActivitySettingChange{
+					OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion, ExpectedBindingVersion: 1,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.noRefresh && (tc.outcome == "" && tc.claimed || platform == model.FCM) {
+				if err := store.AdmitPrivateLAAttempt(ctx, tenant, dispatch.ID, receipt.ID, receipt.ClaimID, attempt); !errors.Is(err, ErrPrivateLAAttemptStale) {
+					t.Fatalf("fresh provider attempt after confirmation = %v", err)
+				}
+			}
+
+			update := privateLARequest(tenant, start.ActivityID, model.LiveActivityActionUpdate)
+			if tc.wantBound {
+				if _, _, err := store.CreatePrivateLADispatch(ctx, update); !errors.Is(err, Errors.Conflict) {
+					t.Fatalf("update waiting for admitted start = %v", err)
+				}
+			}
+			binding := PrivateLAUpdateBinding{
+				TenantID: tenant, DeviceID: device.ID, OwnershipVersion: device.OwnershipVersion,
+				ActivityID: start.ActivityID, InstanceID: instanceID, LocalActivityID: "local", Token: "abcd",
+			}
+			if platform == model.FCM {
+				if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
+					t.Fatal(err)
+				}
+				binding.RegistrationID, binding.Token = registrationID, ""
+			}
+			bound, err := store.BindPrivateLAUpdate(ctx, binding)
+			if tc.wantBound {
+				if err != nil || bound.RegistrationID == "" || bound.BindingVersion != 1 {
+					t.Fatalf("late binding after unchanged endpoint confirmation = %+v, %v", bound, err)
+				}
+				privateLADispatch(t, store, update, 1)
+			} else {
+				if !errors.Is(err, Errors.NotFound) {
+					t.Fatalf("binding for an ineligible start = %+v, %v", bound, err)
+				}
+				if got := privateLADispatch(t, store, update, 0); got.Status != "COMPLETED" {
+					t.Fatalf("update waiting for an ineligible start = %s", got.Status)
+				}
+			}
+		})
 	}
 }
 
@@ -830,6 +971,84 @@ func TestPostgresPrivateLARevokedStartCannotKeepUpdateWaiting(t *testing.T) {
 			}
 			if got := privateLADispatch(t, store, update, 0); got.Status != "COMPLETED" {
 				t.Fatalf("update after revoking pending start consent = %s", got.Status)
+			}
+		})
+	}
+}
+
+func TestPostgresPrivateLAReplacementPreservesAcceptedEnd(t *testing.T) {
+	for _, target := range []string{"direct", "topic"} {
+		t.Run(target, func(t *testing.T) {
+			store, tenant := privateLAFixture(t)
+			ctx := t.Context()
+			device := privateLADevice(t, store, tenant, nil)
+			route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "project")
+			token := privateLAToken(t, store, tenant, device.ID, route, model.FCM, "update", "endpoint", "match")
+
+			start := privateLARequest(tenant, "first", model.LiveActivityActionStart)
+			start.ActivityType = "match"
+			if target == "direct" {
+				start.UserUID = device.UID
+			} else {
+				start.TopicID = "matches"
+				if _, err := store.CreateTenantTopic(ctx, tenant, start.TopicID, "Matches"); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.SetTenantTopicMembership(ctx, tenant, device.UID, start.TopicID, TopicMembershipLaneAll, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := privateLADispatch(t, store, start, 1)
+			firstReceipt := privateLAClaims(t, store, first)[token]
+			instance, err := store.CheckPrivateLAAttempt(ctx, tenant, first.ID, firstReceipt.ID, firstReceipt.ClaimID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.ApplyPrivateLAOutcome(ctx, firstReceipt); err != nil {
+				t.Fatal(err)
+			}
+			end := privateLADispatch(t, store, privateLARequest(tenant, start.ActivityID, model.LiveActivityActionEnd), 1)
+
+			guard, err := store.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer guard.Rollback()
+			var locked int
+			if err := guard.QueryRowContext(ctx, `
+				SELECT 1 FROM live_activity_jobs WHERE tenant_id = $1 AND id = $2 AND ending_at IS NOT NULL FOR UPDATE`,
+				tenant, first.LiveActivityJobID).Scan(&locked); err != nil {
+				t.Fatal(err)
+			}
+
+			replacement := start
+			replacement.ActivityID, replacement.OperationID = "replacement", uuid.New()
+			startCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			newJob, newDispatch, err := store.CreatePrivateLADispatch(startCtx, replacement)
+			cancel()
+			if err != nil || newDispatch.TotalCount != 1 || newJob.Status != model.LiveActivityJobStatusActive {
+				t.Fatalf("replacement during an accepted end = %+v, %+v, %v", newJob, newDispatch, err)
+			}
+			if err := guard.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+
+			endReceipt := privateLAClaims(t, store, end)[token]
+			attempt, err := store.CheckPrivateLAAttempt(ctx, tenant, end.ID, endReceipt.ID, endReceipt.ClaimID)
+			if err != nil || attempt.InstanceID != instance.InstanceID || attempt.Job.Action != model.LiveActivityActionEnd {
+				t.Fatalf("accepted end after replacement = %+v, %v", attempt, err)
+			}
+			if err := store.ApplyPrivateLAOutcome(ctx, endReceipt); err != nil {
+				t.Fatal(err)
+			}
+			oldJob, err := store.GetPrivateLAJob(ctx, tenant, start.ActivityID)
+			if err != nil || oldJob.Status != model.LiveActivityJobStatusClosed {
+				t.Fatalf("old activity after ending = %+v, %v", oldJob, err)
+			}
+			newReceipt := privateLAClaims(t, store, newDispatch)[token]
+			attempt, err = store.CheckPrivateLAAttempt(ctx, tenant, newDispatch.ID, newReceipt.ID, newReceipt.ClaimID)
+			if err != nil || attempt.InstanceID == instance.InstanceID || attempt.Job.Action != model.LiveActivityActionStart {
+				t.Fatalf("replacement start after old end completes = %+v, %v", attempt, err)
 			}
 		})
 	}
