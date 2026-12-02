@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"testing"
@@ -11,6 +12,133 @@ import (
 	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
+
+func TestPostgresMappedLiveActivityMigration(t *testing.T) {
+	ctx := t.Context()
+	migration, db := newTenantMigrationFixture(t)
+	if err := migration.Migrate(36); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
+	tenant, foreignTenant := uuid.New(), uuid.New()
+	owner, legacyDevice, nativeDevice := uuid.New(), uuid.New(), uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'deleted owner'), ($2, 'active owner')`, tenant, foreignTenant); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "test-project")
+	foreignRoute := pushRegistrationTestProvider(t, store, foreignTenant, model.FCM, "production", "test-project")
+	if _, err := db.ExecContext(ctx, `
+		WITH owners AS (
+		    INSERT INTO users (tenant_id, uid, kind, deleted_at)
+		    VALUES ($1, $3, 'identified', '2026-01-03Z'), ($2, $3, 'identified', NULL)
+		)
+		INSERT INTO tenant_devices (tenant_id, id, user_uid, origin, retired_at)
+		VALUES ($1, $4, $3, 'legacy', '2026-01-02Z'), ($1, $5, $3, 'registered', '2026-01-02Z'),
+		       ($2, $4, $3, 'legacy', NULL)
+	`, tenant, foreignTenant, owner, legacyDevice, nativeDevice); err != nil {
+		t.Fatal(err)
+	}
+	legacyUUID, nativeID, foreignID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	if _, err := db.ExecContext(ctx, `
+		WITH fixture (activity_id, id, tenant_id, device_id, provider_config_id) AS (
+		    VALUES ('legacy-text', 'erased-fcm-endpoint', $1::uuid, $2::uuid, $3::uuid),
+		           ('legacy-uuid', $4, $1, $2, $3), ('native', $5, $1, $6, $3), ('foreign', $7, $8, $2, $9)
+		), history AS (
+		    INSERT INTO live_activity_tokens (id, tenant_id, device_id, provider_config_id, platform, token_type,
+		        token, registration_version, created_at, last_seen_at, superseded_at, invalidated_at)
+		    SELECT id, tenant_id, device_id, provider_config_id, 'fcm', 'update', '', 2, '2026-01-01Z', '2026-01-02Z', '2026-01-03Z', '2026-01-03Z'
+		    FROM fixture RETURNING id
+		)
+		INSERT INTO live_activity_token_activities (activity_id, token_id, created_at, last_seen_at)
+		SELECT activity_id, id, '2026-01-01Z', '2026-01-02Z' FROM fixture JOIN history USING (id)
+	`, tenant, legacyDevice, route, legacyUUID, nativeID, nativeDevice, foreignID, foreignTenant, foreignRoute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		WITH owner AS (INSERT INTO users (id) VALUES ('unmapped-owner'))
+		INSERT INTO live_activity_tokens (id, user_id, platform, token_type, token, created_at, last_seen_at)
+		VALUES ('unmapped-token', 'unmapped-owner', 'fcm', 'update', 'unmapped-token', now(), now())
+	`); err != nil {
+		t.Fatal(err)
+	}
+	mapperID := privateLAToken(t, store, foreignTenant, legacyDevice, foreignRoute, model.FCM, "update", "mapped-active-endpoint", "")
+	if err := migration.Up(); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("upgrade preserves activity history", func(t *testing.T) {
+		cases := []struct {
+			activity, oldID string
+			rekey           bool
+		}{
+			{"legacy-text", "erased-fcm-endpoint", true}, {"legacy-uuid", legacyUUID, true},
+			{"native", nativeID, false}, {"foreign", foreignID, false},
+		}
+		for _, tc := range cases {
+			var newID string
+			var oldKeyExists bool
+			err := db.QueryRowContext(ctx, `
+				SELECT t.id, EXISTS (SELECT 1 FROM live_activity_tokens WHERE id = $2)
+				FROM live_activity_tokens t JOIN live_activity_token_activities a ON a.token_id = t.id
+				WHERE a.activity_id = $1 AND a.created_at = '2026-01-01Z' AND a.last_seen_at = '2026-01-02Z'
+				  AND t.token = '' AND t.public_registration_id IS NULL AND t.registration_version = 2 AND t.invalidated_at = '2026-01-03Z'
+			`, tc.activity, tc.oldID).Scan(&newID, &oldKeyExists)
+			if err != nil {
+				t.Fatalf("read preserved activity %q: %v", tc.activity, err)
+			}
+			if _, err := uuid.Parse(newID); err != nil || (newID != tc.oldID) != tc.rekey || oldKeyExists == tc.rekey {
+				t.Fatalf("activity %q linked to %q with original key %q present = %t, want rekey = %t", tc.activity, newID, tc.oldID, oldKeyExists, tc.rekey)
+			}
+		}
+		var unmappedPreserved bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM live_activity_tokens WHERE id = 'unmapped-token' AND token = 'unmapped-token' AND tenant_id IS NULL
+		)`).Scan(&unmappedPreserved); err != nil || !unmappedPreserved {
+			t.Fatalf("unmapped registration preserved = %t, %v", unmappedPreserved, err)
+		}
+	})
+
+	t.Run("rollback waits for mapper", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		writer, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Rollback()
+		var writerPID int
+		if err := writer.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&writerPID); err != nil {
+			t.Fatal(err)
+		}
+		publicID := uuid.New()
+		if _, err := writer.ExecContext(ctx, `UPDATE live_activity_tokens SET public_registration_id = $1 WHERE id = $2`, publicID, mapperID); err != nil {
+			t.Fatal(err)
+		}
+		var rollbackErr error
+		rollbackDone := make(chan struct{})
+		go func() {
+			defer close(rollbackDone)
+			rollbackErr = migration.Steps(-1)
+		}()
+		defer func() {
+			_ = writer.Rollback()
+			<-rollbackDone
+		}()
+		waitForPrivateLALock(t, ctx, db, writerPID)
+		if err := writer.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		<-rollbackDone
+		var migrationErr database.Error
+		var pgErr *pq.Error
+		if !errors.As(rollbackErr, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
+			t.Fatalf("rollback with a committed mapped registration ID: %v", rollbackErr)
+		}
+		var persisted uuid.UUID
+		if err := db.QueryRowContext(ctx, `SELECT public_registration_id FROM live_activity_tokens WHERE id = $1`, mapperID).Scan(&persisted); err != nil || persisted != publicID {
+			t.Fatalf("mapped registration ID = %v, want %v: %v", persisted, publicID, err)
+		}
+	})
+}
 
 func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 	ctx := t.Context()

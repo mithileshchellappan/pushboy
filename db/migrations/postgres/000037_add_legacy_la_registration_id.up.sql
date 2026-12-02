@@ -1,3 +1,5 @@
+BEGIN;
+
 ALTER TABLE live_activity_tokens
     ADD COLUMN public_registration_id UUID,
     ADD CONSTRAINT live_activity_tokens_public_registration_check
@@ -11,3 +13,12 @@ ALTER TABLE live_activity_token_activities
     DROP CONSTRAINT live_activity_token_activities_token_id_fkey,
     ADD CONSTRAINT live_activity_token_activities_token_id_fkey
         FOREIGN KEY (token_id) REFERENCES live_activity_tokens(id) ON UPDATE CASCADE ON DELETE CASCADE;
+
+UPDATE live_activity_tokens t
+SET id = gen_random_uuid()::text
+FROM tenant_devices d
+JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid
+WHERE t.tenant_id = d.tenant_id AND t.device_id = d.id
+    AND d.origin = 'legacy' AND u.deleted_at IS NOT NULL AND t.token = '';
+
+COMMIT;
