@@ -87,7 +87,7 @@ Run the server:
 go run ./cmd/pushboy
 ```
 
-An empty database initializes on startup. For an existing older schema, follow the [offline migration instructions](docs/setup.md#upgrade-and-rollback) before starting the app. Check the process:
+An empty database initializes on startup. For an existing older schema, follow the [offline migration instructions](docs/setup.md#upgrade-and-rollback) and [backfill verified legacy registrations](docs/setup.md#backfill-legacy-registrations). Check the process:
 
 ```bash
 curl http://localhost:8080/v1/ping

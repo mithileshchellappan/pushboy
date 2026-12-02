@@ -137,7 +137,7 @@ For a Compose deployment, with the old service stopped, use the target release c
 docker compose run --rm pushboy migrate
 ```
 
-The migration runs offline. It preserves unassigned legacy jobs, activities, dispatches, and receipts with their status at shutdown. A legacy `SCHEDULED` send stays `SCHEDULED` even after its due time. Tenant workers skip these rows, and tenant API calls cannot retrieve them. Historical registrations also remain outside the tenant API until explicitly mapped to the correct project and provider route.
+The migration runs offline. It preserves unassigned legacy jobs, activities, dispatches, and receipts with their status at shutdown. A legacy `SCHEDULED` send stays `SCHEDULED` even after its due time. Tenant workers skip these rows, and tenant API calls cannot retrieve them. Historical registrations remain outside the tenant API until the [registration backfill](#backfill-legacy-registrations) assigns them to the verified tenant and route.
 
 On the restored copy, compare token counts, invalidation state, and topic memberships in each delivery lane. Use a test provider and an active mapped legacy registration subscribed to a topic. For both a user send and a topic publish, require a `SUCCESS` receipt for that `RegistrationID` from `GET /v1/notifications/{jobID}/receipts`. A job can reach `COMPLETED` with zero recipients or a `SKIPPED` receipt. Check that the same account can claim its old endpoint on a new installation and another tenant cannot. Production cutover stays blocked until these checks pass. [Issue #52](https://github.com/mithileshchellappan/pushboy/issues/52)
 
@@ -158,6 +158,32 @@ Migration 26 is forward-only. To roll back, stop Pushboy and back up the upgrade
 Migration 30 combines both legacy subscription tables in `user_topic_subscriptions`. Stop older binaries before upgrading. Each lane keeps its original ID and subscription time. Historical memberships stay unassigned to a tenant. The downgrade can reconstruct the old tables while all memberships are unassigned. While tenant memberships exist, use the pre-upgrade backup to return to the older release.
 
 Migration 33 supports tenant topic jobs. Before the first such job is accepted, the down migration can restore schema 32. Once a tenant topic job exists, the down migration refuses to discard its delivery history. To return to schema 32 at that point, restore the pre-upgrade backup.
+
+### Backfill legacy registrations
+
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 37. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+
+Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
+
+```csv
+lane,legacy_registration_id,legacy_user_id,user_uid,provider_config_id
+```
+
+- Use `push` for `tokens` and `live_activity` for `live_activity_tokens`. In a read-only session on the upgraded copy, take `id` and `user_id` from the row with `tenant_id IS NULL` as `legacy_registration_id` and `legacy_user_id`. Include the source `platform` in your private verification inventory.
+- Resolve the source user to an existing identified `user_uid` in the destination tenant using verified account records. An anonymous installation keeps its own UID. Resolve the legacy registration to the destination `provider_config_id` using the original sender configuration and verified app ownership. For APNs, check the bundle ID and sandbox or production environment. For FCM, check the target project. The source platform alone cannot establish the route. Leave ambiguous registrations out of the CSV.
+- Write destination UUIDs in lowercase hyphenated form. A CSV writer preserves commas and quotes in legacy IDs. Leave IDs containing a line feed out of the manifest because CSV parsing normalizes embedded CRLF to LF. Store it privately, for example in a restricted directory with file mode `0600`. Live Activity source IDs can contain the endpoint token. Keep the CSV and its source inventory out of logs, tickets, and shell history.
+
+Set `PUSHBOY_TENANT_ID` to the verified tenant UUID printed by bootstrap.
+
+```bash
+./pushboy backfill-registrations "$PUSHBOY_TENANT_ID" /private/path/mapping.csv
+```
+
+Each newly mapped registration gets its own legacy installation. Several registrations owned by one account can therefore produce several installations. The command assigns the listed registrations to the specified tenant and preserves their stored validity and expiry. It leaves unrelated registrations and historical jobs, activities, receipts, and consent records in place. A rejected file rolls back as a unit. The command reports `mapped` and `already_mapped`. Replaying the same file preserves the original bindings, including after a handoff. A row deleted since the first run, or scoped without verifiable mapping history, causes the file to fail. Keep the approved files and counts in restricted storage for reconciliation. Correct the reported CSV line on validation failures. For an endpoint conflict, check for duplicates both within the file and against registrations on the same provider route. Compare APNs tokens in lowercase and check the token role for Live Activities.
+
+APNs push-to-start and FCM update endpoints support an explicit installation handoff. A legacy per-activity APNs update token keeps its historical activity association. A new per-activity update token must be bound to the reserved instance for that tenant activity through the [update-binding API](#private-live-activities).
+
+Verify topic memberships separately. The existing legacy subscription rows record membership for each lane and remain unassigned to a tenant. Review the user and topic mappings and establish authorized tenant memberships through the [membership API](#topic-membership) for the verified lanes before testing fanout. Backfilling an endpoint cannot establish topic membership or Live Activity auto-start consent. Rehearse on a backup from the deployment’s actual schema version before scheduling cutover.
 
 ### Recover from a refused migration 29 rollback
 

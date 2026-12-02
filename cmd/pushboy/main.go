@@ -38,10 +38,18 @@ func main() {
 
 	upgrade := len(os.Args) == 2 && os.Args[1] == "migrate"
 	bootstrap := len(os.Args) == 3 && os.Args[1] == "bootstrap"
-	if len(os.Args) > 1 && !upgrade && !bootstrap {
-		fmt.Fprintln(os.Stderr, "usage: pushboy [migrate | bootstrap <app-name> | --version]")
+	backfill := len(os.Args) == 4 && os.Args[1] == "backfill-registrations"
+	if len(os.Args) > 1 && !upgrade && !bootstrap && !backfill {
+		fmt.Fprintln(os.Stderr, "usage: pushboy [migrate | bootstrap <app-name> | backfill-registrations <tenant-uuid> <mapping.csv> | --version]")
 		os.Exit(2)
 	}
+	if backfill {
+		if err := runRegistrationBackfill(os.Args[2], os.Args[3]); err != nil {
+			log.Fatalf("backfill-registrations: %v", err)
+		}
+		return
+	}
+
 	cfg := config.Load()
 	store, err := storage.OpenPostgresStore(cfg.DatabaseURL, upgrade, cfg.DatabaseMaxOpenConns)
 	if err != nil {
