@@ -1,10 +1,8 @@
 package storage
 
 import (
-	"errors"
+	"os"
 	"testing"
-
-	"github.com/golang-migrate/migrate/v4"
 )
 
 func TestPostgresLegacyUpgradeToLatest(t *testing.T) {
@@ -21,6 +19,7 @@ func TestPostgresLegacyUpgradeToLatest(t *testing.T) {
 	})
 
 	t.Run("populated", func(t *testing.T) {
+		const consolidationVersion = 30
 		m, db := newTenantMigrationFixture(t)
 		if err := m.Migrate(releaseVersion); err != nil {
 			t.Fatalf("prepare release schema: %v", err)
@@ -104,48 +103,46 @@ func TestPostgresLegacyUpgradeToLatest(t *testing.T) {
 			{name: "Live Activity channels", before: `SELECT activity_id, topic_id, channel_id, created_at
 			    FROM live_activity_channels`},
 		}
-		snapshot := func(name, query string) string {
+		snapshot := func(version uint, name, query string) string {
 			t.Helper()
 			var state string
 			statement := `SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data), '[]'::jsonb)::text
 			    FROM (SELECT to_jsonb(legacy) AS row_data FROM (` + query + `) legacy) snapshot`
 			if err := db.QueryRowContext(ctx, statement).Scan(&state); err != nil {
-				t.Fatalf("read %s: %v", name, err)
+				t.Fatalf("read %s at version %d: %v", name, version, err)
 			}
 			return state
 		}
 		before := make(map[string]string, len(checks))
 		for _, check := range checks {
-			before[check.name] = snapshot(check.name, check.before)
+			before[check.name] = snapshot(releaseVersion, check.name, check.before)
 		}
-		var upgradedVersion uint
-		for _, attempt := range []struct {
-			name string
-			err  error
-		}{{name: "upgrade"}, {name: "retry", err: migrate.ErrNoChange}} {
-			err := m.Up()
-			if !errors.Is(err, attempt.err) {
-				t.Fatalf("migration %s: got %v, want %v", attempt.name, err, attempt.err)
+		version := uint(releaseVersion)
+		for {
+			err := m.Steps(1)
+			if err == os.ErrNotExist {
+				break
 			}
-			version, dirty, err := m.Version()
-			if version <= releaseVersion || dirty || err != nil {
-				t.Fatalf("%s left version = %d, dirty = %t, error = %v", attempt.name, version, dirty, err)
+			if err != nil {
+				t.Fatalf("apply migration after version %d: %v", version, err)
 			}
-			if upgradedVersion == 0 {
-				upgradedVersion = version
+			nextVersion, dirty, err := m.Version()
+			if err != nil || dirty || nextVersion <= version {
+				t.Fatalf("migration after version %d left version = %d, dirty = %t, error = %v", version, nextVersion, dirty, err)
 			}
-			if version != upgradedVersion {
-				t.Fatalf("%s changed version from %d to %d", attempt.name, upgradedVersion, version)
-			}
+			version = nextVersion
 			for _, check := range checks {
-				query := check.after
-				if query == "" {
-					query = check.before
+				query := check.before
+				if version >= consolidationVersion && check.after != "" {
+					query = check.after
 				}
-				if got := snapshot(check.name, query); got != before[check.name] {
-					t.Errorf("%s changed %s\nbefore: %s\nafter:  %s", attempt.name, check.name, before[check.name], got)
+				if got := snapshot(version, check.name, query); got != before[check.name] {
+					t.Fatalf("version %d changed %s\nbefore: %s\nafter:  %s", version, check.name, before[check.name], got)
 				}
 			}
+		}
+		if version < consolidationVersion {
+			t.Fatalf("upgrade stopped at version %d before consolidation at %d", version, consolidationVersion)
 		}
 	})
 }
