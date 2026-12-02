@@ -108,7 +108,7 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 				CASE WHEN u.normal_membership_id IS NOT NULL THEN u.uid END, u.normal_membership_id
 			FROM target_users u
 			JOIN tenant_devices d ON d.tenant_id = $1 AND d.user_uid = u.uid
-				AND d.origin = 'registered' AND d.retired_at IS NULL
+				AND d.retired_at IS NULL
 			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 			CROSS JOIN LATERAL (
@@ -304,7 +304,7 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 		), installation AS MATERIALIZED (
 			SELECT r.* FROM recipient r
 			JOIN tenant_devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id AND d.user_uid = r.user_uid
-				AND d.ownership_version = r.ownership_version AND d.origin = 'registered' AND d.retired_at IS NULL
+				AND d.ownership_version = r.ownership_version AND d.retired_at IS NULL
 			%s
 		), registration AS MATERIALIZED (
 			SELECT d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform, t.registration_version

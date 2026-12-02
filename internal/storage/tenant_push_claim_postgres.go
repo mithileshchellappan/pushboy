@@ -43,9 +43,10 @@ func checkPushEndpointBinding(ctx context.Context, tx *sql.Tx, tenantID, deviceI
 	var eligible bool
 	err := tx.QueryRowContext(ctx, `
 		SELECT t.registration_id, t.registration_version, d.ownership_version, t.token,
-		       d.origin = 'registered' AND d.retired_at IS NULL
+		       d.retired_at IS NULL AND (d.origin = 'registered' OR d.user_uid = target.user_uid)
 		FROM tokens t
 		JOIN tenant_devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
+		JOIN tenant_devices target ON target.tenant_id = t.tenant_id AND target.id = $4
 		WHERE t.tenant_id = $1 AND t.provider_config_id = $2 AND t.token_fingerprint = $3
 		  AND t.device_id <> $4 AND t.superseded_at IS NULL AND NOT t.is_deleted
 	`, tenantID, providerConfigID, fingerprint, deviceID).Scan(&source.RegistrationID, &source.RegistrationVersion,
@@ -112,7 +113,7 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 				return uuid.Nil, ErrPushRegistrationConflict
 			}
 			targetFound = true
-		} else if origin == "registered" && !retired && users[owner] != "" &&
+		} else if (origin == "registered" || owner == targetOwner) && !retired && users[owner] != "" &&
 			ownershipVersion == claim.Source.OwnershipVersion {
 			eligibleSourceID = id
 		}
@@ -146,6 +147,25 @@ func invalidatePushClaimSource(ctx context.Context, tx *sql.Tx, tenantID, device
 	}
 	if updated != 1 {
 		return ErrPushRegistrationConflict
+	}
+	return nil
+}
+
+func retireLegacyInstallationIfUnused(ctx context.Context, tx *sql.Tx, tenantID, deviceID uuid.UUID) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE tenant_devices d SET retired_at = clock_timestamp()
+		WHERE d.tenant_id = $1 AND d.id = $2 AND d.origin = 'legacy' AND d.retired_at IS NULL
+		  AND NOT EXISTS (
+		    SELECT 1 FROM tokens t WHERE t.tenant_id = d.tenant_id AND t.device_id = d.id
+		      AND t.superseded_at IS NULL AND NOT t.is_deleted
+		  )
+		  AND NOT EXISTS (
+		    SELECT 1 FROM live_activity_tokens t WHERE t.tenant_id = d.tenant_id AND t.device_id = d.id
+		      AND t.superseded_at IS NULL
+		  )
+	`, tenantID, deviceID)
+	if err != nil {
+		return fmt.Errorf("retire claimed legacy installation: %w", err)
 	}
 	return nil
 }

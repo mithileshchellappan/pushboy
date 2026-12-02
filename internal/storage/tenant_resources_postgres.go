@@ -364,7 +364,11 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 		`},
 		{"live activity endpoints", `
 			UPDATE live_activity_tokens t
-			SET token = '', token_fingerprint = NULL, registration_operation_id = NULL,
+			SET id = CASE WHEN d.origin = 'legacy'
+			                AND (t.id COLLATE "C" = t.token
+			                  OR (t.platform = 'apns' AND lower(t.id COLLATE "C") = t.token))
+			              THEN gen_random_uuid()::text ELSE t.id END,
+			    token = '', token_fingerprint = NULL, registration_operation_id = NULL,
 			    superseded_at = COALESCE(t.superseded_at, statement_timestamp()),
 			    invalidated_at = COALESCE(t.invalidated_at, statement_timestamp())
 			FROM tenant_devices d

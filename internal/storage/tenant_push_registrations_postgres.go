@@ -81,7 +81,7 @@ func (s *PostgresStore) ListTenantUserPushRegistrations(ctx context.Context, ten
 		LEFT JOIN (tenant_devices d
 			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 				AND t.superseded_at IS NULL AND NOT t.is_deleted)
-			ON d.tenant_id = u.tenant_id AND d.user_uid = u.uid AND d.origin = 'registered' AND d.retired_at IS NULL
+			ON d.tenant_id = u.tenant_id AND d.user_uid = u.uid AND d.retired_at IS NULL
 		WHERE u.tenant_id = $1 AND u.uid = $2 AND u.deleted_at IS NULL
 		ORDER BY t.registration_id
 	`, tenantID, userUID)
@@ -131,7 +131,7 @@ func (s *PostgresStore) InvalidateTenantUserPushRegistration(ctx context.Context
 		FROM tokens t
 		JOIN tenant_devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
 		WHERE t.tenant_id = $1 AND t.registration_id = $3 AND t.superseded_at IS NULL AND NOT t.is_deleted
-		  AND d.user_uid = $2 AND d.origin = 'registered' AND d.retired_at IS NULL
+		  AND d.user_uid = $2 AND d.retired_at IS NULL
 		FOR UPDATE OF d
 	`, tenantID, userUID, registrationID).Scan(&deviceID, &ownershipVersion)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -279,8 +279,13 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 		if err := checkPushEndpointBinding(ctx, tx, tenantID, deviceID, change.ProviderConfigID, fingerprint[:], token); err != nil {
 			return TenantPushRegistration{}, err
 		}
-	} else if err := invalidatePushClaimSource(ctx, tx, tenantID, sourceDeviceID, change.ProviderConfigID, claim.Source, fingerprint[:], token); err != nil {
-		return TenantPushRegistration{}, err
+	} else {
+		if err := invalidatePushClaimSource(ctx, tx, tenantID, sourceDeviceID, change.ProviderConfigID, claim.Source, fingerprint[:], token); err != nil {
+			return TenantPushRegistration{}, err
+		}
+		if err := retireLegacyInstallationIfUnused(ctx, tx, tenantID, sourceDeviceID); err != nil {
+			return TenantPushRegistration{}, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)

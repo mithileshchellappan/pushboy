@@ -61,7 +61,8 @@ func (s *PostgresStore) ListLiveActivityRegistrations(ctx context.Context, tenan
 		       t.invalidated_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp()),
 		       COALESCE(t.supports_broadcast_channels, false), t.last_seen_at, t.invalidated_at
 		FROM tenant_devices d
-		LEFT JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id AND t.superseded_at IS NULL
+		LEFT JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
+		    AND t.superseded_at IS NULL AND d.origin = 'registered'
 		WHERE d.tenant_id = $1 AND d.id = $2
 		ORDER BY t.id
 	`, tenantID, deviceID)
@@ -131,14 +132,10 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 		return registration, fmt.Errorf("begin live activity registration update: %w", err)
 	}
 	defer tx.Rollback()
-	var sourceDeviceID uuid.UUID
 	if source == nil {
-		err = lockLARegistrationDevice(ctx, tx, tenantID, deviceID, change.ExpectedOwnershipVersion)
-	} else {
-		sourceDeviceID, err = lockLAClaimDevices(ctx, tx, tenantID, deviceID, change, *source)
-	}
-	if err != nil {
-		return registration, err
+		if err := lockLARegistrationDevice(ctx, tx, tenantID, deviceID, change.ExpectedOwnershipVersion); err != nil {
+			return registration, err
+		}
 	}
 
 	token := change.Token
@@ -165,6 +162,13 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 	}
 
 	fingerprint := sha256.Sum256([]byte(token))
+	var sourceBinding liveActivityClaimSource
+	if source != nil {
+		sourceBinding, err = lockLAClaimDevices(ctx, tx, tenantID, deviceID, change, *source, fingerprint[:], token)
+		if err != nil {
+			return registration, err
+		}
+	}
 	digest := sha256.Sum256(fmt.Appendf(nil, "live-activity-registration\x00%d\x00%s\x00%d\x00%t\x00%s\x00%s\x00%t\x00%s",
 		change.ExpectedOwnershipVersion, expectedID, change.ExpectedRegistrationVersion, change.Disable,
 		change.ProviderConfigID, change.Role, change.SupportsBroadcastChannels, token))
@@ -245,7 +249,7 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 		if source == nil {
 			err = checkLAEndpointBinding(ctx, tx, tenantID, deviceID, registration, fingerprint[:], token)
 		} else {
-			err = retireLAClaimSource(ctx, tx, tenantID, sourceDeviceID, registration, *source, fingerprint[:], token)
+			err = retireLAClaimSource(ctx, tx, tenantID, sourceBinding, registration, *source, fingerprint[:], token)
 		}
 		if err != nil {
 			return registration, err
