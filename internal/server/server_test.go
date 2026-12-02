@@ -1,14 +1,20 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/mithileshchellappan/pushboy/internal/model"
+	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
 func TestRouterRequiresTenantKeyForEveryDataRoute(t *testing.T) {
@@ -41,5 +47,80 @@ func TestRouterRequiresTenantKeyForEveryDataRoute(t *testing.T) {
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/ping", nil))
 	if response.Code != http.StatusOK || response.Body.String() != "pong" {
 		t.Fatalf("GET /v1/ping = %d %q, want 200 pong", response.Code, response.Body.String())
+	}
+}
+
+type notificationRequestStore struct {
+	tenantStore
+	job storage.PublishJob
+}
+
+func (*notificationRequestStore) AuthenticateServerKey(context.Context, string) (storage.ServerKeyAccess, error) {
+	return storage.ServerKeyAccess{TenantID: uuid.New(), Scopes: []string{"send"}}, nil
+}
+
+func (s *notificationRequestStore) CreateTenantUserJob(_ context.Context, _ uuid.UUID, userID uuid.UUID, payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
+	s.job = storage.PublishJob{ID: uuid.NewString(), UserID: userID.String(), Payload: payload, ScheduledAt: scheduledAt}
+	return &s.job, nil
+}
+
+func (s *notificationRequestStore) CreateTenantTopicJob(_ context.Context, _ uuid.UUID, topicID string, payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
+	s.job = storage.PublishJob{ID: uuid.NewString(), TopicID: topicID, Payload: payload, ScheduledAt: scheduledAt}
+	return &s.job, nil
+}
+
+func TestNotificationRequestJSON(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	scheduled := `{"title":"Sale","scheduled_at":"` + future.Format(time.RFC3339) + `","data":{"scheduledAt":"app value"}}`
+	atLimit := scheduled + strings.Repeat(" ", (16<<10)-len(scheduled))
+	userID := uuid.NewString()
+	for _, route := range []struct {
+		path, userID, topicID string
+	}{
+		{path: "/v1/users/" + userID + "/send", userID: userID},
+		{path: "/v1/topics/promo/publish", topicID: "promo"},
+	} {
+		t.Run(route.path, func(t *testing.T) {
+			store := &notificationRequestStore{}
+			router := New(store, pipeline.NewMemoryPipeline[model.JobItem](4), nil, nil).setupRouter()
+			request := func(body string) *httptest.ResponseRecorder {
+				store.job = storage.PublishJob{}
+				req := httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer test-key")
+				res := httptest.NewRecorder()
+				router.ServeHTTP(res, req)
+				return res
+			}
+			for _, tc := range []struct {
+				name, body, message string
+			}{
+				{"camelCase schedule", `{"title":"Sale","scheduledAt":"` + future.Format(time.RFC3339) + `"}`, "Bad request"},
+				{"unknown field", `{"title":"Sale","imageUrl":"https://example.com/image.jpg"}`, "Bad request"},
+				{"second object", scheduled + `{}`, "Bad request"},
+				{"trailing malformed JSON", scheduled + `{`, "Bad request"},
+				{"over byte limit", atLimit + " ", "Bad request"},
+				{"empty schedule", `{"title":"Sale","scheduled_at":""}`, "invalid scheduled_at format"},
+				{"null schedule", `{"title":"Sale","scheduled_at":null}`, "invalid scheduled_at format"},
+				{"invalid schedule", `{"title":"Sale","scheduled_at":"tomorrow"}`, "invalid scheduled_at format"},
+				{"past schedule", `{"title":"Sale","scheduled_at":"2000-01-01T00:00:00Z"}`, "scheduled_at must be in the future"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					res := request(tc.body)
+					if res.Code != http.StatusBadRequest || !strings.HasPrefix(res.Body.String(), tc.message) || store.job.ID != "" {
+						t.Fatalf("got %d %q and job ID %q, want 400 with %q and no job", res.Code, res.Body.String(), store.job.ID, tc.message)
+					}
+				})
+			}
+			res := request(`{"title":"Sale"}`)
+			if res.Code != http.StatusAccepted || store.job.ID == "" || store.job.ScheduledAt != nil {
+				t.Fatalf("got %d %q and job %+v, want an immediate job when scheduled_at is omitted", res.Code, res.Body.String(), store.job)
+			}
+			res = request(atLimit)
+			job := store.job
+			if res.Code != http.StatusAccepted || job.UserID != route.userID || job.TopicID != route.topicID ||
+				job.ScheduledAt == nil || !job.ScheduledAt.Equal(future) || job.Payload.Data["scheduledAt"] != "app value" {
+				t.Fatalf("got %d %q and job %+v, want a scheduled job with custom data", res.Code, res.Body.String(), job)
+			}
+		})
 	}
 }

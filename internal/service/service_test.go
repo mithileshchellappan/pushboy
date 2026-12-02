@@ -20,8 +20,8 @@ func TestParseScheduledAt(t *testing.T) {
 		{name: "empty", raw: "", wantNil: true},
 		{name: "future utc", raw: futureUTC.Format(time.RFC3339), wantUTC: &futureUTC},
 		{name: "future offset converts to utc", raw: futureOffset.Format(time.RFC3339), wantUTC: ptrTime(futureOffset.UTC())},
-		{name: "invalid format", raw: "tomorrow", errContains: "invalid scheduledAt format"},
-		{name: "past", raw: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), errContains: "scheduledAt must be in the future"},
+		{name: "invalid format", raw: "tomorrow", errContains: "invalid scheduled_at format"},
+		{name: "past", raw: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), errContains: "scheduled_at must be in the future"},
 	}
 
 	for _, tt := range tests {

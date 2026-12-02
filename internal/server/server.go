@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"time"
@@ -174,7 +175,7 @@ func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Requ
 
 type SendNotificationRequest struct {
 	model.NotificationPayload
-	ScheduledAt string `json:"scheduled_at,omitempty"`
+	ScheduledAt json.RawMessage `json:"scheduled_at,omitempty"`
 }
 
 func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
@@ -200,9 +201,10 @@ func (s *Server) handlePublishToTopic(w http.ResponseWriter, r *http.Request, te
 }
 
 func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID, notFound string, createJob func(*model.NotificationPayload, *time.Time) (*storage.PublishJob, error)) {
-	var req SendNotificationRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
-		log.Printf("Error decoding notification payload: %v", err)
+	var req *SendNotificationRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || req == nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
@@ -212,12 +214,19 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	payload := &req.NotificationPayload
-	scheduledAt, err := service.ParseScheduledAt(req.ScheduledAt)
+	var schedule string
+	if req.ScheduledAt != nil {
+		if err := json.Unmarshal(req.ScheduledAt, &schedule); err != nil || schedule == "" {
+			http.Error(w, "invalid scheduled_at format, must be RFC3339", http.StatusBadRequest)
+			return
+		}
+	}
+	scheduledAt, err := service.ParseScheduledAt(schedule)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	payload := &req.NotificationPayload
 	job, err := createJob(payload, scheduledAt)
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {

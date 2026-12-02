@@ -38,10 +38,10 @@ func ParseScheduledAt(scheduledAt string) (*time.Time, error) {
 	}
 	t, err := time.Parse(time.RFC3339, scheduledAt)
 	if err != nil {
-		return nil, fmt.Errorf("invalid scheduledAt format, must be RFC3339 (e.g., 2025-01-15T10:00:00Z): %w", err)
+		return nil, fmt.Errorf("invalid scheduled_at format, must be RFC3339 (e.g., 2025-01-15T10:00:00Z): %w", err)
 	}
 	if t.Before(time.Now()) {
-		return nil, fmt.Errorf("scheduledAt must be in the future")
+		return nil, fmt.Errorf("scheduled_at must be in the future")
 	}
 	t = t.UTC()
 	return &t, nil
