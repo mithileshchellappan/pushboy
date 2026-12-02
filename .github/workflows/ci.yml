@@ -73,11 +73,13 @@ jobs:
                   ["storage", "TestPostgresResourceConsolidation/from-25"],
                   ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
                   ["storage", "TestPostgresTenantTopicPublishMigration"],
+                  ["storage", "TestPostgresTenantLiveActivityRegistrationMigration"],
                   ["server", "TestTenantUserSendIsolation"],
                   ["server", "TestTenantTopicPublish"],
                   ["server", "TestTenantTopicCRUD"],
                   ["server", "TestTenantServerKeyManagement"],
-                  ["server", "TestTenantLiveActivityChannelHTTP"]
+                  ["server", "TestTenantLiveActivityChannelHTTP"],
+                  ["server", "TestTenantLiveActivityRegistrationHTTP"]
                 ][]; . as [$package, $test] |
                   any($events[]; .Action == "pass" and
                     .Package == ("github.com/mithileshchellappan/pushboy/internal/" + $package) and

@@ -7,8 +7,8 @@ info:
     name: MIT
     url: https://opensource.org/license/mit/
   description: |
-    Use a tenant backend bearer key to manage users, installations, normal push
-    registrations, provider routes, topics and public APNs channels, and send notifications
+    Use a tenant backend bearer key to manage users, installations, normal push and Live
+    Activity registrations, provider routes, topics and public APNs channels, and send notifications
     to users and topics. The liveness check is public.
 servers:
   - url: http://localhost:8080
@@ -218,9 +218,10 @@ paths:
       description: |
         Requires a backend key with users:write scope. Deletion removes the user's identities
         and properties, releases the creation request ID, and retires installations the
-        user still owns along with their push registrations. Pending deliveries for the
-        user are skipped. The tenant can still read notification jobs and receipts by
-        job ID, with each affected job's payload set to null.
+        user still owns. Normal registrations and Live Activity settings for those installations
+        are removed, and Live Activity token values are erased while historical registration IDs
+        are retained. Pending deliveries for the user are skipped. The tenant can still read
+        notification jobs and receipts by job ID, with each affected job's payload set to null.
         An invalid, unknown, or foreign-tenant UID returns 404.
       security:
         - TenantKey: []
@@ -806,6 +807,173 @@ paths:
         "500": {$ref: "#/components/responses/TextError"}
         "503": {$ref: "#/components/responses/TextError"}
 
+  /v1/devices/{installationUUID}/live-activity-registrations:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    get:
+      tags: [Devices]
+      operationId: listInstallationLiveActivityRegistrations
+      summary: List an installation's current Live Activity registrations
+      description: Requires read scope. Returns metadata for current registrations, including disabled ones.
+      security: [{TenantKey: []}]
+      responses:
+        "200":
+          description: The installation's current Live Activity registrations.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/LiveActivityRegistration"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+    put:
+      tags: [Devices]
+      operationId: updateInstallationLiveActivityRegistration
+      summary: Register, confirm, rotate, or disable a Live Activity endpoint
+      description: |
+        Requires devices:write. Use an existing installation, its current ownership version,
+        and a provider configuration from the same tenant. Use role update for FCM and start
+        for APNs. APNs per-activity updates require a binding to a reserved activity
+        instance. An installation has one current FCM endpoint across all of its provider
+        routes. Each new endpoint starts at version 1. Confirmation keeps its ID.
+        Rotation keeps the provider kind and role, creates a new ID and preserves the old
+        row. Rotation within the same route moves explicit start settings to the replacement.
+        Changing the route or disabling the endpoint clears settings that selected it.
+        These changes advance affected binding versions.
+        Retry the latest accepted operation with its original operation ID and body while
+        its ownership and registration generation remain current. Registering an endpoint
+        alone leaves account ownership, topic membership, and auto-start settings unchanged.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/LiveActivityRegistrationChange"}
+      responses:
+        "200":
+          description: The resulting current registration.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LiveActivityRegistration"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409":
+          description: The ownership, registration or endpoint conflicts. Eligible exact reinstall collisions return a claim source.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [source]
+                additionalProperties: false
+                properties:
+                  source: {$ref: "#/components/schemas/PushClaimSource"}
+            text/plain:
+              schema: {type: string}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/live-activity-registrations/claim:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    post:
+      tags: [Devices]
+      operationId: claimInstallationLiveActivityRegistration
+      summary: Claim an exact Live Activity endpoint after reinstall
+      description: |
+        Requires devices:write. Provide the source from a registration conflict and the same
+        token, provider configuration, and role. APNs start and FCM update endpoints can
+        be reconciled, including a disabled current endpoint. Supply both installations'
+        current ownership and registration versions. The claim retires the source endpoint,
+        clears its start selections, and leaves other endpoints and account owners intact.
+        Only the target's own existing settings can follow a same-route rotation.
+        Retry the latest accepted claim with the same operation ID and body while the
+        target ownership and registration remain current.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LiveActivityRegistrationFields"
+              unevaluatedProperties: false
+              required: [source]
+              properties:
+                source: {$ref: "#/components/schemas/PushClaimSource"}
+                disable: {const: false}
+      responses:
+        "200":
+          description: The target installation's resulting registration.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LiveActivityRegistration"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/live-activity-settings/{activityType}:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+      - name: activityType
+        in: path
+        required: true
+        description: Case-sensitive activity type, without surrounding whitespace or control characters.
+        schema: {type: string, minLength: 1, maxLength: 128}
+    get:
+      tags: [Devices]
+      operationId: getInstallationLiveActivitySetting
+      summary: Get the installation's auto-start setting for an activity type
+      description: Requires read scope. An unset type returns autoStartEnabled false and bindingVersion 0.
+      security: [{TenantKey: []}]
+      responses:
+        "200": {$ref: "#/components/responses/InstallationLiveActivitySetting"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+    put:
+      tags: [Devices]
+      operationId: updateInstallationLiveActivitySetting
+      summary: Enable or disable auto-start for an activity type
+      description: |
+        Requires devices:write. Enabling selects an active APNs start or FCM update
+        registration on the same installation. An FCM endpoint can serve several types.
+        Disabling clears the selection for this type. Use the current ownership and
+        binding versions, or binding version 0 for an unset type. Retry the latest
+        accepted setting change with the same operation ID and body while the setting
+        and installation ownership remain current.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/LiveActivitySettingChange"}
+      responses:
+        "200": {$ref: "#/components/responses/InstallationLiveActivitySetting"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "410": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
   /v1/providers:
     get:
       tags: [Providers]
@@ -1349,6 +1517,12 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Installation"}
+    InstallationLiveActivitySetting:
+      description: The installation's auto-start selection for one activity type.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/LiveActivitySetting"}
+
     InstallationRegistration:
       description: Current registration metadata, including its version.
       content:
@@ -1635,6 +1809,88 @@ components:
         - properties: {expectedRegistrationVersion: {const: 0}, expectedRegistrationId: false}
         - required: [expectedRegistrationId]
           properties: {expectedRegistrationVersion: {minimum: 1}}
+
+    LiveActivityRegistration:
+      type: object
+      required: [id, providerConfigId, provider, role, registrationVersion, valid, supportsBroadcastChannels, confirmedAt]
+      properties:
+        id: {$ref: "#/components/schemas/NonzeroUUID"}
+        providerConfigId: {$ref: "#/components/schemas/NonzeroUUID"}
+        provider: {$ref: "#/components/schemas/Platform"}
+        role: {type: string, enum: [start, update]}
+        registrationVersion: {type: integer, format: int64, minimum: 1}
+        valid: {type: boolean}
+        supportsBroadcastChannels: {type: boolean}
+        confirmedAt: {type: string, format: date-time}
+        invalidatedAt: {type: string, format: date-time}
+
+    LiveActivityRegistrationChange:
+      $ref: "#/components/schemas/LiveActivityRegistrationFields"
+      unevaluatedProperties: false
+
+    LiveActivityRegistrationFields:
+      type: object
+      required: [operationId, expectedOwnershipVersion, expectedRegistrationVersion]
+      properties:
+        operationId: {$ref: "#/components/schemas/NonzeroUUID"}
+        expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
+        expectedRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
+        expectedRegistrationVersion: {type: integer, format: int64, minimum: 0}
+        providerConfigId: {$ref: "#/components/schemas/NonzeroUUID"}
+        role:
+          type: string
+          enum: [start, update]
+          description: Use start for APNs push-to-start or update for FCM.
+        supportsBroadcastChannels:
+          type: boolean
+          default: false
+          description: Set true only for APNs start endpoints that support broadcast channels.
+        token:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 4096
+          description: Up to 4096 UTF-8 bytes after decoding. APNs tokens use an even number of hexadecimal digits.
+        disable: {type: boolean, default: false}
+      allOf:
+        - oneOf:
+            - properties: {expectedRegistrationVersion: {const: 0}, expectedRegistrationId: false}
+            - required: [expectedRegistrationId]
+              properties: {expectedRegistrationVersion: {minimum: 1}}
+        - oneOf:
+            - required: [providerConfigId, role, token]
+              properties: {disable: {const: false}}
+            - required: [disable, expectedRegistrationId]
+              properties:
+                disable: {const: true}
+                providerConfigId: false
+                role: false
+                token: false
+                supportsBroadcastChannels: false
+
+    LiveActivitySetting:
+      type: object
+      required: [activityType, autoStartEnabled, bindingVersion]
+      properties:
+        activityType: {type: string}
+        autoStartEnabled: {type: boolean}
+        bindingVersion: {type: integer, format: int64, minimum: 0}
+        selectedStartRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
+
+    LiveActivitySettingChange:
+      type: object
+      additionalProperties: false
+      required: [operationId, expectedOwnershipVersion, expectedBindingVersion, autoStartEnabled]
+      properties:
+        operationId: {$ref: "#/components/schemas/NonzeroUUID"}
+        expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
+        expectedBindingVersion: {type: integer, format: int64, minimum: 0}
+        autoStartEnabled: {type: boolean}
+        selectedStartRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
+      oneOf:
+        - required: [selectedStartRegistrationId]
+          properties: {autoStartEnabled: {const: true}}
+        - properties: {autoStartEnabled: {const: false}, selectedStartRegistrationId: false}
 
     PushClaimSource:
       type: object

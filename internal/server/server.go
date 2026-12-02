@@ -80,6 +80,11 @@ func (s *Server) setupRouter() chi.Router {
 		r.Get("/devices/{installationUUID}/push-registration", s.tenantRoute("read", s.handleGetPushRegistration))
 		r.Put("/devices/{installationUUID}/push-registration", s.tenantRoute("devices:write", s.handleRegisterPush))
 		r.Post("/devices/{installationUUID}/push-registration/claim", s.tenantRoute("devices:write", s.handleRegisterPush))
+		r.Get("/devices/{installationUUID}/live-activity-registrations", s.tenantRoute("read", s.handleListLiveActivityRegistrations))
+		r.Put("/devices/{installationUUID}/live-activity-registrations", s.tenantRoute("devices:write", s.handleUpdateLiveActivityRegistration))
+		r.Post("/devices/{installationUUID}/live-activity-registrations/claim", s.tenantRoute("devices:write", s.handleUpdateLiveActivityRegistration))
+		r.Get("/devices/{installationUUID}/live-activity-settings/{activityType}", s.tenantRoute("read", s.handleGetLiveActivitySetting))
+		r.Put("/devices/{installationUUID}/live-activity-settings/{activityType}", s.tenantRoute("devices:write", s.handleUpdateLiveActivitySetting))
 
 		r.Route("/topics", func(r chi.Router) {
 			r.Get("/", s.tenantRoute("read", s.handleListTopics))
