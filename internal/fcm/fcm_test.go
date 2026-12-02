@@ -500,3 +500,43 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 		t.Fatalf("expected one successful cached refresh and two deliveries, exchanges=%d deliveries=%d", exchanges.Load(), deliveries.Load())
 	}
 }
+
+func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
+	attempts, checks := 0, 0
+	client := &Client{
+		httpClients: []*http.Client{{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			attempts++
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attempts != checks || req.Header.Get("Authorization") != "Bearer synthetic" ||
+				req.URL.Path != "/v1/projects/tenant-project/messages:send" ||
+				!strings.Contains(string(body), `"instance_id":"instance"`) || !strings.Contains(string(body), `"activity_id":"order"`) {
+				t.Fatalf("unexpected private FCM request: %s", body)
+			}
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"device-token-sentinel"}}`))}, nil
+		})}},
+		oauthGate: make(chan struct{}, 1),
+		loadToken: func(context.Context) (*oauth2.Token, error) {
+			return &oauth2.Token{AccessToken: "synthetic"}, nil
+		},
+		projectID:  "tenant-project",
+		sem:        make(chan struct{}, 1),
+		maxRetries: 1,
+	}
+	err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", &model.LiveActivityRequest{
+		Action: model.LiveActivityActionStart, ActivityID: "order", ActivityType: "Order", InstanceID: "instance",
+		Payload: []byte(`{"state":"new"}`),
+	}, func(context.Context) error {
+		checks++
+		if checks > 1 {
+			return model.ErrProviderAdmission
+		}
+		return nil
+	})
+	if err != model.ErrProviderAdmission || checks != 2 || attempts != 1 {
+		t.Fatalf("private FCM send returned %v, attempts=%d checks=%d", err, attempts, checks)
+	}
+}

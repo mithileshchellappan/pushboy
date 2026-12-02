@@ -316,7 +316,7 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 	var deleted bool
 	err = tx.QueryRowContext(ctx, `
 		SELECT deleted_at IS NOT NULL FROM users
-		WHERE tenant_id = $1 AND uid = $2 FOR UPDATE
+		WHERE tenant_id = $1 AND uid = $2 FOR NO KEY UPDATE
 	`, tenantID, uid).Scan(&deleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Errors.NotFound
@@ -330,6 +330,10 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 
 	if err := s.redactTenantUserJobs(ctx, tx, tenantID, uid); err != nil {
 		return err
+	}
+
+	if err := redactDeletedUserPrivateLA(ctx, tx, tenantID, uid); err != nil {
+		return fmt.Errorf("redact deleted user's private live activities: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `

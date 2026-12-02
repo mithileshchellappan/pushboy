@@ -80,7 +80,24 @@ func (s *PostgresStore) ReserveTenantLAChannel(ctx context.Context, tenantID uui
 	if err != nil {
 		return TenantLAChannel{}, false, err
 	}
-	reserved, err := scanTenantLAChannel(s.db.QueryRowContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TenantLAChannel{}, false, err
+	}
+	defer tx.Rollback()
+	if err := lockTenantLAActivity(ctx, tx, tenantID, ch.ActivityID); err != nil {
+		return TenantLAChannel{}, false, err
+	}
+	var privateJobExists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM live_activity_jobs WHERE tenant_id = $1 AND activity_id = $2)`,
+		tenantID, ch.ActivityID).Scan(&privateJobExists); err != nil {
+		return TenantLAChannel{}, false, err
+	}
+	if privateJobExists {
+		return TenantLAChannel{}, false, Errors.Conflict
+	}
+	reserved, err := scanTenantLAChannel(tx.QueryRowContext(ctx, `
 		INSERT INTO live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, provisioning_id, state)
 		SELECT $1, $2, topic.id, pc.id, $5, 'provisioning'
 		FROM topics topic
@@ -94,9 +111,15 @@ func (s *PostgresStore) ReserveTenantLAChannel(ctx context.Context, tenantID uui
 		tenantID, ch.ActivityID, ch.TopicID, ch.ProviderConfigID, provisioningID, credentialVersion,
 	), ch.ActivityID)
 	if err == nil {
+		if err := tx.Commit(); err != nil {
+			return TenantLAChannel{}, false, err
+		}
 		return reserved, true, nil
 	}
 	if !errors.Is(err, Errors.NotFound) {
+		return TenantLAChannel{}, false, err
+	}
+	if err := tx.Rollback(); err != nil {
 		return TenantLAChannel{}, false, err
 	}
 	existing, err := s.MatchTenantLAChannel(ctx, tenantID, ch)

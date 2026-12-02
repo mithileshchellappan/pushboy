@@ -1,8 +1,12 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -118,6 +122,49 @@ func ParseLiveActivityOptions(raw json.RawMessage) (ParsedLiveActivityOptions, e
 	}, nil
 }
 
+func (options ParsedLiveActivityOptions) ValidAPNsStart() bool {
+	return options.Alert != nil && (strings.TrimSpace(options.Alert.Title) != "" || strings.TrimSpace(options.Alert.Body) != "") &&
+		strings.TrimSpace(options.AttributesType) != "" && bytes.HasPrefix(bytes.TrimSpace(options.Attributes), []byte("{"))
+}
+
+func (options ParsedLiveActivityOptions) ValidPrivateTimes() bool {
+	for _, value := range []any{options.Timestamp, options.StaleDate, options.DismissalDate, options.Expiration} {
+		if value == nil {
+			continue
+		}
+		if seconds, ok := value.(float64); ok && math.Trunc(seconds) != seconds {
+			return false
+		}
+		if _, ok, err := ParseLiveActivityTime(value); err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func ParseLiveActivityTime(value any) (int64, bool, error) {
+	switch v := value.(type) {
+	case nil:
+		return 0, false, nil
+	case float64:
+		if v >= math.MinInt64 && v < -float64(math.MinInt64) {
+			return int64(v), true, nil
+		}
+	case string:
+		v = strings.TrimSpace(v)
+		if unix, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return unix, true, nil
+		}
+		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			return t.Unix(), true, nil
+		}
+		if v == "" {
+			return 0, false, nil
+		}
+	}
+	return 0, false, errors.New("must be unix seconds or RFC3339")
+}
+
 func parseLiveActivityPriority(value any) (string, error) {
 	switch v := value.(type) {
 	case nil:
@@ -150,6 +197,7 @@ type LiveActivityRequest struct {
 	Options      LiveActivityOptions
 	CreatedAt    time.Time
 
+	InstanceID         string
 	InputPushChannel   string
 	RequestUpdateToken bool
 }

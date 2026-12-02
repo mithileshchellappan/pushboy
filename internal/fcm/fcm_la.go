@@ -13,6 +13,18 @@ import (
 const defaultFcmLATTLSeconds = 3600
 
 func (c *Client) SendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest) error {
+	return c.SendLiveActivityWithAdmission(ctx, token, request, nil)
+}
+
+func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
+	err := c.sendLiveActivity(ctx, token, request, admit)
+	if admit != nil {
+		return model.SafeProviderError(err)
+	}
+	return err
+}
+
+func (c *Client) sendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
 	if token == "" {
 		return fmt.Errorf("fcm live activity token is required")
 	}
@@ -74,6 +86,9 @@ func (c *Client) SendLiveActivity(ctx context.Context, token string, request *mo
 		"activity_type": request.ActivityType,
 		"payload":       payloadJSON,
 	}
+	if request.InstanceID != "" {
+		data["instance_id"] = request.InstanceID
+	}
 	var payloadFields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payloadJSON), &payloadFields); err == nil {
 		for key, rawValue := range payloadFields {
@@ -96,7 +111,7 @@ func (c *Client) SendLiveActivity(ctx context.Context, token string, request *mo
 		Android: android,
 	}
 
-	return c.sendMessage(ctx, message)
+	return c.sendMessageWithAdmission(ctx, message, admit)
 }
 
 func compactLAPayload(raw json.RawMessage) (string, error) {

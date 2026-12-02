@@ -58,7 +58,7 @@ func (s *PostgresStore) EnsureLAChannel(
 		        status = 'ACTIVE' AND closed_at IS NULL
 		        AND (expires_at IS NULL OR expires_at > statement_timestamp())
 		 FROM live_activity_jobs
-		 WHERE activity_id = $1`,
+		 WHERE activity_id = $1 AND tenant_id IS NULL`,
 		activityID,
 	).Scan(&jobTopicID, &jobActive)
 	if err == nil && (!jobTopicID.Valid || jobTopicID.String != topicID || !jobActive) {

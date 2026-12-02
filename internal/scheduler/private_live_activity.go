@@ -1,0 +1,122 @@
+package scheduler
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/mithileshchellappan/pushboy/internal/model"
+	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+)
+
+type privateLAScheduleStore interface {
+	GetPendingPrivateLADispatches(context.Context, int, ...string) ([]model.LAJobItem, error)
+	ExpirePrivateLAClaims(context.Context, int) error
+}
+
+type PrivateLiveActivityScheduler struct {
+	store privateLAScheduleStore
+	queue pipeline.Pipeline[model.LAJobItem]
+
+	mu        sync.Mutex
+	submitted map[string]*privateLADispatchProgress
+}
+
+type privateLADispatchProgress struct {
+	fanoutDone bool
+	tasks      int
+	retryAfter time.Time
+}
+
+func NewPrivateLiveActivity(store privateLAScheduleStore, queue pipeline.Pipeline[model.LAJobItem]) *PrivateLiveActivityScheduler {
+	return &PrivateLiveActivityScheduler{store: store, queue: queue, submitted: make(map[string]*privateLADispatchProgress)}
+}
+
+func (s *PrivateLiveActivityScheduler) Run(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	cleanup := time.NewTicker(5 * time.Second)
+	defer cleanup.Stop()
+	s.poll(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.poll(ctx)
+		case <-cleanup.C:
+			cleanupCtx, cancel := context.WithTimeout(ctx, time.Second)
+			err := s.store.ExpirePrivateLAClaims(cleanupCtx, 128)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Printf("Error reconciling expired private Live Activity claims: %v", err)
+			}
+		}
+	}
+}
+
+// A local reservation spans both fanout and its submitted sender tasks. The
+// database claim is still authoritative before a sender can contact a provider.
+func (s *PrivateLiveActivityScheduler) TaskQueued(dispatchID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.submitted[dispatchID].tasks++
+}
+
+func (s *PrivateLiveActivityScheduler) TaskComplete(dispatchID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	progress := s.submitted[dispatchID]
+	progress.tasks--
+	if progress.fanoutDone && progress.tasks == 0 {
+		progress.retryAfter = time.Now().Add(time.Second)
+	}
+}
+
+func (s *PrivateLiveActivityScheduler) FanoutComplete(dispatchID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	progress := s.submitted[dispatchID]
+	progress.fanoutDone = true
+	if progress.tasks == 0 {
+		progress.retryAfter = time.Now().Add(time.Second)
+	}
+}
+
+func (s *PrivateLiveActivityScheduler) poll(ctx context.Context) {
+	pollCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	now := time.Now()
+	s.mu.Lock()
+	excluded := make([]string, 0, len(s.submitted))
+	for id, progress := range s.submitted {
+		if !progress.retryAfter.IsZero() && !progress.retryAfter.After(now) {
+			delete(s.submitted, id)
+		} else {
+			excluded = append(excluded, id)
+		}
+	}
+	s.mu.Unlock()
+
+	jobs, err := s.store.GetPendingPrivateLADispatches(pollCtx, 128, excluded...)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("Error reading private Live Activity dispatches: %v", err)
+		}
+		return
+	}
+
+	for _, job := range jobs {
+		s.mu.Lock()
+		s.submitted[job.DispatchID] = &privateLADispatchProgress{}
+		s.mu.Unlock()
+		if err := s.queue.Submit(pollCtx, job); err != nil {
+			s.mu.Lock()
+			delete(s.submitted, job.DispatchID)
+			s.mu.Unlock()
+			return
+		}
+	}
+}

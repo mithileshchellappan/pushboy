@@ -7,9 +7,9 @@ info:
     name: MIT
     url: https://opensource.org/license/mit/
   description: |
-    Use a tenant backend bearer key to manage users, installations, normal push and Live
-    Activity registrations, provider routes, topics and public APNs channels, and send notifications
-    to users and topics. The liveness check is public.
+    Use a tenant backend bearer key to manage installations, users, normal push and Live Activity
+    registrations, provider routes, topics and public APNs channels. Deliver normal notifications
+    and private Live Activities to users and topics. The liveness check is public.
 servers:
   - url: http://localhost:8080
     description: Local development
@@ -1335,6 +1335,185 @@ paths:
         "503":
           $ref: "#/components/responses/TextError"
 
+  /v1/live-activity/activities/{activityID}:
+    parameters:
+      - $ref: "#/components/parameters/PrivateActivityID"
+    get:
+      tags: [LiveActivity]
+      summary: Get a private Live Activity
+      description: Requires read scope.
+      security:
+        - TenantKey: []
+      responses:
+        "200":
+          description: The current logical activity state.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PrivateLiveActivity"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/live-activity/activities/{activityID}/dispatches/{dispatchID}:
+    parameters:
+      - $ref: "#/components/parameters/PrivateActivityID"
+      - name: dispatchID
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/NonzeroUUID"}
+    get:
+      tags: [LiveActivity]
+      summary: Get private Live Activity dispatch progress
+      description: Requires read scope. Counts reflect server-side delivery outcomes.
+      security:
+        - TenantKey: []
+      responses:
+        "200":
+          description: Dispatch status for the exact tenant and activity.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PrivateLiveActivityDispatch"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/live-activity/activities/{activityID}/start:
+    parameters:
+      - $ref: "#/components/parameters/PrivateActivityID"
+      - $ref: "#/components/parameters/PrivateActivityOperation"
+    post:
+      tags: [LiveActivity]
+      summary: Start a private Live Activity
+      description: |
+        Requires send scope. Set exactly one account or topic. Each selected
+        installation needs opt-in for the activity type and a usable start
+        transport. An empty start returns a FAILED activity and dispatch.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PrivateLiveActivityStart"}
+      responses:
+        "202": {$ref: "#/components/responses/PrivateLiveActivityAccepted"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/live-activity/activities/{activityID}/update:
+    parameters:
+      - $ref: "#/components/parameters/PrivateActivityID"
+      - $ref: "#/components/parameters/PrivateActivityOperation"
+    post:
+      tags: [LiveActivity]
+      summary: Update a private Live Activity
+      description: |
+        Requires send scope. Updates use the eligible bindings available when
+        the dispatch is created. If there are no eligible bindings and a current
+        start awaits binding, retry the same operation after it binds. If no
+        eligible starts or bindings remain, the dispatch completes with zero
+        recipients. An instance bound later receives future updates.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PrivateLiveActivityUpdate"}
+      responses:
+        "202": {$ref: "#/components/responses/PrivateLiveActivityAccepted"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409":
+          description: The activity or operation conflicts, or a start is still awaiting its first eligible binding.
+          content:
+            text/plain:
+              schema: {type: string}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/live-activity/activities/{activityID}/end:
+    parameters:
+      - $ref: "#/components/parameters/PrivateActivityID"
+      - $ref: "#/components/parameters/PrivateActivityOperation"
+    post:
+      tags: [LiveActivity]
+      summary: End a private Live Activity
+      description: |
+        Requires send scope. Omit payload to reuse the current content state.
+        End closes the activity to late starts, bindings and updates. Only
+        eligible bound instances receive the end. Reusing the idempotency key
+        with the same request returns the original dispatch.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PrivateLiveActivityEnd"}
+      responses:
+        "202": {$ref: "#/components/responses/PrivateLiveActivityAccepted"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/live-activities/{activityID}/update-binding:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+      - $ref: "#/components/parameters/PrivateActivityID"
+    put:
+      tags: [LiveActivity]
+      summary: Bind a reported instance to its installation's update registration
+      description: |
+        Requires devices:write scope. Send the instance ID from the start
+        message. With APNs, send the reported raw token and Pushboy registers
+        and binds it atomically under the instance's provider route. With FCM,
+        send the ID of an existing update registration. The ownership version
+        must match the original account generation. The expected binding
+        version defaults to zero. Use the returned version for rotation.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PrivateLiveActivityBinding"}
+      responses:
+        "200":
+          description: Current binding version and opaque update registration ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bindingVersion, registrationId]
+                properties:
+                  bindingVersion: {type: integer, format: int64, minimum: 1}
+                  registrationId: {$ref: "#/components/schemas/NonzeroUUID"}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "409": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
   /v1/live-activity/channels/{activityID}:
     parameters:
       - $ref: "#/components/parameters/ActivityID"
@@ -1480,6 +1659,18 @@ components:
       schema:
         type: string
       example: order-123
+    PrivateActivityID:
+      name: activityID
+      in: path
+      required: true
+      description: Tenant-scoped activity ID, up to 64 UTF-8 bytes.
+      schema: {type: string, minLength: 1, maxLength: 64}
+    PrivateActivityOperation:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique per tenant operation. Reuse it to retry the same action and content.
+      schema: {$ref: "#/components/schemas/NonzeroUUID"}
     Cursor:
       name: cursor
       in: query
@@ -1528,6 +1719,16 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/PushRegistration"}
+    PrivateLiveActivityAccepted:
+      description: Dispatch stored. Read it by ID to follow delivery progress.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [activity, dispatch]
+            properties:
+              activity: {$ref: "#/components/schemas/PrivateLiveActivity"}
+              dispatch: {$ref: "#/components/schemas/PrivateLiveActivityDispatch"}
     TextError:
       description: Plain text error response.
       content:
@@ -1540,6 +1741,116 @@ components:
     Platform:
       type: string
       enum: [apns, fcm]
+
+    PrivateLiveActivity:
+      type: object
+      required: [id, activityId, activityType, status]
+      properties:
+        id: {type: string, format: uuid}
+        activityId: {type: string}
+        activityType: {type: string}
+        userId: {type: string, format: uuid}
+        topicId: {type: string}
+        status: {type: string, enum: [ACTIVE, CLOSED, FAILED]}
+        expiresAt: {type: string, format: date-time}
+        closedAt: {type: string, format: date-time}
+
+    PrivateLiveActivityDispatch:
+      type: object
+      required: [id, action, status, totalCount, successCount, failureCount, skippedCount, unknownCount, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        action: {type: string, enum: [start, update, end]}
+        status: {type: string, enum: [DISPATCHED, COMPLETED, FAILED]}
+        totalCount: {type: integer, minimum: 0}
+        successCount: {type: integer, minimum: 0}
+        failureCount:
+          type: integer
+          minimum: 0
+          description: Total terminal recipients without provider acceptance, including skipped and unknown outcomes.
+        skippedCount:
+          type: integer
+          minimum: 0
+          description: Recipients whose delivery eligibility changed before sending.
+        unknownCount:
+          type: integer
+          minimum: 0
+          description: Recipients whose provider outcome could not be established.
+        createdAt: {type: string, format: date-time}
+        completedAt: {type: string, format: date-time}
+
+    PrivateLiveActivityStart:
+      type: object
+      additionalProperties: false
+      required: [activityType, payload]
+      oneOf:
+        - required: [userId]
+        - required: [topicId]
+      properties:
+        activityType: {type: string, minLength: 1, maxLength: 128}
+        userId: {$ref: "#/components/schemas/NonzeroUUID"}
+        topicId: {type: string, minLength: 1, maxLength: 128}
+        payload: {type: object}
+        options: {$ref: "#/components/schemas/PrivateLiveActivityOptions"}
+        expiresAt: {type: string, format: date-time}
+
+    PrivateLiveActivityUpdate:
+      allOf:
+        - $ref: "#/components/schemas/PrivateLiveActivityEnd"
+        - required: [payload]
+
+    PrivateLiveActivityEnd:
+      type: object
+      additionalProperties: false
+      properties:
+        payload: {type: object}
+        options: {$ref: "#/components/schemas/PrivateLiveActivityOptions"}
+
+    PrivateLiveActivityOptions:
+      type: object
+      additionalProperties: false
+      description: |
+        APNs starts require alert, attributesType, and attributes. Pushboy adds
+        pushboyActivityId and pushboyInstanceId to the APNs start attributes and
+        instance_id to the FCM data message.
+      properties:
+        alert:
+          type: object
+          properties:
+            title: {type: string}
+            body: {type: string}
+            sound: {type: string}
+        attributesType: {type: string}
+        attributes: {type: object}
+        timestamp: {type: [integer, string]}
+        staleDate: {type: [integer, string]}
+        dismissalDate: {type: [integer, string]}
+        expiration: {type: [integer, string]}
+        priority: {enum: [5, 10, "5", "10", normal, high]}
+        ttl: {type: integer, minimum: 0}
+        collapse_id: {type: string, maxLength: 64}
+        relevanceScore: {type: number}
+
+    PrivateLiveActivityBinding:
+      type: object
+      additionalProperties: false
+      required: [instanceId, localActivityId, expectedOwnershipVersion]
+      oneOf:
+        - required: [token]
+        - required: [registrationId]
+      properties:
+        instanceId: {$ref: "#/components/schemas/NonzeroUUID"}
+        registrationId:
+          $ref: "#/components/schemas/NonzeroUUID"
+          description: The existing FCM update registration ID.
+        token:
+          type: string
+          minLength: 1
+          writeOnly: true
+          description: The per-activity APNs update token.
+        localActivityId: {type: string, minLength: 1, maxLength: 256}
+        expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
+        expectedBindingVersion: {type: integer, format: int64, minimum: 0, default: 0}
 
     APNsCredentials:
       type: object

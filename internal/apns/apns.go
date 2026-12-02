@@ -371,17 +371,21 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	}
 
 	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, jwtToken, headers, admit)
-	if admit != nil {
-		var refusal *responseError
-		if errors.As(err, &refusal) && refusal.status == http.StatusGone && errors.Is(err, model.ErrProviderInvalidToken) {
-			if refusal.timestamp <= 0 || refusal.timestamp > time.Now().UnixMilli() {
-				return model.ErrProviderFailed
-			}
-			return &model.TokenInvalidSince{Time: time.UnixMilli(refusal.timestamp).UTC()}
-		}
-		return model.SafeProviderError(err)
+	return safeAdmittedError(err, admit)
+}
+
+func safeAdmittedError(err error, admit model.ProviderAdmission) error {
+	if admit == nil {
+		return err
 	}
-	return err
+	var refusal *responseError
+	if errors.As(err, &refusal) && refusal.status == http.StatusGone && errors.Is(err, model.ErrProviderInvalidToken) {
+		if refusal.timestamp <= 0 || refusal.timestamp > time.Now().UnixMilli() {
+			return model.ErrProviderFailed
+		}
+		return &model.TokenInvalidSince{Time: time.UnixMilli(refusal.timestamp).UTC()}
+	}
+	return model.SafeProviderError(err)
 }
 
 func (c *Client) sendWithRetry(ctx context.Context, url string, payloadBytes []byte, jwtToken string, headers map[string]string) error {

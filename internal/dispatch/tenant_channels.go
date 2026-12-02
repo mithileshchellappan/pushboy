@@ -28,6 +28,7 @@ type TenantChannelRouter struct {
 	mu          sync.Mutex
 	clients     map[model.ProviderRef]*TenantChannelClient
 	pushClients map[model.ProviderRef]tenantPushClient
+	laClients   map[model.ProviderRef]tenantPushClient
 }
 
 type TenantChannelClient struct {
@@ -40,6 +41,7 @@ func NewTenantChannelRouter(providers *storage.TenantProviderStore, cfg *config.
 		config:      cfg,
 		clients:     make(map[model.ProviderRef]*TenantChannelClient),
 		pushClients: make(map[model.ProviderRef]tenantPushClient),
+		laClients:   make(map[model.ProviderRef]tenantPushClient),
 	}
 	if providers != nil {
 		router.providers = providers
@@ -103,12 +105,13 @@ func (r *TenantChannelRouter) ObserveResult(ctx context.Context, ref model.Provi
 
 type TenantAdmission func(context.Context, model.ProviderRef, int64) error
 
-type admittedPushDispatcher interface {
+type admittedDispatcher interface {
 	SendWithAdmission(context.Context, string, *model.NotificationPayload, model.ProviderAdmission) error
+	SendLiveActivityWithAdmission(context.Context, string, *model.LiveActivityRequest, model.ProviderAdmission) error
 }
 
 type tenantPushClient struct {
-	dispatcher admittedPushDispatcher
+	dispatcher admittedDispatcher
 	version    int64
 }
 
@@ -126,7 +129,28 @@ func (r *TenantChannelRouter) SendPush(ctx context.Context, ref model.ProviderRe
 	return r.ObserveResult(ctx, ref, client.version, err)
 }
 
+func (r *TenantChannelRouter) SendPrivateLiveActivity(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, request *model.LiveActivityRequest, admit TenantAdmission) error {
+	if admit == nil {
+		return model.ErrProviderAdmissionCheck
+	}
+	if request == nil || request.InputPushChannel != "" {
+		return model.ErrProviderFailed
+	}
+	client, err := r.resolveDelivery(ctx, ref, platform, true)
+	if err != nil {
+		return err
+	}
+	err = client.dispatcher.SendLiveActivityWithAdmission(ctx, token, request, func(ctx context.Context) error {
+		return admit(ctx, ref, client.version)
+	})
+	return r.ObserveResult(ctx, ref, client.version, err)
+}
+
 func (r *TenantChannelRouter) resolvePush(ctx context.Context, ref model.ProviderRef, platform model.Platform) (tenantPushClient, error) {
+	return r.resolveDelivery(ctx, ref, platform, false)
+}
+
+func (r *TenantChannelRouter) resolveDelivery(ctx context.Context, ref model.ProviderRef, platform model.Platform, liveActivity bool) (tenantPushClient, error) {
 	if r == nil || r.providers == nil || r.config == nil || ref.TenantID == uuid.Nil || ref.RouteID == uuid.Nil ||
 		(platform != model.APNS && platform != model.FCM) {
 		return tenantPushClient{}, storage.ErrProviderRouteUnavailable
@@ -140,8 +164,12 @@ func (r *TenantChannelRouter) resolvePush(ctx context.Context, ref model.Provide
 	if err != nil {
 		return tenantPushClient{}, pushRouteError(err)
 	}
+	cache := r.pushClients
+	if liveActivity {
+		cache = r.laClients
+	}
 	r.mu.Lock()
-	cached := r.pushClients[ref]
+	cached := cache[ref]
 	r.mu.Unlock()
 	if cached.version == version && cached.dispatcher != nil {
 		return cached, nil
@@ -160,7 +188,7 @@ func (r *TenantChannelRouter) resolvePush(ctx context.Context, ref model.Provide
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if cached := r.pushClients[ref]; cached.dispatcher != nil {
+	if cached := cache[ref]; cached.dispatcher != nil {
 		switch {
 		case cached.version == version:
 			return cached, nil
@@ -169,19 +197,26 @@ func (r *TenantChannelRouter) resolvePush(ctx context.Context, ref model.Provide
 		}
 	}
 	cfg := r.config
-	var client admittedPushDispatcher
+	var client admittedDispatcher
 	switch platform {
 	case model.APNS:
-		client, err = r.newAPNsClient(namespace, credential, cfg.APNSClientPool, cfg.APNSMaxConcurrent)
+		pool, maxConcurrent := cfg.APNSClientPool, cfg.APNSMaxConcurrent
+		if liveActivity {
+			pool, maxConcurrent = cfg.LAAPNSClientPool, cfg.LAAPNSMaxConcurrent
+		}
+		client, err = r.newAPNsClient(namespace, credential, pool, maxConcurrent)
 	case model.FCM:
-		client, err = fcm.NewClientForProject(ctx, credential, namespace.ApplicationID,
-			cfg.FCMClientPool, cfg.FCMMaxConcurrent, cfg.MaxRetryNotification)
+		pool, maxConcurrent := cfg.FCMClientPool, cfg.FCMMaxConcurrent
+		if liveActivity {
+			pool, maxConcurrent = cfg.LAFCMClientPool, cfg.LAFCMMaxConcurrent
+		}
+		client, err = fcm.NewClientForProject(ctx, credential, namespace.ApplicationID, pool, maxConcurrent, cfg.MaxRetryNotification)
 	}
 	if err != nil {
 		return tenantPushClient{}, storage.ErrProviderRouteUnavailable
 	}
 	resolved := tenantPushClient{dispatcher: client, version: version}
-	r.pushClients[ref] = resolved
+	cache[ref] = resolved
 	return resolved, nil
 }
 

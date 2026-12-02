@@ -325,7 +325,7 @@ func (s *PostgresStore) createOrGetLAStartJob(
 			ctx,
 			`SELECT `+laJobSelectColumns+`
 			 FROM live_activity_jobs
-			 WHERE activity_id = $1`,
+			 WHERE activity_id = $1 AND tenant_id IS NULL`,
 			job.ActivityID,
 		),
 		&existing,
@@ -411,7 +411,7 @@ func (s *PostgresStore) createOrGetLAStartJob(
 		optionalTime(job.ClosedAt),
 	); err != nil {
 		switch laConstraint(err) {
-		case "idx_live_activity_jobs_activity_id":
+		case "live_activity_jobs_legacy_activity_idx":
 			existingJob, getErr := s.GetLAJobByActivityID(ctx, job.ActivityID)
 			if getErr != nil {
 				return nil, getErr
@@ -450,7 +450,7 @@ func (s *PostgresStore) GetLAJob(ctx context.Context, jobID string) (*LiveActivi
 		ctx,
 		`SELECT `+laJobSelectColumns+`
 		 FROM live_activity_jobs
-		 WHERE id = $1`,
+		 WHERE id = $1 AND tenant_id IS NULL`,
 		jobID,
 	)
 
@@ -469,7 +469,7 @@ func (s *PostgresStore) GetLAJobByActivityID(ctx context.Context, activityID str
 		ctx,
 		`SELECT `+laJobSelectColumns+`
 		 FROM live_activity_jobs
-		 WHERE activity_id = $1`,
+		 WHERE activity_id = $1 AND tenant_id IS NULL`,
 		activityID,
 	)
 
@@ -547,6 +547,7 @@ func (s *PostgresStore) UpdateLAJobPayloadIfActive(ctx context.Context, jobID st
 		     options = $2,
 		     updated_at = $3
 		 WHERE id = $4
+		   AND tenant_id IS NULL
 		   AND status = 'ACTIVE'
 		   AND closed_at IS NULL
 		   AND (expires_at IS NULL OR expires_at > NOW())`,
@@ -571,6 +572,7 @@ func (s *PostgresStore) RollbackLAStartJob(ctx context.Context, jobID string) er
 		ctx,
 		`DELETE FROM live_activity_jobs
 		 WHERE id = $1
+		   AND tenant_id IS NULL
 		   AND status = 'ACTIVE'
 		   AND closed_at IS NULL
 		   AND NOT EXISTS (
@@ -595,6 +597,7 @@ func (s *PostgresStore) CloseLAJobIfActive(ctx context.Context, jobID string, up
 		     closed_at = COALESCE(closed_at, NOW()),
 		     updated_at = $2
 		 WHERE id = $1
+		   AND tenant_id IS NULL
 		   AND status = 'ACTIVE'
 		   AND closed_at IS NULL`,
 		jobID,
@@ -619,6 +622,7 @@ func (s *PostgresStore) FailLAJobIfActive(ctx context.Context, jobID string) err
 		     closed_at = COALESCE(closed_at, NOW()),
 		     updated_at = NOW()
 		 WHERE id = $1
+		   AND tenant_id IS NULL
 		   AND status = 'ACTIVE'
 		   AND closed_at IS NULL`,
 		jobID,
@@ -637,12 +641,15 @@ func (s *PostgresStore) FailLAJobIfActive(ctx context.Context, jobID string) err
 func (s *PostgresStore) CreateLADispatch(ctx context.Context, dispatch *LiveActivityDispatch) (*LiveActivityDispatch, error) {
 	dispatch.CreatedAt = requiredTime(dispatch.CreatedAt)
 
-	_, err := s.db.ExecContext(
+	var id string
+	err := s.db.QueryRowContext(
 		ctx,
 		`INSERT INTO live_activity_dispatches(
 			id, live_activity_job_id, action, payload, options, status, total_count, success_count, failure_count, created_at, completed_at
 		)
-		VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		SELECT $1, j.id, $3, $4, $5, $6, $7, $8, $9, $10, $11
+		 FROM live_activity_jobs j WHERE j.id = $2 AND j.tenant_id IS NULL
+		 RETURNING id`,
 		dispatch.ID,
 		dispatch.LiveActivityJobID,
 		dispatch.Action,
@@ -654,7 +661,10 @@ func (s *PostgresStore) CreateLADispatch(ctx context.Context, dispatch *LiveActi
 		dispatch.FailureCount,
 		dispatch.CreatedAt,
 		optionalTime(dispatch.CompletedAt),
-	)
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, Errors.NotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error creating LA dispatch: %w", err)
 	}
@@ -667,7 +677,7 @@ func (s *PostgresStore) UpdateLADispatchStatus(ctx context.Context, dispatchID s
 		`UPDATE live_activity_dispatches
 		 SET status = $1,
 		     completed_at = CASE WHEN $1 IN ('COMPLETED', 'FAILED') THEN NOW() ELSE completed_at END
-		 WHERE id = $2`,
+		 WHERE id = $2 AND tenant_id IS NULL`,
 		status,
 		dispatchID,
 	)
@@ -688,6 +698,7 @@ func (s *PostgresStore) MarkLADispatchEnqueued(ctx context.Context, dispatchID s
 		`UPDATE live_activity_dispatches
 		 SET status = 'QUEUED'
 		 WHERE id = $1
+		   AND tenant_id IS NULL
 		   AND status = 'ENQUEUE_PENDING'`,
 		dispatchID,
 	)
@@ -712,7 +723,7 @@ func (s *PostgresStore) NewLATokenPager(
 		        COALESCE(laj.topic_id, '')
 		 FROM live_activity_dispatches lad
 		 JOIN live_activity_jobs laj ON laj.id = lad.live_activity_job_id
-		 WHERE lad.id = $1`,
+		 WHERE lad.id = $1 AND lad.tenant_id IS NULL`,
 		dispatchID,
 	).Scan(&action, &scope.jobID, &scope.activityID, &scope.userID, &scope.topicID)
 	if err != nil {
@@ -797,7 +808,7 @@ func (s *PostgresStore) CompleteLADispatchEnqueue(ctx context.Context, dispatchI
 		`UPDATE live_activity_dispatches
 		 SET total_count = $1,
 		     status = 'DISPATCHED'
-		 WHERE id = $2`,
+		 WHERE id = $2 AND tenant_id IS NULL`,
 		totalCount,
 		dispatchID,
 	); err != nil {
@@ -822,6 +833,7 @@ func (s *PostgresStore) FailLADispatchEnqueue(ctx context.Context, dispatchID st
 		     status = 'FAILED',
 		     completed_at = NOW()
 		 WHERE id = $1
+		   AND tenant_id IS NULL
 		   AND status IN ('ENQUEUE_PENDING', 'QUEUED', 'IN_PROGRESS')`,
 		dispatchID,
 		totalCount,
@@ -837,6 +849,7 @@ func (s *PostgresStore) SupersedeLADispatchIfStale(ctx context.Context, dispatch
 		`UPDATE live_activity_dispatches d
 		SET status = 'SUPERSEDED', completed_at = NOW(), total_count = $2
 		WHERE d.id = $1
+			AND d.tenant_id IS NULL
 			AND d.action = 'update'
 			AND d.status IN ('QUEUED', 'IN_PROGRESS')
 			AND EXISTS (
@@ -899,7 +912,7 @@ func (s *PostgresStore) completeEmptyLADispatch(ctx context.Context, dispatchID 
 	if err := tx.QueryRowContext(ctx, `SELECT j.activity_id
 		FROM live_activity_dispatches d
 		JOIN live_activity_jobs j ON j.id = d.live_activity_job_id
-		WHERE d.id = $1`, dispatchID).Scan(&activityID); err != nil {
+		WHERE d.id = $1 AND d.tenant_id IS NULL`, dispatchID).Scan(&activityID); err != nil {
 		return fmt.Errorf("error resolving empty LA dispatch activity: %w", err)
 	}
 	// Provisioning must finish before deciding whether a manual channel keeps
@@ -923,7 +936,7 @@ func (s *PostgresStore) completeEmptyLADispatch(ctx context.Context, dispatchID 
 		         WHERE j.id = d.live_activity_job_id
 		     ) THEN 'FAILED' ELSE 'COMPLETED' END,
 		     completed_at = NOW()
-		 WHERE d.id = $1
+		 WHERE d.id = $1 AND d.tenant_id IS NULL
 		 RETURNING d.action, d.live_activity_job_id, d.status`,
 		dispatchID,
 	).Scan(&action, &jobID, &dispatchStatus)
@@ -938,7 +951,7 @@ func (s *PostgresStore) completeEmptyLADispatch(ctx context.Context, dispatchID 
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE live_activity_jobs
 			SET status = $1, closed_at = COALESCE(closed_at, NOW()), updated_at = NOW()
-			WHERE id = $2 AND status = 'ACTIVE' AND closed_at IS NULL`, status, jobID); err != nil {
+			WHERE id = $2 AND tenant_id IS NULL AND status = 'ACTIVE' AND closed_at IS NULL`, status, jobID); err != nil {
 			return fmt.Errorf("error terminating empty LA job: %w", err)
 		}
 	}
@@ -1128,7 +1141,7 @@ func applyLAOutcomeDeltasTx(ctx context.Context, tx *sql.Tx, deltas map[string]l
 				ELSE d.completed_at
 			    END
 			FROM deltas
-			WHERE d.id = deltas.dispatch_id
+			WHERE d.id = deltas.dispatch_id AND d.tenant_id IS NULL
 			RETURNING d.action, d.live_activity_job_id, d.status
 		 )
 		 UPDATE live_activity_jobs j
@@ -1159,6 +1172,7 @@ func completeLADispatchIfReadyTx(ctx context.Context, tx *sql.Tx, dispatchID str
 		 SET status = 'COMPLETED',
 		     completed_at = NOW()
 		 WHERE id = $1
+		   AND tenant_id IS NULL
 		   AND status = 'DISPATCHED'
 		   AND success_count + failure_count >= total_count
 		 RETURNING action, live_activity_job_id`,
@@ -1185,6 +1199,7 @@ func closeLAJobAfterEndDispatchTx(ctx context.Context, tx *sql.Tx, jobID string)
 		     closed_at = COALESCE(closed_at, NOW()),
 		     updated_at = NOW()
 		 WHERE id = $1
+		   AND tenant_id IS NULL
 		   AND status = 'ACTIVE'
 		   AND closed_at IS NULL`,
 		jobID,

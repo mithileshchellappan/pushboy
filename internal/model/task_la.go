@@ -3,9 +3,12 @@ package model
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type LAJobItem struct {
+	TenantID   uuid.UUID
 	ID         string
 	Action     LiveActivityAction
 	JobID      string

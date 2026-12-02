@@ -413,3 +413,45 @@ func TestAPNsLostReplyOrDialRefusalPreserveDefinitiveOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestPrivateLiveActivityAPNsChecksEveryAttempt(t *testing.T) {
+	client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 1)
+	client.cachedJWT = "synthetic"
+	client.jwtExpiry = time.Now().Add(time.Hour)
+	attempts, checks := 0, 0
+	client.httpClients[0].Transport = apnsTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if checks != attempts || req.Header.Get("Authorization") != "Bearer synthetic" ||
+			req.Header.Get("Apns-Topic") != "com.example.app.push-type.liveactivity" ||
+			!strings.Contains(string(body), `"pushboyInstanceId":"instance"`) || !strings.Contains(string(body), `"input-push-token":1`) ||
+			strings.Contains(string(body), "forged") || strings.Contains(string(body), "input-push-channel") {
+			t.Fatalf("unexpected private APNs request: %s", body)
+		}
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"0"}},
+			Body: io.NopCloser(strings.NewReader(`{"reason":"device-token-sentinel"}`))}, nil
+	})
+	request := &model.LiveActivityRequest{
+		Action: model.LiveActivityActionStart, ActivityID: "order", InstanceID: "instance", RequestUpdateToken: true,
+		Payload: []byte(`{"state":"new"}`),
+		Options: []byte(`{"alert":{"title":"Private event"},"attributesType":"Order","attributes":{"pushboyInstanceId":"forged"}}`),
+	}
+	admit := func(context.Context) error {
+		checks++
+		if checks > 1 {
+			return model.ErrProviderAdmission
+		}
+		return nil
+	}
+	err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit)
+	if err != model.ErrProviderAdmission || attempts != 1 || checks != 2 {
+		t.Fatalf("private APNs send returned %v, attempts=%d, checks=%d", err, attempts, checks)
+	}
+	request.InputPushChannel = "public-channel"
+	if err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit); err != model.ErrProviderFailed || attempts != 1 {
+		t.Fatalf("private APNs accepted broadcast channel or ran transport: err=%v attempts=%d", err, attempts)
+	}
+}
