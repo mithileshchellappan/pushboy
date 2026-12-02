@@ -233,6 +233,10 @@ Stop older Live Activity writers before applying migration 34. This migration sc
 
 Migration 35 adds private Live Activity instances and dispatch receipts while preserving legacy activities, public channels, and normal notification receipts. The 35 → 34 downgrade refuses to run while any private job history exists (SQLSTATE `55000`). A refused downgrade can leave a dirty version 34 marker with schema 35 intact. Keep Pushboy stopped and inspect the intended database and schema. Confirm the schema matches [migration 35](../db/migrations/postgres/000035_add_private_live_activity_instances.up.sql) and the private job, instance, and receipt data are intact before running `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 35` from the schema 35 release. Verify the marker is clean 35 and `./pushboy migrate` succeeds before restarting. If you cannot establish the schema and data state, restore a verified backup before restarting.
 
+### Migration 36 rollback
+
+Migration 36 adds a nullable activation version to normal push registrations. It leaves existing rows and receipts intact. A receipt whose registration version already lagged at upgrade stays stale because older versions cannot establish whether the registration was continuously active. Rolling back removes the activation version and restores exact registration-version matching for pending deliveries.
+
 ## Tenant bootstrap
 
 Set `DATABASE_URL` to the intended PostgreSQL database before creating the app and its first key.
@@ -326,7 +330,7 @@ Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID
 
 Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
 
-Pushboy skips installations whose ownership, registration or route changed before submission. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
+Reconfirming an active endpoint with the same provider route and token keeps its pending deliveries eligible. Pushboy skips recipients after an ownership change, token or route rotation, or registration invalidation, even if the invalidated endpoint is reactivated before delivery. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
 
 ## Topic membership
 

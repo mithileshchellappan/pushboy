@@ -74,6 +74,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	if err != nil && !errors.Is(err, storage.ErrTenantPushRecipientStale) {
 		return err
 	}
+	var admittedRegistrationVersion int64
 	if err == nil {
 		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
 			current, e := checkTenantPushRecipient(ctx, store, job, id, claimID)
@@ -85,6 +86,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 			case ref != current.ProviderRef || version != current.CredentialVersion || attempt.Token != current.Token:
 				return model.ErrProviderAdmission
 			}
+			admittedRegistrationVersion = current.RegistrationVersion
 			return nil
 		})
 		if errors.Is(err, model.ErrProviderRouteUnavailable) {
@@ -109,6 +111,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	case errors.Is(err, model.ErrProviderInvalidToken):
 		receipt.StatusReason = model.TenantPushReasonInvalidRegistration
 		receipt.InvalidateRegistration = true
+		receipt.AdmittedRegistrationVersion = admittedRegistrationVersion
 		var dated *model.TokenInvalidSince
 		if errors.As(err, &dated) {
 			receipt.TokenInvalidSince = &dated.Time

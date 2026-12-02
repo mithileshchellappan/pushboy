@@ -66,14 +66,15 @@ type SendOutcome struct {
 }
 
 type DeliveryReceipt struct {
-	ID                     string
-	JobID                  string
-	TokenID                string
-	Status                 DeliveryStatus
-	StatusReason           string
-	DispatchedAt           time.Time
-	TenantID               uuid.UUID
-	ClaimID                uuid.UUID
-	InvalidateRegistration bool
-	TokenInvalidSince      *time.Time
+	ID                          string
+	JobID                       string
+	TokenID                     string
+	Status                      DeliveryStatus
+	StatusReason                string
+	DispatchedAt                time.Time
+	TenantID                    uuid.UUID
+	ClaimID                     uuid.UUID
+	InvalidateRegistration      bool
+	AdmittedRegistrationVersion int64
+	TokenInvalidSince           *time.Time
 }

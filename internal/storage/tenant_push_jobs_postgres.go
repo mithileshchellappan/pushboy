@@ -27,10 +27,11 @@ type TenantJobReceipt struct {
 }
 
 type TenantPushAttempt struct {
-	Token             string
-	Platform          model.Platform
-	ProviderRef       model.ProviderRef
-	CredentialVersion int64
+	Token               string
+	Platform            model.Platform
+	ProviderRef         model.ProviderRef
+	CredentialVersion   int64
+	RegistrationVersion int64
 }
 
 func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userUID uuid.UUID, payload *model.NotificationPayload, scheduledAt *time.Time) (*PublishJob, error) {
@@ -306,21 +307,22 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 				AND d.ownership_version = r.ownership_version AND d.origin = 'registered' AND d.retired_at IS NULL
 			%s
 		), registration AS MATERIALIZED (
-			SELECT d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform
+			SELECT d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform, t.registration_version
 			FROM installation d
 			JOIN tokens t ON t.id = d.token_id AND t.tenant_id = d.tenant_id AND t.device_id = d.device_id
-				AND t.registration_id = d.registration_id AND t.registration_version = d.registration_version
+				AND t.registration_id = d.registration_id
+				AND d.registration_version BETWEEN COALESCE(t.registration_activation_version, t.registration_version) AND t.registration_version
 				AND t.provider_config_id = d.provider_config_id AND t.superseded_at IS NULL AND NOT t.is_deleted
 			%s
 			%s
 		), route AS MATERIALIZED (
-			SELECT t.tenant_id, t.token, t.platform, p.id, p.credential_version
+			SELECT t.tenant_id, t.token, t.platform, p.id, p.credential_version, t.registration_version
 			FROM registration t
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 				AND p.credential_version = t.credential_version AND p.enabled AND NOT p.authorization_failed
 			%s
 		)
-		SELECT r.token, r.platform, r.id, r.credential_version
+		SELECT r.token, r.platform, r.id, r.credential_version, r.registration_version
 		FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
 		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock)
 }
@@ -339,7 +341,7 @@ func readTenantPushRecipient(ctx context.Context, db tenantPushRecipientReader, 
 
 func scanTenantPushAttempt(row *sql.Row, tenantID uuid.UUID) (TenantPushAttempt, error) {
 	attempt := TenantPushAttempt{ProviderRef: model.ProviderRef{TenantID: tenantID}}
-	err := row.Scan(&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion)
+	err := row.Scan(&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion, &attempt.RegistrationVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantPushAttempt{}, ErrTenantPushRecipientStale
 	}

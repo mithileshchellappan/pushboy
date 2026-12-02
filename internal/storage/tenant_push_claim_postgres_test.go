@@ -195,6 +195,11 @@ func TestPostgresPushClaimGenerationsAndScope(t *testing.T) {
 		if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, recipient.ID, outcome.ClaimID); err != nil {
 			t.Fatal(err)
 		}
+		admitted, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, recipient.ID, outcome.ClaimID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outcome.AdmittedRegistrationVersion = admitted.RegistrationVersion
 		late = append(late, outcome)
 	}
 	claimed, err := store.ClaimPush(ctx, tenant, target.ID, change, currentClaim)

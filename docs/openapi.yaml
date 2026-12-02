@@ -733,9 +733,11 @@ paths:
         On first registration, omit expectedRegistrationId and send version 0. Later
         confirmations and rotations require the current ID and version. An identical
         retry of the latest accepted operation returns its result. The registration
-        advances on a new operation and rotation returns a new ID. If this exact endpoint
-        is active on another installation in the same app and provider route, the
-        409 response supplies the source for a reinstall claim.
+        advances on a new operation and rotation returns a new ID. Reconfirming an
+        active endpoint leaves its pending normal push deliveries eligible. Deliveries
+        accepted before an invalidation stay stale when the endpoint is reactivated.
+        If this exact endpoint is active on another installation in the same app and
+        provider route, the 409 response supplies the source for a reinstall claim.
         Registration leaves the installation's account unchanged.
       security: [{TenantKey: []}]
       requestBody:

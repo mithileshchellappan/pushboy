@@ -234,9 +234,10 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	}
 	firstRegistration := register(tenant, device.ID, route)
 	siblingToken := strings.Repeat("a2", 32)
-	if _, err := store.RegisterPush(ctx, tenant, sibling.ID, TenantPushRegistrationChange{
+	siblingRegistration, err := store.RegisterPush(ctx, tenant, sibling.ID, TenantPushRegistrationChange{
 		OperationID: uuid.New(), ProviderConfigID: route, Token: siblingToken,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	foreignDevice := enrollPushRegistrationTestDevice(t, store, otherTenant)
@@ -309,6 +310,13 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if refreshed, err := store.RegisterPush(ctx, tenant, sibling.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: siblingToken,
+		ExpectedRegistrationID: &siblingRegistration.ID, ExpectedRegistrationVersion: siblingRegistration.RegistrationVersion,
+	}); err != nil || refreshed.ID != siblingRegistration.ID || refreshed.RegistrationVersion != siblingRegistration.RegistrationVersion+1 {
+		t.Fatalf("confirm scheduled recipient: %+v, %v", refreshed, err)
+	}
+
 	moved := changeOwner(device, InstallationIdentification{Identity: &TenantUserIdentity{Namespace: "test", ExternalID: "different"}})
 	changeOwner(moved, target)
 	lateDevice = changeOwner(lateDevice, target)
@@ -357,7 +365,11 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatalf("job with one pending receipt: %+v, %v", pending, err)
 	}
 	if attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, retainedReceipt.ID, retainedClaim); err != nil || attempt.Token != siblingToken {
-		t.Fatalf("unaffected sibling claim: %v", err)
+		t.Fatalf("reconfirmed sibling claim: %v", err)
+	}
+	if attempt, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, retainedReceipt.ID, retainedClaim); err != nil ||
+		attempt.RegistrationVersion != siblingRegistration.RegistrationVersion+1 {
+		t.Fatalf("admit reconfirmed sibling: %+v, %v", attempt, err)
 	}
 	success := model.DeliveryReceipt{TenantID: tenant, JobID: job.ID, ID: retainedReceipt.ID, ClaimID: retainedClaim, Status: model.DeliveryStatusSuccess}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{success, success}); err != nil {
@@ -487,7 +499,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 			claimed++
 			claimID = claims[i]
 			want := TenantPushAttempt{Token: token, Platform: model.FCM,
-				ProviderRef: model.ProviderRef{TenantID: tenant, RouteID: route}, CredentialVersion: 1}
+				ProviderRef: model.ProviderRef{TenantID: tenant, RouteID: route}, CredentialVersion: 1, RegistrationVersion: first.RegistrationVersion}
 			if attempts[i] != want {
 				t.Fatalf("claimed wrong route or token: %+v", attempts[i])
 			}
@@ -504,11 +516,13 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("own ambiguous claim could not be recovered: %v", err)
 	}
 	wrongClaim := model.DeliveryReceipt{TenantID: tenant, JobID: jobID, ID: receiptID, ClaimID: uuid.New(),
-		Status: model.DeliveryStatusFailed, StatusReason: model.TenantPushReasonInvalidRegistration, InvalidateRegistration: true}
+		Status: model.DeliveryStatusFailed, StatusReason: model.TenantPushReasonInvalidRegistration, InvalidateRegistration: true,
+		AdmittedRegistrationVersion: first.RegistrationVersion}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{wrongClaim}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CheckTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID); err != nil {
+	admitted, err := store.CheckTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID)
+	if err != nil {
 		t.Fatalf("outcome from foreign claim settled the receipt: %v", err)
 	}
 
@@ -516,12 +530,14 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	if refreshed.ID != first.ID || refreshed.RegistrationVersion != first.RegistrationVersion+1 {
 		t.Fatalf("expected same registration with a new version: %+v", refreshed)
 	}
-	if _, err := store.CheckTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID); !errors.Is(err, ErrTenantPushRecipientStale) {
-		t.Fatalf("registration version changed after claim: %v", err)
+	if current, err := store.CheckTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID); err != nil ||
+		current.RegistrationVersion != refreshed.RegistrationVersion {
+		t.Fatalf("registration reconfirmed after claim: %+v, %v", current, err)
 	}
 
 	invalid := model.DeliveryReceipt{TenantID: tenant, JobID: jobID, ID: receiptID, ClaimID: claimID, Status: model.DeliveryStatusFailed,
-		StatusReason: model.TenantPushReasonInvalidRegistration, InvalidateRegistration: true}
+		StatusReason: model.TenantPushReasonInvalidRegistration, InvalidateRegistration: true,
+		AdmittedRegistrationVersion: admitted.RegistrationVersion}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid, invalid}); err != nil {
 		t.Fatal(err)
 	}
@@ -547,6 +563,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("credential version changed after claim: %v", err)
 	}
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
+	invalid.AdmittedRegistrationVersion = refreshed.RegistrationVersion
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
 		t.Fatal(err)
 	}
@@ -576,6 +593,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	}
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
 	invalid.TokenInvalidSince = nil
+	pendingJobID, pendingReceiptID := createJob(model.NotificationJobStatusDispatched)
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
 		t.Fatal(err)
 	}
@@ -611,6 +629,14 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		!reconfirmed.ConfirmedAt.After(current.ConfirmedAt) || !reconfirmed.InvalidatedAt.IsZero() || reconfirmed.InvalidationReason != "" {
 		t.Fatalf("reconfirmation did not clear invalidation evidence: %+v", reconfirmed)
 	}
+	jobID, receiptID = createJob(model.NotificationJobStatusDispatched)
+	register(&reconfirmed)
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, pendingJobID, pendingReceiptID, uuid.New()); !errors.Is(err, ErrTenantPushRecipientStale) {
+		t.Fatalf("receipt from before registration invalidation was admitted after reactivation: %v", err)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, receiptID, uuid.New()); err != nil {
+		t.Fatalf("claim newly accepted recipient after reactivation and reconfirmation: %v", err)
+	}
 }
 
 func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
@@ -623,13 +649,18 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 		update   string
 		args     []string
 		discard  bool
+		eligible bool
 		keepOpen bool
 	}{
 		{name: "ownership changed", update: changeOwner, args: []string{"device", "owner"}},
 		{name: "stalled switch", update: changeOwner, args: []string{"device", "owner"}, keepOpen: true},
 		{name: "ownership rollback", update: changeOwner, args: []string{"device", "owner"}, discard: true},
-		{name: "registration changed", args: []string{"registration"}, update: `
-			UPDATE tokens SET registration_version = registration_version + 1 WHERE tenant_id = $1 AND registration_id = $2`},
+		{name: "active registration reconfirmed", args: []string{"registration"}, eligible: true, update: `
+			UPDATE tokens SET registration_version = registration_version + 1,
+				registration_activation_version = COALESCE(registration_activation_version, registration_version)
+			WHERE tenant_id = $1 AND registration_id = $2`},
+		{name: "registration invalidated", args: []string{"registration"}, update: `
+			UPDATE tokens SET is_deleted = TRUE WHERE tenant_id = $1 AND registration_id = $2`},
 		{name: "credential rotated", args: []string{"route"}, update: `
 			UPDATE provider_configs SET credential_version = credential_version + 1 WHERE tenant_id = $1 AND id = $2`},
 		{name: "tenant disabled", update: `UPDATE tenants SET disabled_at = clock_timestamp() WHERE id = $1`},
@@ -727,7 +758,7 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 			}
 			select {
 			case err := <-admission:
-				if tt.discard && err != nil || !tt.discard && !errors.Is(err, ErrTenantPushRecipientStale) {
+				if eligible := tt.discard || tt.eligible; (eligible && err != nil) || (!eligible && !errors.Is(err, ErrTenantPushRecipientStale)) {
 					t.Fatalf("admission after concurrent update: %v", err)
 				}
 			case <-ctx.Done():

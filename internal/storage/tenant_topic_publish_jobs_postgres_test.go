@@ -87,6 +87,17 @@ func TestPostgresTenantTopicPublishSnapshot(t *testing.T) {
 	set(tenant, laOnly.UID, TopicMembershipLaneNormal, true)
 	set(tenant, retained.UID, TopicMembershipLaneAll, true)
 	set(tenant, retained.UID, TopicMembershipLaneLiveActivity, false)
+	registration, err := store.GetPushRegistration(ctx, tenant, retained.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed, err := store.RegisterPush(ctx, tenant, retained.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: strings.Repeat("a1", 32),
+		ExpectedRegistrationID: &registration.ID, ExpectedRegistrationVersion: registration.RegistrationVersion,
+	}); err != nil || refreshed.ID != registration.ID || refreshed.RegistrationVersion != registration.RegistrationVersion+1 {
+		t.Fatalf("confirm scheduled recipient: %+v, %v", refreshed, err)
+	}
+
 	jobs, err := store.GetScheduledJobs(ctx)
 	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID || jobs[0].TopicID != topicID ||
 		jobs[0].UserID != "" || jobs[0].Status != model.NotificationJobStatusQueued {
@@ -233,9 +244,10 @@ func TestPostgresTenantTopicInvalidRegistrationAfterUnsubscribe(t *testing.T) {
 	tenant := tenantPushJobTestTenant(t, store)
 	device := enrollPushRegistrationTestDevice(t, store, tenant)
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "topic-project")
-	if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+	registration, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
 		OperationID: uuid.New(), ProviderConfigID: route, Token: "topic-endpoint",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	const topicID = "topic-invalid-registration"
@@ -258,7 +270,14 @@ func TestPostgresTenantTopicInvalidRegistrationAfterUnsubscribe(t *testing.T) {
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); err != nil {
+	if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: "topic-endpoint",
+		ExpectedRegistrationID: &registration.ID, ExpectedRegistrationVersion: registration.RegistrationVersion,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SetTenantTopicMembership(ctx, tenant, device.UID, topicID, TopicMembershipLaneNormal, false); err != nil {
@@ -267,6 +286,7 @@ func TestPostgresTenantTopicInvalidRegistrationAfterUnsubscribe(t *testing.T) {
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
 		TenantID: tenant, JobID: job.ID, ID: ids[0], ClaimID: claim, Status: model.DeliveryStatusFailed,
 		StatusReason: model.TenantPushReasonInvalidRegistration, InvalidateRegistration: true,
+		AdmittedRegistrationVersion: admitted.RegistrationVersion,
 	}}); err != nil {
 		t.Fatal(err)
 	}
