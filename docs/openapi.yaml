@@ -2014,14 +2014,17 @@ components:
           type: string
 
     SendNotificationRequest:
+      description: A single JSON object up to 16 KiB. Top-level field names are case-sensitive. Unknown or repeated top-level fields are rejected.
+      unevaluatedProperties: false
       allOf:
         - $ref: "#/components/schemas/NotificationPayload"
         - type: object
           properties:
             scheduled_at:
               type: string
+              minLength: 1
               format: date-time
-              description: Optional future RFC3339 timestamp.
+              description: Future RFC3339 timestamp. Omit for immediate delivery.
         - anyOf:
             - required: [title]
               properties:
