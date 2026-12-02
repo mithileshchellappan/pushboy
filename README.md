@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/openapi.yaml)
 
-Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, push registrations, topics, user and topic notifications and receipts, provider routes, and public APNs Live Activity channels.
+Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, normal push and Live Activity registrations, topics, user and topic notifications and receipts, provider routes, and public APNs Live Activity channels.
 
 For the API that predates tenant authentication, use the [v0.1.0 release and its documentation](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for development endpoints and the [setup guide](docs/setup.md#upgrade-and-rollback) before moving an existing database.
 
@@ -165,7 +165,7 @@ Use the [setup guide](docs/setup.md#configuration) for the tenant runtime. The g
 
 ## API Examples
 
-Examples for the global token, subscription, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints.
+Examples for the global token, subscription, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints and the [setup guide](docs/setup.md#live-activity-registrations) to register Live Activity endpoints and configure auto-start.
 
 Create, list, fetch, and delete tenant users with a backend bearer key. Pushboy assigns each tenant user a UUID. See the [tenant user API examples](docs/setup.md#tenant-user-api).
 

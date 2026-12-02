@@ -181,6 +181,10 @@ SELECT EXISTS (SELECT 1 FROM publish_jobs WHERE tenant_topic_id IS NOT NULL) AS 
 
 Confirm preserved topic jobs and validated checks both report true and the receipt index matches [migration 33](../db/migrations/postgres/000033_add_tenant_topic_publish_jobs.up.sql). If anything differs, keep Pushboy stopped and investigate. Otherwise run `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 33` in a fresh invocation. Verify `migrate -path db/migrations/postgres -database "$DATABASE_URL" version` reports clean 33, then run `./pushboy migrate`. Restart the matching release after it succeeds.
 
+### Migration 34 rollback
+
+Stop older Live Activity writers before applying migration 34. This migration scopes legacy token uniqueness separately so the same provider token can exist in a tenant registration. Rolling back is supported while tenant Live Activity registrations and settings are empty. If a rollback is refused, keep Pushboy stopped and inspect the intended database schema and the constraints in [migration 34](../db/migrations/postgres/000034_add_tenant_live_activity_registrations.up.sql). Resume the schema 34 release after verifying the transaction preserved its schema and data and restoring the migration marker to clean 34.
+
 ## Tenant bootstrap
 
 Set `DATABASE_URL` to the intended PostgreSQL database before creating the app and its first key.
@@ -270,7 +274,7 @@ curl -fsS -X DELETE "http://localhost:8080/v1/users/$PUSHBOY_USER_UID" \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```
 
-Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID returns HTTP 404. Deletion removes the user's identities, properties, and topic memberships, retires installations the user still owns, and deletes their push registrations. Pushboy immediately skips pending receipts for the user's direct-send jobs and sets their payloads to `null`. The user's topic receipts become ineligible and can stay pending until the worker checks them. The topic job continues for other eligible recipients. The tenant can still read jobs and receipts by job ID.
+Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID returns HTTP 404. Deletion removes the user's identities, properties, and topic memberships, retires installations the user still owns, and deletes their normal push registrations and Live Activity settings. It erases Live Activity token values while retaining historical registration IDs. Pushboy immediately skips pending receipts for the user's direct-send jobs and sets their payloads to `null`. The user's topic receipts become ineligible and can stay pending until the worker checks them. The topic job continues for other eligible recipients. The tenant can still read jobs and receipts by job ID.
 
 Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
 
@@ -365,6 +369,38 @@ curl -fsS -X POST "$device_url/push-registration/claim" \
 ```
 
 Use the same provider route and token as the PUT. If the target has a registration, supply its current ID and version. A claim invalidates the source registration and advances both registration versions. The target keeps its registration ID if it already holds the same endpoint. Both installations keep their owners, and other installations keep their registrations. Retry the latest claim with the same operation ID and body while the target ownership and registration remain current.
+
+### Live Activity registrations
+
+On the trusted backend, register the endpoint issued to an enrolled installation. Set `PUSHBOY_LA_ROLE` to `start` for an APNs push-to-start token or `update` for an APNs per-activity token or an FCM registration token. Use the application's provider configuration, the installation's current ownership version, a fresh operation ID, and a key with `devices:write`.
+
+```bash
+la_registration=$(jq -n --arg operationId "$PUSHBOY_OPERATION_ID" \
+  --arg providerConfigId "$PUSHBOY_PROVIDER_CONFIG_ID" --arg token "$PUSHBOY_LA_TOKEN" \
+  --arg role "$PUSHBOY_LA_ROLE" --argjson expectedOwnershipVersion "$PUSHBOY_OWNERSHIP_VERSION" \
+  '{$operationId, $providerConfigId, $token, $role, $expectedOwnershipVersion, expectedRegistrationVersion: 0}' |
+  curl -fsS -X PUT "$device_url/live-activity-registrations" \
+    -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" -H "Content-Type: application/json" --data-binary @-)
+la_registration_id=$(jq -er '.id' <<<"$la_registration")
+```
+
+A key with `read` can GET `"$device_url/live-activity-registrations"` for current IDs, versions, and validity. For confirmation, rotation, or disabling, supply the existing registration ID and version. To disable, send `"disable":true` in place of the provider, role, and token fields. Exact retries use the original body and operation ID while the ownership and registration versions are current. Rotation creates a new ID and preserves the historical row. FCM has one current Live Activity endpoint per installation across its provider routes.
+
+After reinstall, register against the new installation. If PUT returns 409 with a JSON `source`, POST the same provider route, role, and token to `"$device_url/live-activity-registrations/claim"` with that source object, the target versions, and a fresh operation ID. If concurrent registrations return a plain 409, retry the same PUT to retrieve the committed source. Claims are available for APNs start and FCM update endpoints, including a disabled current source. The claim retires the exact source registration and clears its start selections. The target installation keeps its own settings. Retry the claim with the same operation ID and body while the target ownership and registration are current.
+
+For auto-start, choose an activity type and explicitly bind a valid APNs start or FCM update endpoint. Use a fresh operation ID and set `PUSHBOY_LA_BINDING_VERSION` to the current setting version. An unset type starts at version 0.
+
+```bash
+la_setting_url="$device_url/live-activity-settings/MatchActivity"
+jq -n --arg operationId "$PUSHBOY_OPERATION_ID" --arg selectedStartRegistrationId "$la_registration_id" \
+  --argjson expectedOwnershipVersion "$PUSHBOY_OWNERSHIP_VERSION" \
+  --argjson expectedBindingVersion "$PUSHBOY_LA_BINDING_VERSION" \
+  '{$operationId, $selectedStartRegistrationId, $expectedOwnershipVersion, $expectedBindingVersion, autoStartEnabled: true}' |
+  curl -fsS -X PUT "$la_setting_url" \
+    -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" -H "Content-Type: application/json" --data-binary @-
+```
+
+GET the setting with `read`. To opt out of this type, send `"autoStartEnabled":false` and omit the selected registration ID. The same FCM update endpoint can be selected independently by several types. Same-route rotation moves existing selections to the replacement. Disabling an endpoint or changing its provider route clears those selections. These changes advance the affected binding versions. Auto-start preferences belong to the installation. Topic membership belongs to the account and is managed through the [membership API](#topic-membership).
 
 ## Tenant provider credentials
 

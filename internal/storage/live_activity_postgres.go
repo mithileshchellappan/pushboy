@@ -166,7 +166,7 @@ func (s *PostgresStore) UpsertLiveActivityToken(ctx context.Context, token *Live
 			id, user_id, platform, token_type, token, supports_broadcast_channels, created_at, last_seen_at, expires_at, invalidated_at
 		)
 		VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)
-		ON CONFLICT (platform, token_type, token)
+		ON CONFLICT (platform, token_type, token) WHERE tenant_id IS NULL
 		DO UPDATE SET
 			user_id = EXCLUDED.user_id,
 			supports_broadcast_channels = EXCLUDED.supports_broadcast_channels,
@@ -1008,6 +1008,7 @@ func invalidateLATokensTx(ctx context.Context, tx *sql.Tx, invalidTokenIDs map[s
 		`UPDATE live_activity_tokens
 		 SET invalidated_at = NOW()
 		 WHERE id = ANY($1)
+		   AND tenant_id IS NULL
 		   AND invalidated_at IS NULL`,
 		pq.Array(tokenIDs),
 	); err != nil {
@@ -1052,8 +1053,11 @@ func associateSuccessfulFCMStartsTx(
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO live_activity_token_activities(activity_id, token_id, created_at, last_seen_at)
-		 SELECT activity_id, token_id, $3, $3
-		 FROM unnest($1::text[], $2::text[]) AS associations(activity_id, token_id)
+		 SELECT a.activity_id, a.token_id, $3, $3
+		 FROM unnest($1::text[], $2::text[]) AS a(activity_id, token_id)
+		 WHERE NOT EXISTS (
+		     SELECT 1 FROM live_activity_tokens t WHERE t.id = a.token_id AND t.tenant_id IS NOT NULL
+		 )
 		 ON CONFLICT (activity_id, token_id)
 		 DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
 		pq.Array(activityIDs),
@@ -1196,7 +1200,8 @@ func (s *PostgresStore) InvalidateExpiredLAUpdateTokens(ctx context.Context, lim
 		`WITH candidates AS (
 			SELECT id
 			FROM live_activity_tokens
-			WHERE platform = 'apns'
+			WHERE tenant_id IS NULL
+			  AND platform = 'apns'
 			  AND token_type = 'update'
 			  AND invalidated_at IS NULL
 			  AND expires_at IS NOT NULL

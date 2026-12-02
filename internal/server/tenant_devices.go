@@ -346,6 +346,8 @@ func writeInstallationError(w http.ResponseWriter, err error) {
 		http.Error(w, "Installation retired", http.StatusGone)
 	case errors.Is(err, storage.ErrInstallationOwnershipConflict):
 		http.Error(w, "Installation ownership conflict", http.StatusConflict)
+	case errors.Is(err, storage.ErrLiveActivityRegistrationConflict):
+		http.Error(w, "Live Activity registration or setting conflict", http.StatusConflict)
 	case errors.Is(err, storage.ErrPushRegistrationConflict), errors.Is(err, storage.Errors.AlreadyExists):
 		http.Error(w, "Push registration conflict", http.StatusConflict)
 	default:

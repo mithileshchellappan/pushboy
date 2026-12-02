@@ -339,7 +339,9 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 		    os = NULL, os_version = NULL, app_version = NULL, locale = NULL, timezone = NULL,
 		    notification_permission = NULL, location_latitude = NULL, location_longitude = NULL,
 		    location_source = NULL, location_observed_at = NULL
-		WHERE tenant_id = $1 AND user_uid = $2
+		WHERE tenant_id = $1 AND id IN (
+			SELECT id FROM tenant_devices WHERE tenant_id = $1 AND user_uid = $2 ORDER BY id FOR UPDATE
+		)
 	`, tenantID, uid); err != nil {
 		return fmt.Errorf("retire tenant user installations: %w", err)
 	}
@@ -350,6 +352,18 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 	}{
 		{"push registrations", `
 			DELETE FROM tokens t USING tenant_devices d
+			WHERE t.tenant_id = $1 AND d.tenant_id = t.tenant_id AND d.id = t.device_id AND d.user_uid = $2
+		`},
+		{"live activity settings", `
+			DELETE FROM device_live_activity_settings s USING tenant_devices d
+			WHERE s.tenant_id = $1 AND d.tenant_id = s.tenant_id AND d.id = s.device_id AND d.user_uid = $2
+		`},
+		{"live activity endpoints", `
+			UPDATE live_activity_tokens t
+			SET token = '', token_fingerprint = NULL, registration_operation_id = NULL,
+			    superseded_at = COALESCE(t.superseded_at, statement_timestamp()),
+			    invalidated_at = COALESCE(t.invalidated_at, statement_timestamp())
+			FROM tenant_devices d
 			WHERE t.tenant_id = $1 AND d.tenant_id = t.tenant_id AND d.id = t.device_id AND d.user_uid = $2
 		`},
 		{"push registration operations", `
