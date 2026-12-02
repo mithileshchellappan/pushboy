@@ -56,8 +56,6 @@ func (s *PrivateLiveActivityScheduler) Run(ctx context.Context) {
 	}
 }
 
-// A local reservation spans both fanout and its submitted sender tasks. The
-// database claim is still authoritative before a sender can contact a provider.
 func (s *PrivateLiveActivityScheduler) TaskQueued(dispatchID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

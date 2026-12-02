@@ -93,7 +93,7 @@ func sendPrivateLA(ctx context.Context, store privateLADispatchStore, routes pri
 	request := &model.LiveActivityRequest{
 		Action: attempt.Job.Action, ActivityID: attempt.Job.ActivityID, ActivityType: attempt.Job.Activity,
 		Payload: attempt.Job.Payload, Options: attempt.Job.Options, CreatedAt: attempt.Job.CreatedAt,
-		InstanceID:         attempt.InstanceID.String(),
+		Private:            &attempt.PrivateLiveActivityIdentity,
 		RequestUpdateToken: attempt.Platform == model.APNS && attempt.Job.Action == model.LiveActivityActionStart && attempt.SupportsBroadcastChannels,
 	}
 	check := func(ctx context.Context) (storage.PrivateLAAttempt, error) {
@@ -113,7 +113,8 @@ func sendPrivateLA(ctx context.Context, store privateLADispatchStore, routes pri
 		case err != nil:
 			return model.ErrProviderAdmissionCheck
 		case ref != current.ProviderRef || version != current.CredentialVersion || attempt.Token != current.Token ||
-			attempt.TokenID != current.TokenID || attempt.InstanceID != current.InstanceID || attempt.Platform != current.Platform ||
+			attempt.TokenID != current.TokenID || attempt.PrivateLiveActivityIdentity != current.PrivateLiveActivityIdentity ||
+			attempt.Platform != current.Platform ||
 			attempt.SupportsBroadcastChannels != current.SupportsBroadcastChannels:
 			return model.ErrProviderAdmission
 		}

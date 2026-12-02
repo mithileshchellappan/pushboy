@@ -357,42 +357,51 @@ func snapshotPrivateLADispatch(ctx context.Context, tx *sql.Tx, req PrivateLADis
 }
 
 const snapshotPrivateLAStarts = `
-	WITH eligible AS MATERIALIZED (
-	    SELECT d.tenant_id, d.id AS device_id, d.user_uid, d.ownership_version,
-	           t.id AS token_id, t.registration_version, t.provider_config_id, t.platform,
-	           p.credential_version, settings.binding_version, m.la_membership_id
+	WITH targets AS MATERIALIZED (
+	    SELECT j.tenant_id, j.id AS job_id, j.activity_id, j.activity_type, j.user_uid, NULL::uuid AS la_membership_id
 	    FROM live_activity_jobs j
-	    JOIN tenant_devices d ON d.tenant_id = j.tenant_id AND d.origin = 'registered' AND d.retired_at IS NULL
+	    WHERE j.tenant_id = $1 AND j.id = $2 AND j.user_uid IS NOT NULL
+	    UNION ALL
+	    SELECT j.tenant_id, j.id, j.activity_id, j.activity_type, m.user_uid, m.la_membership_id
+	    FROM live_activity_jobs j
+	    JOIN user_topic_subscriptions m ON m.tenant_id = j.tenant_id AND m.topic_id = j.tenant_topic_id
+	        AND m.la_membership_id IS NOT NULL
+	    WHERE j.tenant_id = $1 AND j.id = $2
+	), eligible AS MATERIALIZED (
+	    SELECT gen_random_uuid() AS instance_id, d.tenant_id, d.id AS device_id, d.user_uid, d.ownership_version,
+	           t.id AS token_id, t.registration_version, t.provider_config_id, t.platform,
+	           p.credential_version, settings.binding_version, target.la_membership_id, target.job_id, target.activity_id
+	    FROM targets target
+	    JOIN tenant_devices d ON d.tenant_id = target.tenant_id AND d.user_uid = target.user_uid
+	        AND d.origin = 'registered' AND d.retired_at IS NULL
 	    JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid AND u.deleted_at IS NULL
 	    JOIN device_live_activity_settings settings ON settings.tenant_id = d.tenant_id AND settings.device_id = d.id
-	        AND settings.activity_type = j.activity_type AND settings.auto_start_enabled
+	        AND settings.activity_type = target.activity_type AND settings.auto_start_enabled
 	    JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 	        AND t.id = settings.selected_start_registration_id AND t.superseded_at IS NULL AND t.invalidated_at IS NULL
 	        AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp())
 	        AND ((t.platform = 'apns' AND t.token_type = 'start') OR (t.platform = 'fcm' AND t.token_type = 'update'))
 	    JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id
 	        AND p.provider = t.platform AND p.enabled AND NOT p.authorization_failed
-	    LEFT JOIN user_topic_subscriptions m ON m.tenant_id = j.tenant_id AND m.user_uid = d.user_uid
-	        AND m.topic_id = j.tenant_topic_id
-	    WHERE j.tenant_id = $1 AND j.id = $2 AND (j.user_uid = d.user_uid OR m.la_membership_id IS NOT NULL)
-	      AND d.notification_permission IN ('authorized', 'provisional', 'ephemeral')
+	    WHERE d.notification_permission IN ('authorized', 'provisional', 'ephemeral')
 	    ORDER BY d.id FOR SHARE OF d
-	), reserved AS (
+	), reserved_instances AS (
 	    INSERT INTO live_activity_token_activities (instance_id, tenant_id, job_id, activity_id,
 	        device_id, original_user_uid, ownership_version, provider_config_id, platform, membership_id,
 	        state, binding_version, created_at, last_seen_at)
-	    SELECT gen_random_uuid(), e.tenant_id, j.id, j.activity_id, e.device_id, e.user_uid, e.ownership_version,
+	    SELECT e.instance_id, e.tenant_id, e.job_id, e.activity_id, e.device_id, e.user_uid, e.ownership_version,
 	        e.provider_config_id, e.platform, e.la_membership_id, 'start_requested', 0, now(), now()
-	    FROM eligible e JOIN live_activity_jobs j ON j.tenant_id = e.tenant_id AND j.id = $2
-	    RETURNING tenant_id, instance_id, device_id
+	    FROM eligible e
+	    RETURNING instance_id
 	)
 	INSERT INTO delivery_receipts (id, la_dispatch_id, la_instance_id, la_binding_version,
 	    tenant_id, device_id, ownership_version, token_id, registration_id, registration_version,
 	    provider_config_id, credential_version, status)
-	SELECT gen_random_uuid()::text, $3, r.instance_id, e.binding_version, e.tenant_id, e.device_id,
+	SELECT gen_random_uuid()::text, $3, e.instance_id, e.binding_version, e.tenant_id, e.device_id,
 	    e.ownership_version, e.token_id, e.token_id::uuid, e.registration_version, e.provider_config_id,
 	    e.credential_version, 'PENDING'
-	FROM eligible e JOIN reserved r ON r.tenant_id = e.tenant_id AND r.device_id = e.device_id`
+	FROM eligible e
+	WHERE (SELECT count(*) FROM reserved_instances) > 0`
 
 const snapshotPrivateLAUpdates = `
 	INSERT INTO delivery_receipts (id, la_dispatch_id, la_instance_id, la_binding_version,
@@ -429,29 +438,21 @@ const hasPendingPrivateLAStart = `
 	        AND start.action = 'start'
 	    JOIN delivery_receipts r ON r.tenant_id = start.tenant_id AND r.la_dispatch_id = start.id
 	        AND r.la_instance_id = i.instance_id
+	    JOIN device_live_activity_settings settings ON settings.tenant_id = i.tenant_id AND settings.device_id = i.device_id
+	        AND settings.activity_type = j.activity_type AND settings.auto_start_enabled
+	        AND settings.binding_version = r.la_binding_version AND settings.selected_start_registration_id = r.token_id
+	    JOIN live_activity_tokens t ON t.tenant_id = i.tenant_id AND t.device_id = i.device_id AND t.id = r.token_id
+	        AND t.registration_version = r.registration_version AND t.superseded_at IS NULL AND t.invalidated_at IS NULL
+	        AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp())
+	    JOIN provider_configs p ON p.tenant_id = i.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
+	        AND p.id = r.provider_config_id AND p.credential_version = r.credential_version AND p.enabled AND NOT p.authorization_failed
 	    WHERE j.tenant_id = $1 AND j.id = $2
 	        AND (j.user_uid = i.original_user_uid OR EXISTS (
 	            SELECT 1 FROM user_topic_subscriptions m
 	            WHERE m.tenant_id = i.tenant_id AND m.user_uid = i.original_user_uid AND m.topic_id = j.tenant_topic_id
 	                AND m.la_membership_id = i.membership_id
 	        ))
-	        AND (
-	            (r.status = 'SUCCESS' AND i.platform = 'apns') OR r.status = 'UNKNOWN'
-	            OR (r.status IN ('PENDING', 'SENDING') AND EXISTS (
-	                SELECT 1
-	                FROM device_live_activity_settings settings
-	                JOIN live_activity_tokens t ON t.tenant_id = settings.tenant_id AND t.device_id = settings.device_id
-	                    AND t.id = settings.selected_start_registration_id AND t.id = r.token_id
-	                    AND t.registration_version = r.registration_version AND t.superseded_at IS NULL AND t.invalidated_at IS NULL
-	                    AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp())
-	                JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id
-	                    AND p.id = r.provider_config_id AND p.provider = t.platform
-	                    AND p.credential_version = r.credential_version AND p.enabled AND NOT p.authorization_failed
-	                WHERE settings.tenant_id = i.tenant_id AND settings.device_id = i.device_id
-	                    AND settings.activity_type = j.activity_type AND settings.auto_start_enabled
-	                    AND settings.binding_version = r.la_binding_version
-	            ))
-	        )
+	        AND r.status IN ('PENDING', 'SENDING', 'UNKNOWN', 'SUCCESS')
 	)`
 
 func redactDeletedUserPrivateLA(ctx context.Context, tx *sql.Tx, tenantID, userUID uuid.UUID) error {

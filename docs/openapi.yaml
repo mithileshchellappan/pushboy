@@ -1810,9 +1810,13 @@ components:
       type: object
       additionalProperties: false
       description: |
-        APNs starts require alert, attributesType, and attributes. Pushboy adds
-        pushboyActivityId and pushboyInstanceId to the APNs start attributes and
-        instance_id to the FCM data message.
+        APNs starts require alert, attributesType, and attributes. Pushboy sets
+        pushboyActivityId, pushboyInstanceId, pushboyInstallationId, and numeric
+        pushboyOwnershipVersion in APNs start attributes.
+        FCM sends activity_id, instance_id, installation_id, ownership_version,
+        and dispatch_version as reserved top-level data strings. Clients can
+        reject other installations and ownership versions and ignore older or
+        repeated dispatch versions for the same instance.
       properties:
         alert:
           type: object

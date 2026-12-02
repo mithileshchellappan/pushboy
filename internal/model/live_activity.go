@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type LiveActivityTokenType string
@@ -197,7 +199,19 @@ type LiveActivityRequest struct {
 	Options      LiveActivityOptions
 	CreatedAt    time.Time
 
-	InstanceID         string
+	Private            *PrivateLiveActivityIdentity
 	InputPushChannel   string
 	RequestUpdateToken bool
+}
+
+type PrivateLiveActivityIdentity struct {
+	InstanceID       uuid.UUID
+	InstallationID   uuid.UUID
+	OwnershipVersion int64
+	DispatchVersion  int64
+}
+
+func (i *PrivateLiveActivityIdentity) Valid() bool {
+	return i != nil && i.InstanceID != uuid.Nil && i.InstallationID != uuid.Nil &&
+		i.OwnershipVersion > 0 && i.DispatchVersion > 0
 }

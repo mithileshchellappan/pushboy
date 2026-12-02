@@ -485,7 +485,9 @@ curl -fsS -X POST "$PUSHBOY_URL/v1/live-activity/activities/order-123/start" \
   }'
 ```
 
-APNs start attributes include Pushboy's `pushboyActivityId` and `pushboyInstanceId` fields. APNs starts set `input-push-token` when the start registration reports `supportsBroadcastChannels`. On FCM the corresponding data keys are `activity_id` and `instance_id`.
+Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`, `pushboyInstallationId`, and the numeric `pushboyOwnershipVersion`. Include these fields in the app's ActivityKit attributes. The app and widget can compare the installation and ownership version with the current session to reconcile stale activities. ActivityKit may display an already-admitted start after logout before the app can dismiss it or the widget can hide its private content. APNs starts set `input-push-token` when the start registration reports `supportsBroadcastChannels`.
+
+FCM sends `activity_id`, `instance_id`, `installation_id`, `ownership_version`, and `dispatch_version` as top-level data strings. Use these fields for delivery checks and read app content from `payload`. Discard messages for a different installation or ownership version. Within an instance, discard dispatch versions at or below the highest version already processed. Keep that version after an end so a delayed start or update cannot recreate the activity.
 
 On the trusted backend, forward the instance ID from the start, the installation's ownership version, the local activity ID, and the APNs update token to the binding endpoint. Use a tenant key with `devices:write`. This request authorizes the exact private instance and stores its update token in one transaction. The provider route comes from the instance.
 

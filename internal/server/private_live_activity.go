@@ -171,7 +171,6 @@ func (s *Server) handlePrivateLAUpdateBinding(w http.ResponseWriter, r *http.Req
 	if !decodeTenantObjectRequest(w, r, 16<<10, fields) || req.OwnershipVersion < 1 ||
 		req.ExpectedBindingVersion < 0 || !privateLAText(req.LocalActivityID, 256) ||
 		(fields["token"] == nil) == (fields["registrationId"] == nil) {
-
 		writePrivateLAError(w, storage.ErrInvalidTenantResource)
 		return
 	}

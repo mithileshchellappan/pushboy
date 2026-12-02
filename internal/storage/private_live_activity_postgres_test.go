@@ -691,23 +691,7 @@ func TestPostgresPrivateLATopicStartConcurrentUserDeletion(t *testing.T) {
 	}
 	deleted := make(chan error, 1)
 	go func() { deleted <- store.DeleteTenantUser(ctx, tenant, device.UID) }()
-	deadline := time.After(4 * time.Second)
-	for {
-		var isWaiting bool
-		err := store.db.QueryRowContext(ctx, `
-			SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, guardPID).Scan(&isWaiting)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if isWaiting {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("account deletion never reached the private job lock")
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+	waitForPrivateLALock(t, ctx, store.db, guardPID)
 
 	topic := privateLARequest(tenant, "topic-run", model.LiveActivityActionStart)
 	topic.TopicID, topic.ActivityType = "topic", "match"
@@ -726,5 +710,127 @@ func TestPostgresPrivateLATopicStartConcurrentUserDeletion(t *testing.T) {
 		SELECT state FROM live_activity_token_activities WHERE tenant_id = $1 AND job_id = $2`,
 		tenant, started.LiveActivityJobID).Scan(&state); err != nil || state != "detached" {
 		t.Fatalf("topic participation after deletion = %q, %v", state, err)
+	}
+}
+
+func waitForPrivateLALock(t *testing.T, ctx context.Context, db *sql.DB, blocker int) int {
+	t.Helper()
+	deadline := time.After(4 * time.Second)
+	for {
+		var waiter int
+		err := db.QueryRowContext(ctx, `SELECT COALESCE(max(pid), 0) FROM pg_stat_activity
+			WHERE $1 = ANY(pg_blocking_pids(pid))`, blocker).Scan(&waiter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiter != 0 {
+			return waiter
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("no database session waited for %d", blocker)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestPostgresPrivateLATopicDeleteDuringBinding(t *testing.T) {
+	store, tenant := privateLAFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	device := privateLADevice(t, store, tenant, nil)
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "project")
+	token := privateLAToken(t, store, tenant, device.ID, route, model.FCM, "update", "device", "match")
+	if _, err := store.CreateTenantTopic(ctx, tenant, "topic", "Topic"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTenantTopicMembership(ctx, tenant, device.UID, "topic", TopicMembershipLaneAll, true); err != nil {
+		t.Fatal(err)
+	}
+	start := privateLARequest(tenant, "topic-run", model.LiveActivityActionStart)
+	start.TopicID, start.ActivityType = "topic", "match"
+	dispatch := privateLADispatch(t, store, start, 1)
+	receipt := privateLAClaims(t, store, dispatch)[token]
+	attempt, err := store.CheckPrivateLAAttempt(ctx, tenant, dispatch.ID, receipt.ID, receipt.ClaimID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Rollback()
+	var guardPID int
+	if err := guard.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM tenant_devices
+		WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, tenant, device.ID).Scan(&guardPID); err != nil {
+		t.Fatal(err)
+	}
+	bound, deleted := make(chan error, 1), make(chan error, 1)
+	binding := PrivateLAUpdateBinding{TenantID: tenant, DeviceID: device.ID, OwnershipVersion: device.OwnershipVersion,
+		ActivityID: start.ActivityID, InstanceID: attempt.InstanceID, RegistrationID: token, LocalActivityID: "local"}
+	go func() {
+		_, err := store.BindPrivateLAUpdate(ctx, binding)
+		bound <- err
+	}()
+	binder := waitForPrivateLALock(t, ctx, store.db, guardPID)
+	go func() { deleted <- store.DeleteTenantTopic(ctx, tenant, "topic") }()
+	waitForPrivateLALock(t, ctx, store.db, binder)
+	if err := guard.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-bound; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deleted; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetTenantTopic(ctx, tenant, "topic"); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("deleted topic still exists: %v", err)
+	}
+	if _, err := store.BindPrivateLAUpdate(ctx, binding); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("closed topic accepted a late binding: %v", err)
+	}
+}
+
+func TestPostgresPrivateLARevokedStartCannotKeepUpdateWaiting(t *testing.T) {
+	for _, platform := range []model.Platform{model.APNS, model.FCM} {
+		t.Run(string(platform), func(t *testing.T) {
+			store, tenant := privateLAFixture(t)
+			ctx := t.Context()
+			device := privateLADevice(t, store, tenant, nil)
+			route := pushRegistrationTestProvider(t, store, tenant, platform, "production", "project")
+			role := "start"
+			if platform == model.FCM {
+				role = "update"
+			}
+			token := privateLAToken(t, store, tenant, device.ID, route, platform, role, "aabb", "match")
+			start := privateLARequest(tenant, "match", model.LiveActivityActionStart)
+			start.UserUID, start.ActivityType = device.UID, "match"
+			start.Options = []byte(`{"alert":{"title":"Match"},"attributesType":"MatchAttributes","attributes":{}}`)
+			d := privateLADispatch(t, store, start, 1)
+			receipt := privateLAClaims(t, store, d)[token]
+			if platform == model.FCM {
+				receipt.Status = model.DeliveryStatusUnknown
+			}
+			if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
+				t.Fatal(err)
+			}
+			update := privateLARequest(tenant, start.ActivityID, model.LiveActivityActionUpdate)
+			if _, _, err := store.CreatePrivateLADispatch(ctx, update); !errors.Is(err, Errors.Conflict) {
+				t.Fatalf("update waiting for a possible binding = %v", err)
+			}
+			_, err := store.UpdateLiveActivitySetting(ctx, tenant, device.ID, "match", TenantLiveActivitySettingChange{
+				OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion, ExpectedBindingVersion: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := privateLADispatch(t, store, update, 0); got.Status != "COMPLETED" {
+				t.Fatalf("update after revoking pending start consent = %s", got.Status)
+			}
+		})
 	}
 }

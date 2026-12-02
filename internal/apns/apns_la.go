@@ -34,6 +34,9 @@ func (c *Client) sendLiveActivity(ctx context.Context, token string, request *mo
 	if request == nil {
 		return fmt.Errorf("live activity request is required")
 	}
+	if request.Private != nil && (!request.Private.Valid() || request.InputPushChannel != "") {
+		return model.ErrProviderFailed
+	}
 
 	jwtToken, err := c.getJWT()
 	if err != nil {
@@ -86,7 +89,7 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 
 	switch request.Action {
 	case model.LiveActivityActionStart:
-		if request.InstanceID != "" && !options.ValidAPNsStart() {
+		if request.Private != nil && !options.ValidAPNsStart() {
 			return nil, nil, fmt.Errorf("private APNs start requires an alert, attributes type, and attributes object")
 		}
 		if request.InputPushChannel != "" && request.RequestUpdateToken {
@@ -105,13 +108,15 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 		if attributes == nil {
 			return nil, nil, fmt.Errorf("apns live activity start requires options.attributes")
 		}
-		if request.InstanceID != "" {
+		if identity := request.Private; identity != nil {
 			fields, ok := attributes.(map[string]any)
 			if !ok {
 				return nil, nil, fmt.Errorf("private live activity start requires an attributes object")
 			}
 			fields["pushboyActivityId"] = request.ActivityID
-			fields["pushboyInstanceId"] = request.InstanceID
+			fields["pushboyInstanceId"] = identity.InstanceID.String()
+			fields["pushboyInstallationId"] = identity.InstallationID.String()
+			fields["pushboyOwnershipVersion"] = identity.OwnershipVersion
 		}
 		aps["attributes-type"] = options.AttributesType
 		aps["attributes"] = attributes

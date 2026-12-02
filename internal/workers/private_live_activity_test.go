@@ -48,7 +48,10 @@ func (f privateLARouteFunc) SendPrivateLiveActivity(ctx context.Context, ref mod
 }
 
 func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
-	tenantID, routeID, instanceID := uuid.New(), uuid.New(), uuid.New()
+	tenantID, routeID := uuid.New(), uuid.New()
+	identity := model.PrivateLiveActivityIdentity{
+		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 2, DispatchVersion: 1,
+	}
 	for _, tc := range []struct {
 		name      string
 		change    func(storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error)
@@ -66,6 +69,10 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			attempt.CredentialVersion++
 			return attempt, nil
 		}, want: model.DeliveryStatusSkipped, reason: model.TenantPushReasonRecipientStale},
+		{name: "dispatch identity changed", change: func(attempt storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error) {
+			attempt.DispatchVersion++
+			return attempt, nil
+		}, want: model.DeliveryStatusSkipped, reason: model.TenantPushReasonRecipientStale},
 		{name: "provider detail stays private", result: fmt.Errorf("token-secret and payload-secret"), want: model.DeliveryStatusFailed,
 			reason: model.TenantPushReasonProviderRejected, wantCalls: 1},
 		{name: "uncertain provider result", result: model.ErrProviderOutcomeUnknown, want: model.DeliveryStatusUnknown,
@@ -75,8 +82,9 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			store := &privateLATestStore{attempt: storage.PrivateLAAttempt{
 				TenantPushAttempt: storage.TenantPushAttempt{Token: "token-secret", Platform: model.APNS,
 					ProviderRef: model.ProviderRef{TenantID: tenantID, RouteID: routeID}, CredentialVersion: 3},
-				Job:     model.LAJobItem{Action: model.LiveActivityActionStart, ActivityID: "order", Activity: "Order", Payload: []byte(`{"private":true}`)},
-				TokenID: "b7d38c10-1454-46ff-af18-82f047829664", InstanceID: instanceID, SupportsBroadcastChannels: true,
+				PrivateLiveActivityIdentity: identity,
+				Job:                         model.LAJobItem{Action: model.LiveActivityActionStart, ActivityID: "order", Activity: "Order", Payload: []byte(`{"private":true}`)},
+				TokenID:                     "b7d38c10-1454-46ff-af18-82f047829664", SupportsBroadcastChannels: true,
 			}}
 			store.check = func() (storage.PrivateLAAttempt, error) {
 				if tc.change != nil {
@@ -89,7 +97,7 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			calls := 0
 			routes := privateLARouteFunc(func(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, req *model.LiveActivityRequest, admit dispatch.TenantAdmission) error {
 				if req.ActivityID != "order" || req.Action != model.LiveActivityActionStart || string(req.Payload) != `{"private":true}` ||
-					req.InputPushChannel != "" || !req.RequestUpdateToken || req.InstanceID != instanceID.String() ||
+					req.InputPushChannel != "" || !req.RequestUpdateToken || req.Private == nil || *req.Private != identity ||
 					ref.TenantID != tenantID || ref.RouteID != routeID || platform != model.APNS || token != "token-secret" {
 					t.Fatalf("sender prepared the wrong private provider request: %+v", req)
 				}

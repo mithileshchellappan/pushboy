@@ -154,10 +154,10 @@ CREATE FUNCTION close_private_la_topic_jobs() RETURNS TRIGGER LANGUAGE plpgsql A
 BEGIN
     UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = now(), updated_at = now()
     WHERE tenant_id = OLD.tenant_id AND tenant_topic_id = OLD.id AND status = 'ACTIVE';
-    RETURN NULL;
+    RETURN OLD;
 END;
 $$;
-CREATE TRIGGER close_private_la_topic_jobs AFTER DELETE ON topics FOR EACH ROW
+CREATE TRIGGER close_private_la_topic_jobs BEFORE DELETE ON topics FOR EACH ROW
     WHEN (OLD.tenant_id IS NOT NULL) EXECUTE FUNCTION close_private_la_topic_jobs();
 
 COMMIT;

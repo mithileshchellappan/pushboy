@@ -18,9 +18,9 @@ var (
 
 type PrivateLAAttempt struct {
 	TenantPushAttempt
+	model.PrivateLiveActivityIdentity
 	Job                       model.LAJobItem
 	TokenID                   string
-	InstanceID                uuid.UUID
 	SupportsBroadcastChannels bool
 }
 
@@ -116,7 +116,8 @@ func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, ten
 	var payload, options []byte
 	err := db.QueryRowContext(ctx, readPrivateLAAttemptSQL, tenantID, dispatchID, receiptID, claimID).Scan(
 		&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion,
-		&attempt.TokenID, &attempt.InstanceID, &attempt.SupportsBroadcastChannels, &attempt.Job.JobID, &attempt.Job.ActivityID, &attempt.Job.Activity,
+		&attempt.TokenID, &attempt.InstanceID, &attempt.InstallationID, &attempt.OwnershipVersion, &attempt.DispatchVersion,
+		&attempt.SupportsBroadcastChannels, &attempt.Job.JobID, &attempt.Job.ActivityID, &attempt.Job.Activity,
 		&attempt.Job.Action, &payload, &options, &attempt.Job.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PrivateLAAttempt{}, ErrPrivateLAAttemptStale
@@ -129,7 +130,7 @@ func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, ten
 const readPrivateLAAttemptSQL = `
 	WITH dispatch_scope AS MATERIALIZED (
 	    SELECT j.tenant_id, j.id, j.user_uid, j.tenant_topic_id, j.activity_id, j.activity_type, j.ending_at,
-	           dispatch.action, dispatch.payload, dispatch.options, dispatch.created_at
+	           dispatch.action, dispatch.payload, dispatch.options, dispatch.created_at, dispatch.private_version
 	    FROM live_activity_dispatches dispatch
 	    JOIN live_activity_jobs j ON j.tenant_id = dispatch.tenant_id AND j.id = dispatch.live_activity_job_id
 	    WHERE dispatch.tenant_id = $1 AND dispatch.id = $2 AND dispatch.status = 'DISPATCHED'
@@ -196,6 +197,7 @@ const readPrivateLAAttemptSQL = `
 	    FOR SHARE OF p
 	)
 	SELECT r.token, r.platform, r.provider_config_id, r.credential_version, r.token_id, r.la_instance_id,
+	       r.device_id, r.ownership_version, r.private_version,
 	       r.supports_broadcast_channels, r.id, r.activity_id, r.activity_type, r.action, r.payload, r.options, r.created_at
 	FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
 	FOR SHARE OF a`
@@ -239,7 +241,6 @@ func (s *PostgresStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model
 		receipt.StatusReason == model.TenantPushReasonInvalidRegistration
 	if invalidates || (receipt.Status == model.DeliveryStatusSuccess && action == model.LiveActivityActionStart) {
 		var locked int
-		// Registration, binding, and ownership changes lock the same installation.
 		err = tx.QueryRowContext(ctx, `
 			SELECT 1 FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, receipt.TenantID, deviceID).Scan(&locked)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

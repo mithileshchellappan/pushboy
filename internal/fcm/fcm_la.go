@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -30,6 +31,9 @@ func (c *Client) sendLiveActivity(ctx context.Context, token string, request *mo
 	}
 	if request == nil {
 		return fmt.Errorf("live activity request is required")
+	}
+	if request.Private != nil && !request.Private.Valid() {
+		return model.ErrProviderFailed
 	}
 	if request.ActivityID == "" {
 		return fmt.Errorf("live activity activityId is required")
@@ -86,8 +90,11 @@ func (c *Client) sendLiveActivity(ctx context.Context, token string, request *mo
 		"activity_type": request.ActivityType,
 		"payload":       payloadJSON,
 	}
-	if request.InstanceID != "" {
-		data["instance_id"] = request.InstanceID
+	if identity := request.Private; identity != nil {
+		data["instance_id"] = identity.InstanceID.String()
+		data["installation_id"] = identity.InstallationID.String()
+		data["ownership_version"] = strconv.FormatInt(identity.OwnershipVersion, 10)
+		data["dispatch_version"] = strconv.FormatInt(identity.DispatchVersion, 10)
 	}
 	var payloadFields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payloadJSON), &payloadFields); err == nil {

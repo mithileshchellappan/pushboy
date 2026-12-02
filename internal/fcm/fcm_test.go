@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"golang.org/x/oauth2"
 )
@@ -503,17 +505,25 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 
 func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
 	attempts, checks := 0, 0
+	identity := model.PrivateLiveActivityIdentity{
+		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 12, DispatchVersion: 5,
+	}
 	client := &Client{
 		httpClients: []*http.Client{{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			attempts++
-			body, err := io.ReadAll(req.Body)
-			if err != nil {
+			var body FcmRequest
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 				t.Fatal(err)
 			}
+			data := body.Message.Data
 			if attempts != checks || req.Header.Get("Authorization") != "Bearer synthetic" ||
 				req.URL.Path != "/v1/projects/tenant-project/messages:send" ||
-				!strings.Contains(string(body), `"instance_id":"instance"`) || !strings.Contains(string(body), `"activity_id":"order"`) {
-				t.Fatalf("unexpected private FCM request: %s", body)
+				data["instance_id"] != identity.InstanceID.String() || data["activity_id"] != "order" ||
+				data["installation_id"] != identity.InstallationID.String() ||
+				data["ownership_version"] != strconv.FormatInt(identity.OwnershipVersion, 10) ||
+				data["dispatch_version"] != strconv.FormatInt(identity.DispatchVersion, 10) ||
+				data["state"] != "new" || data["action"] != "update" {
+				t.Fatalf("unexpected private FCM data: %+v", data)
 			}
 			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
 				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"device-token-sentinel"}}`))}, nil
@@ -527,8 +537,8 @@ func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
 		maxRetries: 1,
 	}
 	err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", &model.LiveActivityRequest{
-		Action: model.LiveActivityActionStart, ActivityID: "order", ActivityType: "Order", InstanceID: "instance",
-		Payload: []byte(`{"state":"new"}`),
+		Action: model.LiveActivityActionUpdate, ActivityID: "order", ActivityType: "Order", Private: &identity,
+		Payload: []byte(`{"state":"new","instance_id":"forged","installation_id":"first","installation_id":"second","ownership_version":99,"dispatch_version":100,"activity_id":"bogus","action":"end"}`),
 	}, func(context.Context) error {
 		checks++
 		if checks > 1 {
