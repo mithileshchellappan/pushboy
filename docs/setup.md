@@ -93,7 +93,37 @@ On Linux you can use `sha256sum -c` in place of `shasum -a 256 -c`. Set `DATABAS
 
 ## Upgrade and rollback
 
-Back up PostgreSQL and retain the matching pre-upgrade release. Drain traffic and queued work and stop all Pushboy processes before starting the upgrade. Rehearse the migration on a restored copy first because migration 26 locks and rewrites resource tables.
+Back up PostgreSQL and retain the matching pre-upgrade release. Rehearse the migration on a restored copy first because migration 26 locks and rewrites resource tables.
+
+### Before stopping the pre-tenant release
+
+On v0.1.0, pause new sends and Live Activity requests. Run this inventory while the old workers drain queued work. Connect `psql` to the old database and set `migration_schema` to the schema used by Pushboy, for example `-v migration_schema=public`.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL search_path TO :"migration_schema";
+SELECT id, user_id, topic_id, status, scheduled_at
+FROM publish_jobs
+WHERE status IN ('SCHEDULED', 'QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+ORDER BY scheduled_at NULLS FIRST, id;
+
+SELECT activity_id, activity_type, user_id, topic_id, expires_at
+FROM live_activity_jobs WHERE status = 'ACTIVE'
+ORDER BY expires_at NULLS FIRST, activity_id;
+
+SELECT d.id, j.activity_id, d.action, d.status, d.created_at
+FROM live_activity_dispatches d JOIN live_activity_jobs j ON j.id = d.live_activity_job_id
+WHERE d.status IN ('ENQUEUE_PENDING', 'QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+ORDER BY d.created_at, d.id;
+COMMIT;
+```
+
+- **Scheduled sends.** Let due jobs finish. For each future send you intend to keep, save the legacy job ID, target, `scheduled_at`, and original payload in restricted storage. v0.1.0 has no scheduled-send cancellation endpoint.
+- **Live Activities.** Let pending dispatches finish. If the owner requests an end for a live activity and no end is pending, use the old `POST /v1/live-activity/jobs` with `{"action":"end","activityId":"<legacy-activity-id>"}`. Check its returned `dispatchId` in `live_activity_dispatches` and verify the success and failure counts. After upgrade, the tenant API cannot update or end a legacy activity left active.
+
+Stop all old Pushboy processes, repeat the inventory, and take the cutover backup. Reconcile jobs that became due during shutdown against their final status and `delivery_receipts`. Resolve uncertain or partial sends before creating any replacement.
+
+### Apply the tenant migrations
 
 Run the migration from the directory containing the matching binary and its migration files:
 
@@ -107,11 +137,23 @@ For a Compose deployment, with the old service stopped, use the target release c
 docker compose run --rm pushboy migrate
 ```
 
-The command applies migrations without starting the API, scheduler, or workers. Migration 26 preserves unassigned legacy rows without assigning them to a tenant. They remain unavailable through the tenant API until an explicit migration binds them to the correct tenants and provider routes. An upgrade does not replay jobs or provision, publish to, or end Live Activities.
+The migration runs offline. It preserves unassigned legacy jobs, activities, dispatches, and receipts with their status at shutdown. A legacy `SCHEDULED` send stays `SCHEDULED` even after its due time. Tenant workers skip these rows, and tenant API calls cannot retrieve them. Historical registrations also remain outside the tenant API until explicitly mapped to the correct project and provider route.
 
-On the restored copy, compare token counts, invalidation state, and topic memberships in each delivery lane before and after the upgrade. With a test provider and an active legacy registration subscribed to a topic, exercise both a user send and a topic publish. Each must produce a receipt for that registration. A job can reach `COMPLETED` with zero recipients. A newly enrolled installation for the same account must also be able to claim its old endpoint while another tenant cannot access it. Production cutover is blocked until these checks pass. [Issue #52](https://github.com/mithileshchellappan/pushboy/issues/52) tracks the missing delivery and claim support for provisional installations.
+On the restored copy, compare token counts, invalidation state, and topic memberships in each delivery lane. Use a test provider and an active mapped legacy registration subscribed to a topic. For both a user send and a topic publish, require a `SUCCESS` receipt for that `RegistrationID` from `GET /v1/notifications/{jobID}/receipts`. A job can reach `COMPLETED` with zero recipients or a `SKIPPED` receipt. Check that the same account can claim its old endpoint on a new installation and another tenant cannot. Production cutover stays blocked until these checks pass. [Issue #52](https://github.com/mithileshchellappan/pushboy/issues/52)
 
-Migration 26 is forward-only. To return to an older release, stop Pushboy, restore the pre-upgrade database backup, and start the matching release. Restoring the backup discards writes made after the backup. Keep the provider encryption keys referenced by your backups.
+After cutover, re-create only approved jobs still `SCHEDULED` at shutdown with no legacy receipts. Verify the owning tenant, mapped user or topic, and eligible recipients. Submit the payload to `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` with a top-level `scheduled_at` in RFC 3339 format. If the time has passed, re-evaluate the send and choose a future time. Record the returned `job_id` against the legacy ID and verify its target, time, and `SCHEDULED` status with `GET /v1/notifications/{jobID}`.
+
+If the POST response is lost, query the upgraded primary through a read-only connection for a matching job. Set `migration_schema` to the upgraded Pushboy schema. For a topic publish, supply the tenant, mapped topic, submitted schedule, and attempt window as `psql` variables.
+
+```sql
+SELECT id, status FROM :"migration_schema".publish_jobs
+WHERE tenant_id = :'tenant_id' AND tenant_topic_id = :'topic_id'
+  AND scheduled_at = :'scheduled_at' AND created_at BETWEEN :'attempt_start' AND :'attempt_end';
+```
+
+For a user send, use `user_uid = :'uid'` in place of the topic predicate. If one candidate can be verified against the request, confirm its payload and target through the tenant API and record its ID against the legacy job ID. Keep the replacement on hold while the original request's outcome is uncertain. A second POST creates another job.
+
+Migration 26 is forward-only. To roll back, stop Pushboy and back up the upgraded database, including replacement jobs and their receipts, before restoring the pre-upgrade backup. Use the saved job-ID mapping and delivery outcomes to reconcile restored schedules. Keep the old scheduler stopped while a restored job could repeat a send. Retain the provider encryption keys referenced by both backups.
 
 Migration 30 combines both legacy subscription tables in `user_topic_subscriptions`. Stop older binaries before upgrading. Each lane keeps its original ID and subscription time. Historical memberships stay unassigned to a tenant. The downgrade can reconstruct the old tables while all memberships are unassigned. While tenant memberships exist, use the pre-upgrade backup to return to the older release.
 
