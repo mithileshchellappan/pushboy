@@ -268,12 +268,12 @@ func parseNonzeroUUID(raw string) (uuid.UUID, bool) {
 	return id, len(raw) == 36 && err == nil && id != uuid.Nil
 }
 
-func decodeTenantObjectRequest(w http.ResponseWriter, r *http.Request, limit int64, fields map[string]any) bool {
+func decodeTenantObjectRequest(w http.ResponseWriter, r *http.Request, limit int64, fields map[string]any, nullableFields ...string) bool {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	return err == nil && validJSONUnicode(body) && decodeTenantObject(body, fields)
+	return err == nil && validJSONUnicode(body) && decodeTenantObject(body, fields, nullableFields...)
 }
 
-func decodeTenantObject(body []byte, fields map[string]any) bool {
+func decodeTenantObject(body []byte, fields map[string]any, nullableFields ...string) bool {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
@@ -287,7 +287,8 @@ func decodeTenantObject(body []byte, fields map[string]any) bool {
 			return false
 		}
 		var raw json.RawMessage
-		if err := decoder.Decode(&raw); err != nil || bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, field) != nil {
+		if err := decoder.Decode(&raw); err != nil ||
+			(bytes.Equal(raw, []byte("null")) && !slices.Contains(nullableFields, name)) || json.Unmarshal(raw, field) != nil {
 			return false
 		}
 		delete(fields, name)

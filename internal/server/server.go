@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"time"
@@ -173,11 +172,6 @@ func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Requ
 	s.respond(w, r, response, http.StatusOK)
 }
 
-type SendNotificationRequest struct {
-	model.NotificationPayload
-	ScheduledAt json.RawMessage `json:"scheduled_at,omitempty"`
-}
-
 func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	userID, ok := tenantUserUID(r)
 	if !ok {
@@ -201,22 +195,35 @@ func (s *Server) handlePublishToTopic(w http.ResponseWriter, r *http.Request, te
 }
 
 func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID, notFound string, createJob func(*model.NotificationPayload, *time.Time) (*storage.PublishJob, error)) {
-	var req *SendNotificationRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil || req == nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+	var payload model.NotificationPayload
+	var scheduleJSON json.RawMessage
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+		"title":        &payload.Title,
+		"body":         &payload.Body,
+		"image_url":    &payload.ImageURL,
+		"sound":        &payload.Sound,
+		"badge":        &payload.Badge,
+		"data":         &payload.Data,
+		"silent":       &payload.Silent,
+		"collapse_id":  &payload.CollapseID,
+		"priority":     &payload.Priority,
+		"ttl":          &payload.TTL,
+		"thread_id":    &payload.ThreadID,
+		"category":     &payload.Category,
+		"scheduled_at": &scheduleJSON,
+	}, "badge", "scheduled_at") {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
 
-	if req.Title == "" && req.Body == "" && !req.Silent {
+	if payload.Title == "" && payload.Body == "" && !payload.Silent {
 		http.Error(w, "title or body is required (unless silent notification)", http.StatusBadRequest)
 		return
 	}
 
 	var schedule string
-	if req.ScheduledAt != nil {
-		if err := json.Unmarshal(req.ScheduledAt, &schedule); err != nil || schedule == "" {
+	if scheduleJSON != nil {
+		if err := json.Unmarshal(scheduleJSON, &schedule); err != nil || schedule == "" {
 			http.Error(w, "invalid scheduled_at format, must be RFC3339", http.StatusBadRequest)
 			return
 		}
@@ -226,8 +233,7 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	payload := &req.NotificationPayload
-	job, err := createJob(payload, scheduledAt)
+	job, err := createJob(&payload, scheduledAt)
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {
 			http.Error(w, notFound, http.StatusNotFound)
@@ -242,7 +248,7 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		ID:       job.ID,
 		JobType:  model.JobTypePush,
 		MaxRetry: 3,
-		Payload:  payload,
+		Payload:  &payload,
 		TenantID: tenantID,
 		UserID:   job.UserID,
 		TopicID:  job.TopicID,

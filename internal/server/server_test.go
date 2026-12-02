@@ -71,7 +71,7 @@ func (s *notificationRequestStore) CreateTenantTopicJob(_ context.Context, _ uui
 
 func TestNotificationRequestJSON(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	scheduled := `{"title":"Sale","scheduled_at":"` + future.Format(time.RFC3339) + `","data":{"scheduledAt":"app value"}}`
+	scheduled := `{"title":"Sale","scheduled_at":"` + future.Format(time.RFC3339) + `","badge":null,"data":{"scheduledAt":"app value","SCHEDULED_AT":"another value"}}`
 	atLimit := scheduled + strings.Repeat(" ", (16<<10)-len(scheduled))
 	userID := uuid.NewString()
 	for _, route := range []struct {
@@ -95,6 +95,9 @@ func TestNotificationRequestJSON(t *testing.T) {
 				name, body, message string
 			}{
 				{"camelCase schedule", `{"title":"Sale","scheduledAt":"` + future.Format(time.RFC3339) + `"}`, "Bad request"},
+				{"uppercase schedule", `{"title":"Sale","SCHEDULED_AT":"` + future.Format(time.RFC3339) + `"}`, "Bad request"},
+				{"duplicate schedule", `{"title":"Sale","scheduled_at":null,"scheduled_at":"` + future.Format(time.RFC3339) + `"}`, "Bad request"},
+				{"duplicate title", `{"title":"Sale","title":"Sale"}`, "Bad request"},
 				{"unknown field", `{"title":"Sale","imageUrl":"https://example.com/image.jpg"}`, "Bad request"},
 				{"second object", scheduled + `{}`, "Bad request"},
 				{"trailing malformed JSON", scheduled + `{`, "Bad request"},
@@ -102,6 +105,8 @@ func TestNotificationRequestJSON(t *testing.T) {
 				{"empty schedule", `{"title":"Sale","scheduled_at":""}`, "invalid scheduled_at format"},
 				{"null schedule", `{"title":"Sale","scheduled_at":null}`, "invalid scheduled_at format"},
 				{"invalid schedule", `{"title":"Sale","scheduled_at":"tomorrow"}`, "invalid scheduled_at format"},
+				{"offset hour out of range", `{"title":"Sale","scheduled_at":"2035-01-02T03:04:05+24:00"}`, "invalid scheduled_at format"},
+				{"offset minute out of range", `{"title":"Sale","scheduled_at":"2035-01-02T03:04:05-01:60"}`, "invalid scheduled_at format"},
 				{"past schedule", `{"title":"Sale","scheduled_at":"2000-01-01T00:00:00Z"}`, "scheduled_at must be in the future"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -118,7 +123,8 @@ func TestNotificationRequestJSON(t *testing.T) {
 			res = request(atLimit)
 			job := store.job
 			if res.Code != http.StatusAccepted || job.UserID != route.userID || job.TopicID != route.topicID ||
-				job.ScheduledAt == nil || !job.ScheduledAt.Equal(future) || job.Payload.Data["scheduledAt"] != "app value" {
+				job.ScheduledAt == nil || !job.ScheduledAt.Equal(future) || job.Payload.Badge != nil ||
+				job.Payload.Data["scheduledAt"] != "app value" || job.Payload.Data["SCHEDULED_AT"] != "another value" {
 				t.Fatalf("got %d %q and job %+v, want a scheduled job with custom data", res.Code, res.Body.String(), job)
 			}
 		})

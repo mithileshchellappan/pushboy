@@ -2012,7 +2012,7 @@ components:
           type: string
 
     SendNotificationRequest:
-      description: A single JSON object up to 16 KiB. Unknown top-level fields are rejected.
+      description: A single JSON object up to 16 KiB. Top-level field names are case-sensitive. Unknown or repeated top-level fields are rejected.
       unevaluatedProperties: false
       allOf:
         - $ref: "#/components/schemas/NotificationPayload"
