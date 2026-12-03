@@ -61,20 +61,22 @@ func (f privateLARouteFunc) SendPrivateLiveActivity(ctx context.Context, ref mod
 
 func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 	tenantID, routeID := uuid.New(), uuid.New()
+	retryAt := time.Now().Add(time.Minute)
 	identity := model.PrivateLiveActivityIdentity{
 		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 2, DispatchVersion: 1,
 	}
 	for _, tc := range []struct {
-		name      string
-		change    func(storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error)
-		result    error
-		want      model.DeliveryStatus
-		reason    string
-		wantCalls int
-		cancel    bool
-		noRetries bool
-		wantRetry int
-		wantHint  bool
+		name        string
+		change      func(storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error)
+		result      error
+		want        model.DeliveryStatus
+		reason      string
+		wantCalls   int
+		cancel      bool
+		noRetries   bool
+		wantRetry   int
+		wantRetryAt time.Time
+		wantBackoff time.Duration
 	}{
 		{name: "persists after sender cancellation", want: model.DeliveryStatusSuccess, wantCalls: 1, cancel: true},
 		{name: "ownership changed", change: func(attempt storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error) {
@@ -102,8 +104,8 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
 		{name: "unclassified timeout", result: context.DeadlineExceeded, want: model.DeliveryStatusFailed,
 			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
-		{name: "provider retry delay", result: &model.ProviderRetryAfter{Time: time.Now().Add(time.Minute)}, want: model.DeliveryStatusFailed,
-			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3, wantHint: true},
+		{name: "provider retry delay", result: &model.ProviderRetryAfter{Time: retryAt, Backoff: 10 * time.Second}, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3, wantRetryAt: retryAt, wantBackoff: 10 * time.Second},
 		{name: "invalid registration", result: model.ErrProviderInvalidToken, want: model.DeliveryStatusFailed,
 			reason: model.TenantPushReasonInvalidRegistration, wantCalls: 1},
 		{name: "disabled retries", result: model.ErrProviderTransientRefusal, want: model.DeliveryStatusFailed,
@@ -159,7 +161,7 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			receipt := store.receipts[0]
 			if calls != tc.wantCalls || receipt.ID != "receipt" || receipt.JobID != "dispatch" || receipt.TenantID != tenantID ||
 				receipt.ClaimID == uuid.Nil || receipt.ClaimID != store.claim || receipt.Status != tc.want || receipt.StatusReason != tc.reason ||
-				receipt.RetryLimit != tc.wantRetry || (receipt.RetryAfter >= 45*time.Second) != tc.wantHint {
+				receipt.RetryLimit != tc.wantRetry || receipt.RetryBackoff != tc.wantBackoff || !receipt.RetryAt.Equal(tc.wantRetryAt) {
 				t.Fatalf("provider calls=%d, receipt=%+v", calls, receipt)
 			}
 		})

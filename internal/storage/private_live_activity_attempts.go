@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"time"
 
 	"github.com/google/uuid"
@@ -291,15 +292,33 @@ func (s *PostgresStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model
 		if attempts == 1 {
 			backoff = time.Second
 		}
-		delay := max(backoff, receipt.RetryAfter)
-		if _, err := tx.ExecContext(ctx, `
+		if receipt.RetryBackoff > 0 {
+			backoff = receipt.RetryBackoff << min(attempts-1, 4)
+			backoff += rand.N(backoff/4 + 1)
+		}
+		retryAt := sql.NullTime{Time: receipt.RetryAt, Valid: !receipt.RetryAt.IsZero()}
+		observedAt := sql.NullTime{Time: receipt.DispatchedAt, Valid: !receipt.DispatchedAt.IsZero()}
+		result, err := tx.ExecContext(ctx, `
+			WITH retry AS (
+			    SELECT GREATEST(
+			        statement_timestamp(),
+			        COALESCE($6::timestamptz, statement_timestamp()) + $5::bigint * INTERVAL '1 microsecond',
+			        $7::timestamptz
+			    ) AS due_at
+			)
 			UPDATE delivery_receipts SET status = 'PENDING', claim_id = NULL, la_claimed_at = NULL, la_admitted_at = NULL,
-			    la_retry_at = LEAST(statement_timestamp() + $5::bigint * INTERVAL '1 millisecond', $6::timestamptz)
-			WHERE tenant_id = $1 AND la_dispatch_id = $2 AND id = $3 AND claim_id = $4`,
-			receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, delay.Milliseconds(), expiry); err != nil {
+			    la_retry_at = retry.due_at
+			FROM retry WHERE tenant_id = $1 AND la_dispatch_id = $2 AND id = $3 AND claim_id = $4
+			    AND retry.due_at < $8::timestamptz`,
+			receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, backoff.Microseconds()+1, observedAt, retryAt, expiry)
+		if err != nil {
 			return err
 		}
-		return tx.Commit()
+		if queued, err := result.RowsAffected(); err != nil {
+			return err
+		} else if queued != 0 {
+			return tx.Commit()
+		}
 	}
 
 	invalidates := receipt.Status == model.DeliveryStatusFailed && receipt.InvalidateRegistration &&

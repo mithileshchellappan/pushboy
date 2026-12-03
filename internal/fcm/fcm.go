@@ -325,7 +325,11 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		}
 		if admit != nil && transientRefusal {
 			if private {
-				return providerhttp.TransientRefusal(resp)
+				backoff := 10 * time.Second
+				if resp.StatusCode == http.StatusTooManyRequests {
+					backoff = time.Minute
+				}
+				return &model.ProviderRetryAfter{Time: providerhttp.RetryAfter(resp, time.Now()), Backoff: backoff}
 			}
 			return model.ErrProviderTransientRefusal
 		}

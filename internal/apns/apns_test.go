@@ -421,6 +421,8 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 	client.cachedJWT = "synthetic"
 	client.jwtExpiry = time.Now().Add(time.Hour)
 	attempts, checks := 0, 0
+	var status int
+	var retryAfter string
 	identity := model.PrivateLiveActivityIdentity{
 		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 8, DispatchVersion: 1,
 	}
@@ -444,7 +446,7 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 			attributes["customerLabel"] != "expected" || body.APS.RequestUpdate != 1 || body.APS.Channel != "" {
 			t.Fatalf("unexpected private APNs request: %+v", body)
 		}
-		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"30"}},
+		return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{retryAfter}},
 			Body: io.NopCloser(strings.NewReader(`{"reason":"device-token-sentinel"}`))}, nil
 	})
 	request := &model.LiveActivityRequest{
@@ -456,17 +458,34 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 		checks++
 		return nil
 	}
-	before := time.Now()
-	err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit)
-	var hint *model.ProviderRetryAfter
-	if !errors.Is(err, model.ErrProviderTransientRefusal) || !errors.As(err, &hint) || attempts != 1 || checks != 1 {
-		t.Fatalf("private APNs send returned %v, attempts=%d, checks=%d", err, attempts, checks)
-	}
-	if hint.Time.Before(before.Add(30*time.Second)) || hint.Time.After(time.Now().Add(30*time.Second)) {
-		t.Fatalf("private APNs retry time = %v, want 30 seconds from response", hint.Time)
+	for _, test := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		delay      time.Duration
+	}{
+		{"rate limit hint", http.StatusTooManyRequests, "30", 30 * time.Second},
+		{"server error without hint", http.StatusInternalServerError, "", 15 * time.Minute},
+		{"server unavailable with short hint", http.StatusServiceUnavailable, "30", 15 * time.Minute},
+		{"server unavailable with longer hint", http.StatusServiceUnavailable, "1200", 20 * time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			status, retryAfter = test.status, test.retryAfter
+			attempts, checks = 0, 0
+			before := time.Now()
+			err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit)
+			var hint *model.ProviderRetryAfter
+			if !errors.Is(err, model.ErrProviderTransientRefusal) || !errors.As(err, &hint) || attempts != 1 || checks != 1 {
+				t.Fatalf("private APNs send returned %v, attempts=%d, checks=%d", err, attempts, checks)
+			}
+			if hint.Time.Before(before.Add(test.delay)) || hint.Time.After(time.Now().Add(test.delay)) {
+				t.Fatalf("private APNs retry time = %v, want %s from response", hint.Time, test.delay)
+			}
+		})
 	}
 	request.InputPushChannel = "public-channel"
-	if err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit); err != model.ErrProviderFailed || attempts != 1 {
+	attempts = 0
+	if err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit); err != model.ErrProviderFailed || attempts != 0 {
 		t.Fatalf("private APNs accepted broadcast channel or ran transport: err=%v attempts=%d", err, attempts)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -61,14 +62,14 @@ func IsTransientRefusal(status int) bool {
 		status == http.StatusServiceUnavailable
 }
 
-func TransientRefusal(response *http.Response) error {
-	header := response.Header.Get("Retry-After")
-	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil {
+func RetryAfter(response *http.Response, now time.Time) time.Time {
+	header := strings.TrimSpace(response.Header.Get("Retry-After"))
+	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
 		delay := time.Duration(min(seconds, math.MaxInt64/uint64(time.Second))) * time.Second
-		return &model.ProviderRetryAfter{Time: time.Now().Add(delay)}
+		return now.Add(delay)
 	}
-	if retryAt, err := http.ParseTime(header); err == nil {
-		return &model.ProviderRetryAfter{Time: retryAt}
+	if retryAt, err := http.ParseTime(header); err == nil && !retryAt.Before(now) {
+		return retryAt
 	}
-	return model.ErrProviderTransientRefusal
+	return time.Time{}
 }

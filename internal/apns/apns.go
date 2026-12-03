@@ -443,7 +443,15 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 		}
 
 		if private && providerhttp.IsTransientRefusal(resp.StatusCode) {
-			return providerhttp.TransientRefusal(resp)
+			now := time.Now()
+			retryAt := providerhttp.RetryAfter(resp, now)
+			if minimum := now.Add(15 * time.Minute); resp.StatusCode >= http.StatusInternalServerError && retryAt.Before(minimum) {
+				retryAt = minimum
+			}
+			if retryAt.IsZero() {
+				return model.ErrProviderTransientRefusal
+			}
+			return &model.ProviderRetryAfter{Time: retryAt}
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {

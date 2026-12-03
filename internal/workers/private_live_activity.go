@@ -153,7 +153,8 @@ func privateLAReceipt(job *model.LAJobItem, id string, claimID uuid.UUID, err er
 		receipt.RetryLimit = maxRetries
 		var retryAfter *model.ProviderRetryAfter
 		if errors.As(err, &retryAfter) {
-			receipt.RetryAfter = time.Until(retryAfter.Time)
+			receipt.RetryAt = retryAfter.Time.UTC()
+			receipt.RetryBackoff = retryAfter.Backoff
 		}
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		receipt.StatusReason = model.TenantPushReasonProviderUnavailable

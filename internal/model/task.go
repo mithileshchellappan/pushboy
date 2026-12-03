@@ -78,5 +78,6 @@ type DeliveryReceipt struct {
 	AdmittedRegistrationVersion int64
 	TokenInvalidSince           *time.Time
 	RetryLimit                  int
-	RetryAfter                  time.Duration
+	RetryAt                     time.Time
+	RetryBackoff                time.Duration
 }

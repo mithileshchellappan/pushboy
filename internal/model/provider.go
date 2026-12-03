@@ -28,7 +28,8 @@ func (e *TokenInvalidSince) Error() string { return ErrProviderInvalidToken.Erro
 func (e *TokenInvalidSince) Unwrap() error { return ErrProviderInvalidToken }
 
 type ProviderRetryAfter struct {
-	Time time.Time
+	Time    time.Time
+	Backoff time.Duration
 }
 
 func (e *ProviderRetryAfter) Error() string { return ErrProviderTransientRefusal.Error() }

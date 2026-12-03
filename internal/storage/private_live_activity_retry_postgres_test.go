@@ -18,6 +18,12 @@ func TestPostgresPrivateLAEndRetriesOnlyUnsettledRecipients(t *testing.T) {
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "project")
 	start := privateLARequest(tenant, "match", model.LiveActivityActionStart)
 	start.TopicID, start.ActivityType = "match", "match"
+	var now time.Time
+	if err := store.db.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	expiresAt := now.Add(14*time.Minute + 45*time.Second)
+	start.ExpiresAt = &expiresAt
 	if _, err := store.CreateTenantTopic(ctx, tenant, start.TopicID, "Match"); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +48,9 @@ func TestPostgresPrivateLAEndRetriesOnlyUnsettledRecipients(t *testing.T) {
 	transient.Status = model.DeliveryStatusFailed
 	transient.StatusReason = model.TenantPushReasonProviderUnavailable
 	transient.RetryLimit = 3
-	transient.RetryAfter = time.Minute
+	transient.DispatchedAt = now.Add(-30 * time.Second)
+	transient.RetryAt = transient.DispatchedAt.Add(15 * time.Minute)
+	transient.RetryBackoff = 10 * time.Second
 	unknown.Status = model.DeliveryStatusUnknown
 	unknown.RetryLimit = 3
 	for _, receipt := range []model.DeliveryReceipt{transient, success, unknown, transient} {
@@ -78,15 +86,14 @@ func TestPostgresPrivateLAEndRetriesOnlyUnsettledRecipients(t *testing.T) {
 	}
 	var retryAt time.Time
 	var attemptCount int
-	var scheduledLater, claimCleared, admissionCleared bool
+	var claimCleared, admissionCleared bool
 	if err := restarted.db.QueryRowContext(ctx, `
-		SELECT la_retry_at, la_attempt_count, la_retry_at > now() + INTERVAL '10 seconds',
-		       claim_id IS NULL, la_admitted_at IS NULL
+		SELECT la_retry_at, la_attempt_count, claim_id IS NULL, la_admitted_at IS NULL
 		FROM delivery_receipts WHERE tenant_id = $1 AND id = $2`, tenant, transient.ID).
-		Scan(&retryAt, &attemptCount, &scheduledLater, &claimCleared, &admissionCleared); err != nil ||
-		!scheduledLater || attemptCount != 1 || !claimCleared || !admissionCleared {
-		t.Fatalf("persisted retry = %v (attempt %d, cleared claim %t, cleared admission %t), %v",
-			retryAt, attemptCount, claimCleared, admissionCleared, err)
+		Scan(&retryAt, &attemptCount, &claimCleared, &admissionCleared); err != nil ||
+		!retryAt.Equal(transient.RetryAt) || attemptCount != 1 || !claimCleared || !admissionCleared {
+		t.Fatalf("persisted retry = %v, want %v (attempt %d, cleared claim %t, cleared admission %t), %v",
+			retryAt, transient.RetryAt, attemptCount, claimCleared, admissionCleared, err)
 	}
 	makePrivateLARetryDue(t, restarted, tenant, transient.ID)
 	jobs, err = restarted.GetPendingPrivateLADispatches(ctx, 10)
@@ -143,13 +150,20 @@ func makePrivateLARetryDue(t *testing.T, store *PostgresStore, tenant uuid.UUID,
 
 func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		limit     int
-		loseOwner bool
+		name        string
+		limit       int
+		loseOwner   bool
+		expiresIn   time.Duration
+		retryAfter  time.Duration
+		backoff     time.Duration
+		observedAgo time.Duration
 	}{
 		{name: "disabled"},
 		{name: "exhausted", limit: 3},
 		{name: "ownership changed", limit: 3, loseOwner: true},
+		{name: "backoff exceeds activity expiry", limit: 3, expiresIn: 2 * time.Minute, retryAfter: 15 * time.Minute},
+		{name: "provider exponential backoff", limit: 6, backoff: 10 * time.Second},
+		{name: "FCM quota refusal persisted late without a hint", limit: 1, expiresIn: 45 * time.Second, backoff: time.Minute, observedAgo: 50 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, tenant := privateLAFixture(t)
@@ -159,6 +173,10 @@ func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 			token := privateLAToken(t, store, tenant, device.ID, route, model.FCM, "update", "endpoint", "match")
 			start := privateLARequest(tenant, "match", model.LiveActivityActionStart)
 			start.UserUID, start.ActivityType = device.UID, "match"
+			if tc.expiresIn > 0 {
+				expiresAt := time.Now().Add(tc.expiresIn)
+				start.ExpiresAt = &expiresAt
+			}
 			started := privateLAClaims(t, store, privateLADispatch(t, store, start, 1))[token]
 			if err := store.ApplyPrivateLAOutcome(ctx, started); err != nil {
 				t.Fatal(err)
@@ -168,10 +186,15 @@ func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 			receipt.Status = model.DeliveryStatusFailed
 			receipt.StatusReason = model.TenantPushReasonProviderUnavailable
 			receipt.RetryLimit = tc.limit
+			receipt.RetryBackoff = tc.backoff
 
 			wantAttempts := 1 + tc.limit
 			if tc.loseOwner {
 				wantAttempts = 2
+			}
+			if tc.retryAfter > 0 {
+				receipt.RetryAt = time.Now().Add(tc.retryAfter)
+				wantAttempts = 1
 			}
 			for attemptNum := 1; attemptNum <= wantAttempts; attemptNum++ {
 				if attemptNum > 1 {
@@ -208,15 +231,19 @@ func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 				if err := store.db.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&before); err != nil {
 					t.Fatal(err)
 				}
+				if tc.observedAgo > 0 {
+					receipt.DispatchedAt = before.Add(-tc.observedAgo)
+				}
 				if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
 					t.Fatal(err)
 				}
 				var gotAttempts int
 				var status model.DeliveryStatus
+				var reason *string
 				var retryAt *time.Time
 				err := store.db.QueryRowContext(ctx, `
-					SELECT la_attempt_count, status, la_retry_at, clock_timestamp() FROM delivery_receipts
-					WHERE tenant_id = $1 AND id = $2`, tenant, receipt.ID).Scan(&gotAttempts, &status, &retryAt, &after)
+					SELECT la_attempt_count, status, status_reason, la_retry_at, clock_timestamp() FROM delivery_receipts
+					WHERE tenant_id = $1 AND id = $2`, tenant, receipt.ID).Scan(&gotAttempts, &status, &reason, &retryAt, &after)
 				if err != nil || gotAttempts != attemptNum {
 					t.Fatalf("attempt %d counted as %d: %v", attemptNum, gotAttempts, err)
 				}
@@ -225,12 +252,18 @@ func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 					if attemptNum > 1 {
 						delay = 4 * time.Second
 					}
-					if status != model.DeliveryStatusPending || retryAt == nil ||
-						retryAt.Before(before.Add(delay)) || retryAt.After(after.Add(delay)) {
-						t.Fatalf("attempt %d: status %s, retry at %v, want pending with %v backoff", attemptNum, status, retryAt, delay)
+					var jitter time.Duration
+					if tc.backoff > 0 {
+						delay = tc.backoff << min(attemptNum-1, 4)
+						jitter = delay / 4
 					}
-				} else if status != receipt.Status || retryAt != nil {
-					t.Fatalf("settled receipt = %s, retry at %v", status, retryAt)
+					earliest, latest := before.Add(delay-tc.observedAgo), after.Add(delay+jitter-tc.observedAgo)
+					if status != model.DeliveryStatusPending || retryAt == nil ||
+						retryAt.Before(earliest) || retryAt.After(latest) {
+						t.Fatalf("attempt %d: status %s, retry at %v, want pending between %v and %v", attemptNum, status, retryAt, earliest, latest)
+					}
+				} else if status != receipt.Status || reason == nil || *reason != receipt.StatusReason || retryAt != nil {
+					t.Fatalf("settled receipt = %s, reason %v, retry at %v", status, reason, retryAt)
 				}
 			}
 			done, err := store.GetPrivateLADispatch(ctx, tenant, start.ActivityID, end.ID)
@@ -295,7 +328,7 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	receipt.Status = model.DeliveryStatusFailed
 	receipt.StatusReason = model.TenantPushReasonProviderUnavailable
 	receipt.RetryLimit = 1
-	receipt.RetryAfter = time.Minute
+	receipt.RetryAt = time.Now().Add(time.Minute)
 	if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
 		t.Fatal(err)
 	}
