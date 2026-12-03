@@ -85,7 +85,7 @@ func TestRequestDiagnostics(t *testing.T) {
 	revokePath := "/v1/keys/" + targetID.String() + "?token=private-key-query"
 	opaque := errors.New("connection to " + dbURL)
 	dbErr := fmt.Errorf("receipt query %s: %w", dbURL, errors.Join(opaque, &pq.Error{
-		Code: "23505", Message: dbValue, Detail: dbDetail, Where: "row contains " + dbValue,
+		Code: "25P04", Message: dbValue, Detail: dbDetail, Where: "row contains " + dbValue,
 	}))
 
 	for _, tc := range []struct {
@@ -97,15 +97,15 @@ func TestRequestDiagnostics(t *testing.T) {
 		audit                      bool
 		requestIDs                 []string
 	}{
-		{name: "auth backend unavailable", method: http.MethodGet, uri: receiptPath, auth: opaque,
+		{name: "auth backend unavailable", method: http.MethodGet, uri: receiptPath, auth: &pq.Error{Code: dbValue, Message: dbURL},
 			status: http.StatusServiceUnavailable, operation: "Key verification unavailable", route: receiptRoute, cause: "unexpected_error",
 			requestIDs: []string{callerID}},
 		{name: "wrapped PostgreSQL error", method: http.MethodGet, uri: receiptPath, receipts: dbErr,
-			status: http.StatusInternalServerError, operation: "Error reading receipts", route: receiptRoute, cause: "postgres_sqlstate_23505",
+			status: http.StatusInternalServerError, operation: "Error reading receipts", route: receiptRoute, cause: "postgres_sqlstate_25P04",
 			requestIDs: []string{uuid.NewString(), callerID}},
 		{name: "private activity binding", method: http.MethodPut, uri: bindingPath, body: binding,
 			bindingErr: fmt.Errorf("write rejected for token %s: %w", updateToken, dbErr), status: http.StatusInternalServerError,
-			operation: "Private Live Activity operation failed", route: "/v1/devices/{installationUUID}/live-activities/{activityID}/update-binding", cause: "postgres_sqlstate_23505"},
+			operation: "Private Live Activity operation failed", route: "/v1/devices/{installationUUID}/live-activities/{activityID}/update-binding", cause: "postgres_sqlstate_25P04"},
 		{name: "ordinary invalid key", method: http.MethodGet, uri: receiptPath,
 			auth: storage.ErrInvalidServerKey, status: http.StatusUnauthorized},
 		{name: "ordinary missing job", method: http.MethodGet, uri: receiptPath,

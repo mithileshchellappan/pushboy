@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"regexp"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -18,6 +19,8 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/service"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
+
+var sqlstatePattern = regexp.MustCompile(`^[0-9A-Z]{5}$`)
 
 func serverRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -74,7 +77,7 @@ func apiErrorCause(err error) string {
 		return "database_transaction_closed"
 	}
 	var pgErr *pq.Error
-	if errors.As(err, &pgErr) && pgErr != nil && pgErr.Code.Name() != "" {
+	if errors.As(err, &pgErr) && pgErr != nil && sqlstatePattern.MatchString(string(pgErr.Code)) {
 		return "postgres_sqlstate_" + string(pgErr.Code)
 	}
 	var netErr net.Error
