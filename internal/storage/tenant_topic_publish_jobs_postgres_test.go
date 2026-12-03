@@ -77,9 +77,6 @@ func TestPostgresTenantTopicPublishSnapshot(t *testing.T) {
 	if _, err := store.ListTenantJobReceipts(ctx, other, job.ID, "", 10); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("read topic receipts from other tenant = %v", err)
 	}
-	if _, err := store.GetJobStatus(ctx, job.ID); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("legacy read of topic job = %v", err)
-	}
 	if jobs, err := store.ListTenantUserNotifications(ctx, tenant, retained.UID, NotificationListQuery{Limit: 10}); err != nil || len(jobs) != 0 {
 		t.Fatalf("direct history contains topic jobs = %+v, %v", jobs, err)
 	}

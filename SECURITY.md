@@ -4,25 +4,11 @@ Pushboy is self-hosted notification infrastructure. Treat it like an internal ba
 
 ## Supported Status
 
-The current codebase is pre-1.0. Security fixes are handled on the default branch until tagged releases begin.
-
-| Version | Supported |
-| --- | --- |
-| `main` | Yes |
-| Tagged releases | Not published yet |
+Security fixes are developed on `main`. For the earlier single-tenant release, see the [v0.1.0 security policy](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/SECURITY.md).
 
 ## Current Security Model
 
-Pushboy currently does not include built-in API authentication, tenant isolation, rate limiting, TLS termination, or dashboard roles.
-
-Do not expose a Pushboy instance directly to the public internet. Put it behind one of:
-
-- Your own trusted backend.
-- A private network.
-- An API gateway with authentication and rate limiting.
-- A reverse proxy that terminates TLS and enforces access control.
-
-The current data model is single-tenant. Users, device tokens, topics, jobs, delivery receipts, APNS credentials, and FCM credentials belong to one deployment boundary.
+The `/v1` management and send routes require scoped tenant bearer keys. Users, installations, topics, provider routes, jobs, and delivery receipts are scoped to a tenant. `/v1/ping` is public. Keep server keys in trusted backends. Terminate TLS and enforce rate limits at the gateway or reverse proxy.
 
 ## Sensitive Data
 
@@ -34,7 +20,7 @@ Recommended deployment controls:
 - Encrypt database storage at rest.
 - Restrict direct database access.
 - Rotate APNS and FCM credentials if they are ever copied into logs, tickets, issue comments, or shell history.
-- Mount APNS `.p8` files and Firebase service-account JSON as runtime secrets, not committed files.
+- Configure APNs and FCM credentials using the [tenant provider API](docs/setup.md#tenant-provider-credentials). Keep the server’s provider encryption keyring in your secret manager.
 - Keep `.env`, `keys/`, `.p8` files, service-account JSON, and database dumps out of git.
 
 ## Reporting A Vulnerability
@@ -53,7 +39,7 @@ If private vulnerability reporting is not enabled yet, contact the maintainer th
 
 Security reports are especially useful for:
 
-- Authentication or authorization bypasses once native auth is added.
+- Authentication or authorization bypasses.
 - Cross-user or cross-tenant data access.
 - Device-token exfiltration or unauthorized token deletion.
 - Unauthorized notification or Live Activity dispatch.
@@ -65,8 +51,6 @@ Security reports are especially useful for:
 
 These are known limitations and should not be reported as new vulnerabilities unless you have a concrete exploit path beyond the documented behavior:
 
-- No built-in API auth yet.
-- No tenant or app boundary yet.
 - No native TLS listener; terminate TLS before Pushboy.
 - No built-in rate limiting yet.
 - In-process queues are not durable across crashes or suitable for multi-replica shared dispatch.

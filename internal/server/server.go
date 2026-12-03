@@ -139,7 +139,7 @@ func (s *Server) enqueueImmediateJob(jobID string, jobItem model.JobItem) error 
 
 // Health check
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
-	w.Write([]byte("pong"))
+	_, _ = w.Write([]byte("pong"))
 }
 
 func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {

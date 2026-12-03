@@ -14,10 +14,6 @@ type pushOutcomeWriter interface {
 	ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error
 }
 
-type laOutcomeWriter interface {
-	ApplyLAOutcomeBatch(ctx context.Context, outcomes []model.LASendOutcome) error
-}
-
 type OutcomeApplyFunc[O any] func(ctx context.Context, outcomes []O) error
 
 type OutcomeWorker[O any] struct {
@@ -39,18 +35,6 @@ func NewPushOutcomeWorker(store pushOutcomeWriter, dlqPipeline pipeline.Pipeline
 				receipts = append(receipts, outcome.Receipt)
 			}
 			return store.ApplyPushOutcomeBatch(ctx, receipts)
-		},
-	}
-}
-
-func NewLAOutcomeWorker(store laOutcomeWriter, dlqPipeline pipeline.Pipeline[model.LASendOutcome], queueSize int, queueFlushTime int) OutcomeWorker[model.LASendOutcome] {
-	queueSize, queueFlushTime = normalizeOutcomeSettings(queueSize, queueFlushTime)
-	return OutcomeWorker[model.LASendOutcome]{
-		dlqPipeline:    dlqPipeline,
-		queueSize:      queueSize,
-		queueFlushTime: queueFlushTime,
-		apply: func(ctx context.Context, outcomes []model.LASendOutcome) error {
-			return store.ApplyLAOutcomeBatch(ctx, outcomes)
 		},
 	}
 }

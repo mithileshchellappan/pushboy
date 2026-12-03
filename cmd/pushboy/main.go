@@ -56,7 +56,11 @@ func main() {
 		log.Fatal(err)
 	}
 	if upgrade || bootstrap {
-		defer store.Close()
+		defer func() {
+			if err := store.Close(); err != nil {
+				log.Print("error closing database")
+			}
+		}()
 		if upgrade {
 			return
 		}
@@ -111,10 +115,10 @@ func main() {
 
 	for range cfg.SenderCount {
 		senderWg.Add(1)
-		sender := workers.NewSender[model.SendTask, model.SendOutcome](taskPipeline, dlqPipeline, func(ctx context.Context, task model.SendTask) error {
+		sender := workers.NewSender(taskPipeline, func(ctx context.Context, task model.SendTask) error {
 			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, dlqPipeline)
 		})
-		go func(m workers.SenderWorker[model.SendTask, model.SendOutcome]) {
+		go func(m workers.SenderWorker[model.SendTask]) {
 			defer senderWg.Done()
 			m.Start(workerCtx)
 		}(sender)
@@ -132,7 +136,7 @@ func main() {
 	httpServer := server.New(store, jobPipeline, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {
-		if err := httpServer.Start(cfg.ServerPort); err != nil && err != http.ErrServerClosed {
+		if err := httpServer.Start(cfg.ServerPort); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Could not start server: %v", err)
 		}
 	}()

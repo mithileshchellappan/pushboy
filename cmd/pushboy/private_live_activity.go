@@ -38,7 +38,7 @@ func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *st
 		}()
 	}
 	for range cfg.LASenderCount {
-		sender := workers.NewSender[model.LASendTask, model.LASendOutcome](tasks, nil, func(ctx context.Context, task model.LASendTask) error {
+		sender := workers.NewSender(tasks, func(ctx context.Context, task model.LASendTask) error {
 			defer pending.TaskComplete(task.LAJob.DispatchID)
 			return workers.DispatchPrivateLA(ctx, store, routes, task, cfg.MaxRetryNotification)
 		})

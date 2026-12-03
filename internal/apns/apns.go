@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,16 +32,15 @@ const (
 )
 
 type Client struct {
-	httpClients       []*http.Client
-	next              atomic.Uint32
-	sem               chan struct{} // caps in-flight requests; nil = unlimited
-	keyID             string
-	teamID            string
-	bundleID          string
-	signingKey        []byte
-	endpoint          string
-	broadcastEndpoint string
-	maxRetries        int
+	httpClients []*http.Client
+	next        atomic.Uint32
+	sem         chan struct{} // caps in-flight requests; nil = unlimited
+	keyID       string
+	teamID      string
+	bundleID    string
+	signingKey  []byte
+	endpoint    string
+	maxRetries  int
 
 	channelManagementEndpoint string
 
@@ -79,10 +77,6 @@ func (e *responseError) Error() string {
 		return fmt.Sprintf("APNs error: %d %s", e.status, http.StatusText(e.status))
 	}
 	return fmt.Sprintf("APNs error: %d %s (reason: %s)", e.status, http.StatusText(e.status), e.reason)
-}
-
-func (e *responseError) ProviderReason() string {
-	return e.reason
 }
 
 func (e *responseError) Is(target error) bool {
@@ -195,26 +189,22 @@ func NewClient(p8KeyBytes []byte, keyID string, teamID string, bundleID string, 
 	}
 
 	channelManagementEndpoint := productionChannelManagementEndpoint
-	broadcastEndpoint := productionBroadcastEndpoint
 	if useSandbox {
 		channelManagementEndpoint = developmentChannelManagementEndpoint
-		broadcastEndpoint = developmentBroadcastEndpoint
 	}
 	if endpointOverride != "" {
 		channelManagementEndpoint = endpointOverride
-		broadcastEndpoint = endpointOverride
 	}
 
 	return &Client{
-		httpClients:       clients,
-		sem:               make(chan struct{}, maxConcurrent),
-		keyID:             keyID,
-		teamID:            teamID,
-		bundleID:          bundleID,
-		signingKey:        p8KeyBytes,
-		endpoint:          endpoint,
-		broadcastEndpoint: broadcastEndpoint,
-		maxRetries:        maxRetries,
+		httpClients: clients,
+		sem:         make(chan struct{}, maxConcurrent),
+		keyID:       keyID,
+		teamID:      teamID,
+		bundleID:    bundleID,
+		signingKey:  p8KeyBytes,
+		endpoint:    endpoint,
+		maxRetries:  maxRetries,
 
 		channelManagementEndpoint: channelManagementEndpoint,
 	}
@@ -268,23 +258,13 @@ func (c *Client) generateJWT() (string, error) {
 	return tokenString, nil
 }
 
-func (c *Client) Send(ctx context.Context, token string, payload *model.NotificationPayload) error {
-	return c.SendWithAdmission(ctx, token, payload, nil)
-}
-
 func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *model.NotificationPayload, admit model.ProviderAdmission) error {
+	if admit == nil {
+		return model.ErrProviderAdmissionCheck
+	}
 	if payload == nil || token == "" {
 		return model.ErrProviderFailed
 	}
-	var jwtToken string
-	if admit == nil {
-		var err error
-		jwtToken, err = c.getJWT()
-		if err != nil {
-			return model.ErrProviderFailed
-		}
-	}
-
 	aps := ApsPayload{}
 
 	if !payload.Silent {
@@ -370,14 +350,11 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		headers["apns-expiration"] = strconv.FormatInt(expiration, 10)
 	}
 
-	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, jwtToken, headers, admit, false)
-	return safeAdmittedError(err, admit)
+	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, false)
+	return safeAdmittedError(err)
 }
 
-func safeAdmittedError(err error, admit model.ProviderAdmission) error {
-	if admit == nil {
-		return err
-	}
+func safeAdmittedError(err error) error {
 	var refusal *responseError
 	if errors.As(err, &refusal) && refusal.status == http.StatusGone && errors.Is(err, model.ErrProviderInvalidToken) {
 		if refusal.timestamp <= 0 || refusal.timestamp > time.Now().UnixMilli() {
@@ -388,11 +365,7 @@ func safeAdmittedError(err error, admit model.ProviderAdmission) error {
 	return model.SafeProviderError(err)
 }
 
-func (c *Client) sendWithRetry(ctx context.Context, url string, payloadBytes []byte, jwtToken string, headers map[string]string) error {
-	return c.sendWithRetryAdmission(ctx, url, payloadBytes, jwtToken, headers, nil, false)
-}
-
-func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, jwtToken string, headers map[string]string, admit model.ProviderAdmission, private bool) error {
+func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, headers map[string]string, admit model.ProviderAdmission, private bool) error {
 	backoff := initialBackoff
 	maxRetries := c.maxRetries
 	if private {
@@ -415,7 +388,7 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 		if err := c.acquire(ctx); err != nil {
 			return err
 		}
-		resp, retry, err := c.attempt(req, jwtToken, admit)
+		resp, retry, err := c.attempt(req, admit)
 		c.release()
 		if err != nil {
 			if attempt < maxRetries && retry && ctx.Err() == nil {
@@ -430,7 +403,7 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 				}
 				continue
 			}
-			if ctx.Err() != nil && err == model.ErrProviderFailed {
+			if ctx.Err() != nil && errors.Is(err, model.ErrProviderFailed) {
 				return ctx.Err()
 			}
 			return err
@@ -474,11 +447,8 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 				}
 				continue
 			}
-			if admit == nil {
-				return fmt.Errorf("APNs rate limited after %d retries", maxRetries)
-			}
 		}
-		if admit != nil && providerhttp.IsTransientRefusal(resp.StatusCode) {
+		if providerhttp.IsTransientRefusal(resp.StatusCode) {
 			return model.ErrProviderTransientRefusal
 		}
 
@@ -492,17 +462,8 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 	return fmt.Errorf("max retries exceeded")
 }
 
-func (c *Client) attempt(req *http.Request, jwtToken string, admit model.ProviderAdmission) (*http.Response, bool, error) {
+func (c *Client) attempt(req *http.Request, admit model.ProviderAdmission) (*http.Response, bool, error) {
 	client := c.httpClients[c.next.Add(1)%uint32(len(c.httpClients))]
-	if admit == nil {
-		req.Header.Set("Authorization", "Bearer "+jwtToken)
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, isRetryableError(err), model.ErrProviderFailed
-		}
-		return resp, false, nil
-	}
-
 	jwtToken, err := c.getJWT()
 	if err != nil {
 		return nil, false, model.ErrProviderUnavailable
@@ -529,13 +490,4 @@ func (c *Client) release() {
 	if c.sem != nil {
 		<-c.sem
 	}
-}
-
-func isRetryableError(err error) bool {
-	errStr := err.Error()
-	return strings.Contains(errStr, "GOAWAY") ||
-		strings.Contains(errStr, "connection reset") ||
-		strings.Contains(errStr, "connection refused") ||
-		strings.Contains(errStr, "EOF") ||
-		strings.Contains(errStr, "timeout")
 }

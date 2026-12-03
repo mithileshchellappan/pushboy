@@ -104,7 +104,7 @@ func TestPostgresMappedLiveActivityMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer writer.Rollback()
+		defer func() { _ = writer.Rollback() }()
 		var writerPID int
 		if err := writer.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&writerPID); err != nil {
 			t.Fatal(err)

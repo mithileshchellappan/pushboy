@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"testing"
 )
@@ -120,7 +121,7 @@ func TestPostgresLegacyUpgradeToLatest(t *testing.T) {
 		version := uint(releaseVersion)
 		for {
 			err := m.Steps(1)
-			if err == os.ErrNotExist {
+			if errors.Is(err, os.ErrNotExist) {
 				break
 			}
 			if err != nil {

@@ -13,10 +13,6 @@ import (
 
 const defaultFcmLATTLSeconds = 3600
 
-func (c *Client) SendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest) error {
-	return c.SendLiveActivityWithAdmission(ctx, token, request, nil)
-}
-
 func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
 	err := c.sendLiveActivity(ctx, token, request, admit)
 	if admit != nil {

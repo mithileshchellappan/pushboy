@@ -181,7 +181,7 @@ func loadLegacyRegistrationManifest(ctx context.Context, tx *sql.Tx, tenantID uu
 	if err != nil {
 		return 0, legacyRegistrationBackfillError("prepare manifest upload", err)
 	}
-	defer copyRows.Close()
+	defer func() { _ = copyRows.Close() }()
 
 	var count int64
 	for {

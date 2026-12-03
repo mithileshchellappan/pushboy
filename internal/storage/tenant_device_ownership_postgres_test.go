@@ -226,7 +226,7 @@ func TestPostgresConcurrentInstallationPromotionResolvesOneAccount(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer barrier.Rollback()
+	defer func() { _ = barrier.Rollback() }()
 	var blocker int
 	if err := barrier.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&blocker); err != nil {
 		t.Fatal(err)

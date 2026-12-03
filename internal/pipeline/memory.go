@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"fmt"
 	"sync"
 )
 
@@ -49,7 +48,7 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 		// does not drop queued work; ErrClosed only once the buffer is empty.
 		select {
 		case item := <-p.channel:
-			return memoryDelivery[T]{pipe: p, item: item, retryCount: 0}, nil
+			return memoryDelivery[T]{item: item}, nil
 		default:
 			return nil, ErrClosed
 		}
@@ -57,7 +56,7 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 		if !ok {
 			return nil, ErrClosed
 		}
-		return memoryDelivery[T]{pipe: p, item: item, retryCount: 0}, nil
+		return memoryDelivery[T]{item: item}, nil
 	}
 }
 
@@ -70,20 +69,9 @@ func (p *MemoryPipeline[T]) Close(ctx context.Context) error {
 }
 
 type memoryDelivery[T any] struct {
-	pipe       *MemoryPipeline[T]
-	item       T
-	retryCount int
+	item T
 }
 
 func (md memoryDelivery[T]) Get() T {
 	return md.item
-}
-
-func (md memoryDelivery[T]) Retry(ctx context.Context, maxRetry int) error {
-
-	if md.retryCount > maxRetry {
-		return fmt.Errorf("Max retry rechead")
-	}
-	md.retryCount++
-	return md.pipe.Submit(ctx, md.item)
 }

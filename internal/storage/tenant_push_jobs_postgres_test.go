@@ -35,7 +35,7 @@ func TestPostgresTenantSendWhileUserIsBeingDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer deletion.Rollback()
+	defer func() { _ = deletion.Rollback() }()
 	var blocker int
 	if err := deletion.QueryRowContext(ctx, `
 		SELECT pg_backend_pid() FROM users WHERE tenant_id = $1 AND uid = $2 FOR UPDATE`, tenant, user.UID).Scan(&blocker); err != nil {
@@ -252,11 +252,11 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	register(otherTenant, foreignDevice.ID, otherRoute)
 
 	legacyID := device.UID.String()
-	if _, err := store.CreateUser(ctx, &User{ID: legacyID}); err != nil {
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO users (id) VALUES ($1)`, legacyID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := store.DeleteUser(context.Background(), legacyID); err != nil {
+		if _, err := store.db.Exec(`DELETE FROM users WHERE tenant_id IS NULL AND id = $1`, legacyID); err != nil {
 			t.Error(err)
 		}
 	})
@@ -272,19 +272,6 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if _, err := store.ListTenantJobReceipts(ctx, otherTenant, job.ID, "", 1); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("cross-tenant receipt lookup: %v", err)
 	}
-	if _, err := store.GetJobStatus(ctx, job.ID); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("legacy lookup reached scoped job: %v", err)
-	}
-	if jobs, err := store.ListUserNotifications(ctx, legacyID, NotificationListQuery{Limit: 10}); err != nil || len(jobs) != 0 {
-		t.Fatalf("legacy user list reached scoped job: %+v, %v", jobs, err)
-	}
-	if err := store.UpdateJobStatus(ctx, job.ID, model.NotificationJobStatusFailed); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.FinalizeJobDispatch(ctx, job.ID, 100); err != nil {
-		t.Fatal(err)
-	}
-
 	receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 1)
 	if err != nil || len(receipts) != 1 || receipts[0].Status != model.DeliveryStatusPending || receipts[0].DispatchedAt != nil {
 		t.Fatalf("first pending public receipt: %+v, %v", receipts, err)
@@ -303,9 +290,6 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	}
 
 	forged := model.DeliveryReceipt{ID: uuid.NewString(), JobID: job.ID, TokenID: "legacy-token", Status: model.DeliveryStatusFailed}
-	if err := store.RecordDeliveryReceipt(ctx, &forged); err != nil {
-		t.Fatal(err)
-	}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{forged}); err != nil {
 		t.Fatal(err)
 	}
@@ -326,21 +310,25 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	legacyJob, err := store.CreateUserPublishJob(ctx, &PublishJob{
-		ID: uuid.NewString(), UserID: legacyID, Status: model.NotificationJobStatusScheduled,
-		Payload: &model.NotificationPayload{Title: "Pre-tenant job"}, ScheduledAt: &scheduledAt,
-	})
-	if err != nil {
+	legacyJobID := uuid.NewString()
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO publish_jobs (id, user_id, payload, status, scheduled_at, total_count, success_count, failure_count, created_at)
+		VALUES ($1, $2, '{"title":"Pre-tenant job"}', 'SCHEDULED', $3, 0, 0, 0, now())`, legacyJobID, legacyID, scheduledAt); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if _, err := store.db.Exec(`DELETE FROM publish_jobs WHERE tenant_id IS NULL AND id = $1`, legacyJobID); err != nil {
+			t.Error(err)
+		}
+	})
 	claimedJobs, err := store.GetScheduledJobs(ctx)
 	if err != nil || len(claimedJobs) != 1 || claimedJobs[0].ID != job.ID || claimedJobs[0].TenantID != tenant ||
 		claimedJobs[0].UserID != legacyID || claimedJobs[0].Status != model.NotificationJobStatusQueued {
 		t.Fatalf("scheduled queue jobs: %+v, %v", claimedJobs, err)
 	}
-	retained, err := store.GetJobStatus(ctx, legacyJob.ID)
-	if err != nil || retained.Status != model.NotificationJobStatusScheduled {
-		t.Fatalf("unassigned scheduled job = %+v, err = %v", retained, err)
+	var legacyStatus model.NotificationJobStatus
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM publish_jobs WHERE tenant_id IS NULL AND id = $1`, legacyJobID).Scan(&legacyStatus); err != nil || legacyStatus != model.NotificationJobStatusScheduled {
+		t.Fatalf("unassigned scheduled job = %s, err = %v", legacyStatus, err)
 	}
 	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 3)
 	if err != nil || len(ids) != 2 || ids[0] != receipts[0].ID || ids[1] != page[0].ID {
@@ -487,7 +475,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	errs := make([]error, count)
 	attempts := make([]TenantPushAttempt, count)
 	claims := make([]uuid.UUID, count)
-	runLAChannelConcurrent(count, func(i int) {
+	runConcurrently(count, func(i int) {
 		claims[i] = uuid.New()
 		attempts[i], errs[i] = store.ClaimTenantPushRecipient(ctx, tenant, jobID, receiptID, claims[i])
 	})
@@ -695,7 +683,7 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer change.Rollback()
+			defer func() { _ = change.Rollback() }()
 			fixture := map[string]uuid.UUID{"device": device.ID, "owner": other.UID, "registration": registration.ID, "route": route}
 			args := []any{tenant}
 			for _, key := range tt.args {
@@ -799,7 +787,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Rollback()
+	defer func() { _ = blocker.Rollback() }()
 	var blockerPID int
 	if err := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM delivery_receipts WHERE id = $1 FOR UPDATE`, ids[0]).Scan(&blockerPID); err != nil {
 		t.Fatal(err)
