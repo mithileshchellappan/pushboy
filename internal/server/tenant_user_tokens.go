@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,8 +23,7 @@ func (s *Server) handleGetUserTokens(w http.ResponseWriter, r *http.Request, ten
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error listing push registrations", http.StatusInternalServerError)
-		log.Printf("Error listing tenant user push registrations: %v", err)
+		writeAPIError(w, r, "Error listing push registrations", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, registrations, http.StatusOK)
 	}
@@ -56,8 +54,7 @@ func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request, tenan
 	case errors.Is(err, storage.ErrPushRegistrationConflict):
 		http.Error(w, "Push registration or installation ownership changed", http.StatusConflict)
 	case err != nil:
-		http.Error(w, "Error invalidating push registration", http.StatusInternalServerError)
-		log.Printf("Error invalidating tenant user push registration: %v", err)
+		writeAPIError(w, r, "Error invalidating push registration", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, nil, http.StatusNoContent)
 	}

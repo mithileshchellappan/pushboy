@@ -16,7 +16,7 @@ func (s *Server) handleListLiveActivityRegistrations(w http.ResponseWriter, r *h
 	}
 	registrations, err := s.store.ListLiveActivityRegistrations(r.Context(), tenantID, deviceID)
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	s.respond(w, r, registrations, http.StatusOK)
@@ -46,32 +46,32 @@ func (s *Server) handleUpdateLiveActivityRegistration(w http.ResponseWriter, r *
 		fields["source"] = &source
 	}
 	if !decodeTenantObjectRequest(w, r, maxPushRegistrationRequestBytes, fields) || expectedVersion == nil {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.OperationID, ok = parseNonzeroUUID(operationID)
 	if !ok {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.ExpectedRegistrationVersion = *expectedVersion
 	if fields["expectedRegistrationId"] == nil {
 		id, ok := parseNonzeroUUID(expectedID)
 		if !ok {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		change.ExpectedRegistrationID = &id
 	}
 	if change.Disable {
 		if fields["providerConfigId"] == nil || fields["token"] == nil || fields["role"] == nil || fields["supportsBroadcastChannels"] == nil {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 	} else {
 		change.ProviderConfigID, ok = parseNonzeroUUID(providerID)
 		if !ok {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 	}
@@ -85,12 +85,12 @@ func (s *Server) handleUpdateLiveActivityRegistration(w http.ResponseWriter, r *
 			"registrationVersion": &claim.RegistrationVersion,
 			"ownershipVersion":    &claim.OwnershipVersion,
 		}) {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		claim.RegistrationID, ok = parseNonzeroUUID(sourceID)
 		if !ok {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		registration, err = s.store.ClaimLiveActivityRegistration(r.Context(), tenantID, deviceID, change, claim)
@@ -105,7 +105,7 @@ func (s *Server) handleUpdateLiveActivityRegistration(w http.ResponseWriter, r *
 		}
 	}
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	s.respond(w, r, registration, http.StatusOK)
@@ -118,12 +118,12 @@ func (s *Server) handleGetLiveActivitySetting(w http.ResponseWriter, r *http.Req
 	}
 	activityType, err := decodedPathParam(r, "activityType")
 	if err != nil {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	setting, err := s.store.GetLiveActivitySetting(r.Context(), tenantID, deviceID, activityType)
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	s.respond(w, r, setting, http.StatusOK)
@@ -147,26 +147,26 @@ func (s *Server) handleUpdateLiveActivitySetting(w http.ResponseWriter, r *http.
 		"autoStartEnabled":            &enabled,
 		"selectedStartRegistrationId": &selectedID,
 	}) || version == nil || enabled == nil {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.OperationID, ok = parseNonzeroUUID(operationID)
 	if !ok {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.ExpectedBindingVersion, change.AutoStartEnabled = *version, *enabled
 	if selectedID != nil {
 		id, ok := parseNonzeroUUID(*selectedID)
 		if !ok {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		change.SelectedStartRegistrationID = &id
 	}
 	setting, err := s.store.UpdateLiveActivitySetting(r.Context(), tenantID, deviceID, activityType, change)
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	s.respond(w, r, setting, http.StatusOK)

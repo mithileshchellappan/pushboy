@@ -44,7 +44,7 @@ func (s *Server) Start(addr string) error {
 func (s *Server) setupRouter() chi.Router {
 	r := chi.NewRouter()
 
-	r.Use(middleware.RequestID)
+	r.Use(serverRequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 
@@ -119,7 +119,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpServer.Shutdown(ctx)
 }
 
-func (s *Server) enqueueImmediateJob(jobID string, jobItem model.JobItem) error {
+func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) error {
 	enqueueCtx, cancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 	defer cancel()
 
@@ -127,10 +127,12 @@ func (s *Server) enqueueImmediateJob(jobID string, jobItem model.JobItem) error 
 		statusCtx, statusCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 		defer statusCancel()
 
-		updateErr := s.store.FailTenantJobDispatch(statusCtx, jobItem.TenantID, jobID)
+		updateErr := s.store.FailTenantJobDispatch(statusCtx, jobItem.TenantID, jobItem.ID)
+		cause := apiErrorCause(err)
 		if updateErr != nil {
-			log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobID, updateErr)
+			cause += " mark_failed_cause=" + apiErrorCause(updateErr)
 		}
+		logAPIError(r, "Enqueue notification job", cause)
 		return err
 	}
 
@@ -161,8 +163,7 @@ func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "User not found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, "Error listing user notifications", http.StatusInternalServerError)
-		log.Printf("Error listing user notifications: %v", err)
+		writeAPIError(w, r, "Error listing user notifications", http.StatusInternalServerError, err)
 		return
 	}
 
@@ -239,8 +240,7 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 			http.Error(w, notFound, http.StatusNotFound)
 			return
 		}
-		http.Error(w, "Error sending notification", http.StatusInternalServerError)
-		log.Printf("Error creating notification job: %v", err)
+		writeAPIError(w, r, "Error sending notification", http.StatusInternalServerError, err)
 		return
 	}
 
@@ -255,8 +255,7 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if job.ScheduledAt == nil {
-		if err := s.enqueueImmediateJob(job.ID, jobItem); err != nil {
-			log.Printf("Error enqueueing immediate notification job %s: %v", job.ID, err)
+		if err := s.enqueueImmediateJob(r, jobItem); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pipeline.ErrClosed) {
 				http.Error(w, "Job queue unavailable", http.StatusServiceUnavailable)
 				return
@@ -276,8 +275,7 @@ func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request, tena
 			http.Error(w, "Job not found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, "Error getting job status", http.StatusInternalServerError)
-		log.Printf("Error getting job status: %v", err)
+		writeAPIError(w, r, "Error getting job status", http.StatusInternalServerError, err)
 		return
 	}
 
@@ -290,7 +288,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data interface{
 
 	if data != nil {
 		if err := json.NewEncoder(w).Encode(data); err != nil {
-			log.Printf("Error encoding response for request %s: %v", middleware.GetReqID(r.Context()), err)
+			logAPIError(r, "Encode response", apiErrorCause(err))
 		}
 	}
 }
