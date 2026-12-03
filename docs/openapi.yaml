@@ -1539,8 +1539,8 @@ paths:
       description: |
         Requires providers:manage scope. Choose a topic and APNs provider route
         in this tenant. Set public to true to request a broadcast channel.
-        A matching request returns the existing mapping and its state. A
-        reservation with an uncertain provider outcome can be returned as ambiguous.
+        Repeating a matching request returns the current mapping. A provisioning
+        or ambiguous mapping returns 202. Only an active mapping exposes channelId.
       security:
         - TenantKey: []
       requestBody:
@@ -1551,13 +1551,19 @@ paths:
               $ref: "#/components/schemas/ProvisionLiveActivityChannelRequest"
       responses:
         "200":
-          description: Existing or pending channel mapping.
+          description: Existing active or deleting mapping.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LiveActivityChannel"
         "201":
           description: Channel created and stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LiveActivityChannel"
+        "202":
+          description: Creation is in progress or its outcome is uncertain. Inspect the returned state.
           content:
             application/json:
               schema:
@@ -1606,12 +1612,16 @@ paths:
     delete:
       tags: [LiveActivity]
       summary: Delete a tenant's public APNs Live Activity channel
-      description: Requires providers:manage scope. A request can retry deletion of a mapping in the deleting state.
+      description: |
+        Requires providers:manage scope. A known channel is deleted through its
+        recorded APNs route. An ambiguous mapping with no known channel ID can
+        be removed locally. A provisioning mapping returns 409 during the
+        creation and finalization window. Repeat DELETE to resume an interrupted deletion.
       security:
         - TenantKey: []
       responses:
         "204":
-          description: Channel and mapping deleted.
+          description: Mapping removed. When the channel ID was unknown, remote deletion could not be verified.
         "400":
           $ref: "#/components/responses/TextError"
         "401":

@@ -18,6 +18,12 @@ type TenantLAChannels struct {
 	routes *dispatch.TenantChannelRouter
 }
 
+const (
+	tenantLAChannelSaveTimeout        = 2 * time.Second
+	tenantLAChannelActivationAttempts = 2
+	tenantLAChannelProvisioningGrace  = laChannelDeleteTimeout + (tenantLAChannelActivationAttempts+1)*tenantLAChannelSaveTimeout
+)
+
 func NewTenantLAChannels(store *storage.PostgresStore, routes *dispatch.TenantChannelRouter) *TenantLAChannels {
 	return &TenantLAChannels{store: store, routes: routes}
 }
@@ -38,14 +44,19 @@ func (s *TenantLAChannels) Provision(ctx context.Context, tenantID uuid.UUID, re
 		}
 		return storage.TenantLAChannel{}, false, err
 	}
+	createDeadline := time.Now().Add(laChannelDeleteTimeout)
 	channel, reserved, err := s.store.ReserveTenantLAChannel(ctx, tenantID, requested, client.CredentialVersion())
 	if err != nil || !reserved {
 		return channel, false, err
 	}
 
-	createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laChannelDeleteTimeout)
+	createCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), createDeadline)
 	defer cancel()
-	if err := s.store.AdmitTenantLAChannelOperation(createCtx, tenantID, channel, client.CredentialVersion()); err != nil {
+	err = s.store.AdmitTenantLAChannelOperation(createCtx, tenantID, channel, client.CredentialVersion())
+	if !time.Now().Before(createDeadline) {
+		err = storage.ErrProviderRouteUnavailable
+	}
+	if err != nil {
 		return s.releaseProvision(ctx, tenantID, channel, err)
 	}
 	channelID, err := client.CreateLiveActivityChannel(createCtx)
@@ -56,48 +67,54 @@ func (s *TenantLAChannels) Provision(ctx context.Context, tenantID uuid.UUID, re
 	}
 
 	if err != nil {
-		return s.uncertainProvision(ctx, tenantID, channel, channelID), false, nil
+		return s.uncertainProvision(ctx, tenantID, channel, channelID)
 	}
 
-	for range 2 {
-		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	for range tenantLAChannelActivationAttempts {
+		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
 		active, err := s.store.RecordTenantLAChannel(saveCtx, tenantID, channel, channelID, storage.TenantLAChannelActive)
 		saveCancel()
 		if err == nil {
 			return active, true, nil
 		}
 	}
-	recovered := s.uncertainProvision(ctx, tenantID, channel, channelID)
-	return recovered, recovered.State == storage.TenantLAChannelActive, nil
+	return s.uncertainProvision(ctx, tenantID, channel, channelID)
 }
 
 func (s *TenantLAChannels) releaseProvision(ctx context.Context, tenantID uuid.UUID, channel storage.TenantLAChannel, result error) (storage.TenantLAChannel, bool, error) {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
 	defer cancel()
 	if err := s.store.ReleaseTenantLAChannel(saveCtx, tenantID, channel); err != nil {
-		return s.uncertainProvision(ctx, tenantID, channel, ""), false, nil
+		return s.uncertainProvision(ctx, tenantID, channel, "")
 	}
 	return storage.TenantLAChannel{}, false, result
 }
 
-func (s *TenantLAChannels) uncertainProvision(ctx context.Context, tenantID uuid.UUID, channel storage.TenantLAChannel, channelID string) storage.TenantLAChannel {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
+func (s *TenantLAChannels) uncertainProvision(ctx context.Context, tenantID uuid.UUID, channel storage.TenantLAChannel, channelID string) (storage.TenantLAChannel, bool, error) {
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
 	recorded, err := s.store.RecordTenantLAChannel(saveCtx, tenantID, channel, channelID, storage.TenantLAChannelAmbiguous)
+	saveCancel()
 	if err == nil {
-		return recorded
+		return recorded, false, nil
 	}
-	if current, err := s.store.GetTenantLAChannel(saveCtx, tenantID, channel.ActivityID); err == nil &&
-		current.ProvisioningID == channel.ProvisioningID && current.State == storage.TenantLAChannelActive && current.ChannelID == channelID {
-		return current
+
+	readCtx, readCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
+	defer readCancel()
+	current, err := s.store.GetTenantLAChannel(readCtx, tenantID, channel.ActivityID)
+	if err == nil && current.ProvisioningID == channel.ProvisioningID && current.ChannelID == channelID {
+		return current, current.State == storage.TenantLAChannelActive, nil
 	}
 	if channelID != "" {
 		log.Printf("Could not record public APNs channel %q for tenant %s, route %s, activity %q, provisioning %s",
 			channelID, tenantID, channel.ProviderConfigID, channel.ActivityID, channel.ProvisioningID)
 	}
-	channel.State = storage.TenantLAChannelAmbiguous
-	channel.ChannelID = channelID
-	return channel
+	if errors.Is(err, storage.Errors.NotFound) || (err == nil && current.ProvisioningID != channel.ProvisioningID) {
+		return storage.TenantLAChannel{}, false, storage.Errors.Conflict
+	}
+	if err == nil {
+		return current, false, nil
+	}
+	return storage.TenantLAChannel{}, false, err
 }
 
 func (s *TenantLAChannels) Get(ctx context.Context, tenantID uuid.UUID, activityID string) (storage.TenantLAChannel, error) {
@@ -112,8 +129,8 @@ func (s *TenantLAChannels) Delete(ctx context.Context, tenantID uuid.UUID, activ
 	if err != nil {
 		return err
 	}
-	if channel.State != storage.TenantLAChannelActive && channel.State != storage.TenantLAChannelDeleting {
-		return storage.Errors.Conflict
+	if channel.ChannelID == "" {
+		return s.store.RetireUnresolvedTenantLAChannel(deleteCtx, tenantID, channel, tenantLAChannelProvisioningGrace)
 	}
 	ref := model.ProviderRef{TenantID: tenantID, RouteID: channel.ProviderConfigID}
 	client, err := s.routes.Resolve(deleteCtx, ref)
@@ -127,7 +144,7 @@ func (s *TenantLAChannels) Delete(ctx context.Context, tenantID uuid.UUID, activ
 	providerErr := client.DeleteLiveActivityChannel(deleteCtx, deleting.ChannelID)
 	rejected := errors.Is(providerErr, apns.ErrChannelRequestRejected)
 	providerErr = s.routes.ObserveResult(deleteCtx, ref, client.CredentialVersion(), providerErr)
-	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(deleteCtx), 2*time.Second)
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(deleteCtx), tenantLAChannelSaveTimeout)
 	defer saveCancel()
 	if providerErr == nil {
 		return s.store.RemoveTenantLAChannel(saveCtx, tenantID, deleting)

@@ -50,6 +50,9 @@ func (s *Server) handleProvisionLAChannel(w http.ResponseWriter, r *http.Request
 	if created {
 		status = http.StatusCreated
 	}
+	if ch.State == storage.TenantLAChannelProvisioning || ch.State == storage.TenantLAChannelAmbiguous {
+		status = http.StatusAccepted
+	}
 	if ch.State != storage.TenantLAChannelActive {
 		ch.ChannelID = ""
 	}

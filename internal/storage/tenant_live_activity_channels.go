@@ -98,8 +98,8 @@ func (s *PostgresStore) ReserveTenantLAChannel(ctx context.Context, tenantID uui
 		return TenantLAChannel{}, false, Errors.Conflict
 	}
 	reserved, err := scanTenantLAChannel(tx.QueryRowContext(ctx, `
-		INSERT INTO live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, provisioning_id, state)
-		SELECT $1, $2, topic.id, pc.id, $5, 'provisioning'
+		INSERT INTO live_activity_channels (tenant_id, activity_id, topic_id, provider_config_id, provisioning_id, state, created_at)
+		SELECT $1, $2, topic.id, pc.id, $5, 'provisioning', clock_timestamp()
 		FROM topics topic
 		JOIN provider_configs pc ON pc.tenant_id = topic.tenant_id
 		JOIN tenants t ON t.id = pc.tenant_id
@@ -142,7 +142,8 @@ func (s *PostgresStore) RecordTenantLAChannel(ctx context.Context, tenantID uuid
 }
 
 func (s *PostgresStore) ReleaseTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel) error {
-	return s.removeTenantLAChannel(ctx, tenantID, ch, TenantLAChannelProvisioning)
+	_, err := s.removeTenantLAChannel(ctx, tenantID, ch, TenantLAChannelProvisioning, 0)
+	return err
 }
 
 func (s *PostgresStore) AdmitTenantLAChannelOperation(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, version int64) error {
@@ -168,7 +169,7 @@ func (s *PostgresStore) BeginTenantLAChannelDeletion(ctx context.Context, tenant
 		UPDATE live_activity_channels ch
 		SET state = 'deleting', deletion_attempt = deletion_attempt + 1
 		WHERE ch.tenant_id = $1 AND ch.activity_id = $2 AND ch.provisioning_id = $3 AND ch.channel_id = $4
-		  AND ch.state = $5 AND ch.state IN ('active', 'deleting') AND ch.deletion_attempt = $6
+		  AND ch.state = $5 AND ch.state IN ('active', 'ambiguous', 'deleting') AND ch.deletion_attempt = $6
 		  AND EXISTS (
 			SELECT 1 FROM provider_configs pc JOIN tenants t ON t.id = pc.tenant_id
 			WHERE pc.tenant_id = ch.tenant_id AND pc.id = ch.provider_config_id AND pc.credential_version = $7
@@ -200,15 +201,33 @@ func (s *PostgresStore) RestoreTenantLAChannel(ctx context.Context, tenantID uui
 }
 
 func (s *PostgresStore) RemoveTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel) error {
-	return s.removeTenantLAChannel(ctx, tenantID, ch, TenantLAChannelDeleting)
+	_, err := s.removeTenantLAChannel(ctx, tenantID, ch, TenantLAChannelDeleting, 0)
+	return err
 }
 
-func (s *PostgresStore) removeTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, state TenantLAChannelState) error {
-	_, err := s.db.ExecContext(ctx, `
+func (s *PostgresStore) RetireUnresolvedTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, provisioningGrace time.Duration) error {
+	if ch.ChannelID != "" || (ch.State != TenantLAChannelAmbiguous && ch.State != TenantLAChannelProvisioning) {
+		return Errors.Conflict
+	}
+	if ch.State == TenantLAChannelAmbiguous {
+		provisioningGrace = 0
+	}
+	result, err := s.removeTenantLAChannel(ctx, tenantID, ch, ch.State, provisioningGrace)
+	if err != nil {
+		return err
+	}
+	removed, err := result.RowsAffected()
+	if err == nil && removed == 0 {
+		return Errors.Conflict
+	}
+	return err
+}
+
+func (s *PostgresStore) removeTenantLAChannel(ctx context.Context, tenantID uuid.UUID, ch TenantLAChannel, state TenantLAChannelState, minAge time.Duration) (sql.Result, error) {
+	return s.db.ExecContext(ctx, `
 		DELETE FROM live_activity_channels
 		WHERE tenant_id = $1 AND activity_id = $2 AND provisioning_id = $3 AND state = $4
-		  AND channel_id IS NOT DISTINCT FROM NULLIF($5, '')`,
-		tenantID, ch.ActivityID, ch.ProvisioningID, state, ch.ChannelID,
-	)
-	return err
+		  AND channel_id IS NOT DISTINCT FROM NULLIF($5, '')
+		  AND ($6::bigint = 0 OR created_at <= clock_timestamp() - $6::bigint * interval '1 microsecond')
+	`, tenantID, ch.ActivityID, ch.ProvisioningID, state, ch.ChannelID, minAge.Microseconds())
 }
