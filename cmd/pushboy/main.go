@@ -103,7 +103,9 @@ func main() {
 			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
 			err := workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, emit)
 			if err != nil {
-				return errors.Join(err, store.RecordTenantPushFanoutFailure(ctx, job.TenantID, job.ID))
+				failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return errors.Join(err, store.RecordTenantPushFanoutFailure(failCtx, job.TenantID, job.ID))
 			}
 			return nil
 		})
@@ -152,30 +154,21 @@ func main() {
 	}
 	httpShutdownCancel()
 
-	scheduler.Stop()
-	stopLAScheduler()
-	shutdownCtx, cancel := newShutdownPhaseContext(shutdownTimeout)
-	defer cancel()
-	gracefulDone := make(chan struct{})
-
-	go func() {
-		drainChain(shutdownCtx, append([]drainStage{
+	if shutdownWorkers(
+		shutdownTimeout,
+		workerStop,
+		func() {
+			scheduler.Stop()
+			stopLAScheduler()
+		},
+		append([]drainStage{
 			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
 			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
 			{name: "outcome pipeline", pipe: dlqPipeline, workers: &outcomeWg},
-		}, laStages...))
-		if err := store.Close(); err != nil {
-			log.Printf("Error closing database: %v", err)
-		}
-		close(gracefulDone)
-	}()
-
-	select {
-	case <-gracefulDone:
+		}, laStages...),
+		store.Close,
+	) {
 		log.Printf("Gracefully Shutdown all workers.")
-	case <-shutdownCtx.Done():
-		log.Printf("Timed out waiting for outcome worker shutdown: %v", shutdownCtx.Err())
-		workerStop()
 	}
 
 	log.Println("Pushboy exiting. See ya!")

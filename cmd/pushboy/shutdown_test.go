@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/scheduler"
+	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
 // eventLog records the order of shutdown events across goroutines.
@@ -198,4 +203,69 @@ func TestShutdownPhasesReceiveIndependentTimeoutBudgets(t *testing.T) {
 	if err := drainCtx.Err(); err != nil {
 		t.Fatalf("drain context started expired after HTTP phase: %v", err)
 	}
+}
+
+func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	defer workerCancel()
+
+	// Unbuffered queue with no reader forces scheduler Submit to block until workerCtx is canceled.
+	fullPipe := pipeline.NewMemoryPipeline[model.JobItem](0)
+	tid := uuid.New()
+	inSubmit := make(chan struct{})
+	var failedCount atomic.Int32
+	store := &blockedShutdownSchedulerStore{
+		jobs: []storage.PublishJob{{ID: "blocked-job", TenantID: tid}},
+		onFetch: func() {
+			select {
+			case <-inSubmit:
+			default:
+				close(inSubmit)
+			}
+		},
+		onFail: func() { failedCount.Add(1) },
+	}
+	sched := scheduler.New(store, fullPipe, 1)
+	sched.Start(workerCtx)
+
+	select {
+	case <-inSubmit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduler tick did not begin in time")
+	}
+
+	var emptyWg sync.WaitGroup
+	start := time.Now()
+	graceful := shutdownWorkers(
+		100*time.Millisecond,
+		workerCancel,
+		sched.Stop,
+		[]drainStage{{name: "job pipeline", pipe: fullPipe, workers: &emptyWg}},
+		nil,
+	)
+	if graceful {
+		t.Fatal("shutdownWorkers returned graceful=true despite blocked scheduler submission")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("shutdownWorkers took %v, expected bounded timeout + prompt cancel", elapsed)
+	}
+	if failedCount.Load() != 1 {
+		t.Fatalf("FailTenantJobDispatch calls = %d, want 1", failedCount.Load())
+	}
+}
+
+type blockedShutdownSchedulerStore struct {
+	jobs    []storage.PublishJob
+	onFetch func()
+	onFail  func()
+}
+
+func (b *blockedShutdownSchedulerStore) GetScheduledJobs(_ context.Context) ([]storage.PublishJob, error) {
+	b.onFetch()
+	return b.jobs, nil
+}
+
+func (b *blockedShutdownSchedulerStore) FailTenantJobDispatch(_ context.Context, _ uuid.UUID, _ string) error {
+	b.onFail()
+	return nil
 }
