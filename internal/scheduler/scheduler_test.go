@@ -205,8 +205,11 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 	reconcileCalls := 0
 
 	store := &fakeSchedulerStore{
-		onReconcile: func(minSettleAge time.Duration, limit int) error {
+		onReconcile: func(claimTimeout, minSettleAge time.Duration, limit int) error {
 			reconcileCalls++
+			if claimTimeout != minPushClaimTimeout {
+				t.Errorf("claimTimeout = %v, want %v", claimTimeout, minPushClaimTimeout)
+			}
 			return nil
 		},
 		onRecover: func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error) {
@@ -269,12 +272,86 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 	}
 }
 
+func TestClaimTimeoutForOutcomeFlush(t *testing.T) {
+	if got := ClaimTimeoutForOutcomeFlush(0); got != 5*time.Minute {
+		t.Fatalf("ClaimTimeoutForOutcomeFlush(0) = %v, want 5m", got)
+	}
+	if got := ClaimTimeoutForOutcomeFlush(10); got != 5*time.Minute+30*time.Second {
+		t.Fatalf("ClaimTimeoutForOutcomeFlush(10) = %v, want 5m30s", got)
+	}
+	if got := ClaimTimeoutForOutcomeFlush(600); got != 35*time.Minute {
+		t.Fatalf("ClaimTimeoutForOutcomeFlush(600) = %v, want 35m", got)
+	}
+}
+
+func TestWrapJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
+	tid := uuid.New()
+	var seenExcluded [][]string
+	store := &fakeSchedulerStore{
+		onRecover: func(_ time.Duration, _ int, excluded ...string) ([]storage.PublishJob, error) {
+			seenExcluded = append(seenExcluded, append([]string(nil), excluded...))
+			for _, id := range excluded {
+				if id == "imm-1" {
+					return nil, nil
+				}
+			}
+			return []storage.PublishJob{{ID: "imm-1", TenantID: tid}}, nil
+		},
+	}
+	backing := pipeline.NewMemoryPipeline[model.JobItem](1)
+	s := New(store, backing, 10)
+	wrapped := s.WrapJobPipeline(backing)
+
+	// Submit an immediate job that sits buffered waiting for a master worker.
+	if err := wrapped.Submit(context.Background(), model.JobItem{ID: "imm-1", TenantID: tid}); err != nil {
+		t.Fatalf("wrapped Submit error: %v", err)
+	}
+	// A periodic recovery sweep must see imm-1 in excluded and NOT enqueue a duplicate copy.
+	s.recoverTenantPushJobs(context.Background(), pushRecoveryMinAge)
+	if len(seenExcluded) != 1 || len(seenExcluded[0]) != 1 || seenExcluded[0][0] != "imm-1" {
+		t.Fatalf("excluded = %#v, want [[imm-1]]", seenExcluded)
+	}
+
+	// Failed submission (queue full) must release the reservation immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := wrapped.Submit(ctx, model.JobItem{ID: "imm-failed", TenantID: tid}); err == nil {
+		t.Fatal("expected Submit to fail on full queue")
+	}
+	for _, id := range s.excludedJobIDs() {
+		if id == "imm-failed" {
+			t.Fatal("failed Submit left imm-failed tracked")
+		}
+	}
+}
+
+func TestRecoverTenantPushJobsRespectsSubmitTimeout(t *testing.T) {
+	tid := uuid.New()
+	fullPipe := pipeline.NewMemoryPipeline[model.JobItem](0)
+	store := &fakeSchedulerStore{
+		onRecover: func(_ time.Duration, _ int, _ ...string) ([]storage.PublishJob, error) {
+			return []storage.PublishJob{{ID: "backlog-1", TenantID: tid}}, nil
+		},
+	}
+	s := New(store, fullPipe, 10)
+	s.submitTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	s.recoverTenantPushJobs(context.Background(), 0)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("recoverTenantPushJobs blocked %v on full queue, want bounded timeout", elapsed)
+	}
+	if excluded := s.excludedJobIDs(); len(excluded) != 0 {
+		t.Fatalf("timed-out recovery left job tracked: %v", excluded)
+	}
+}
+
 type fakeSchedulerStore struct {
 	jobs            []storage.PublishJob
 	getScheduledErr error
 	onFetch         func() ([]storage.PublishJob, error)
 	onRecover       func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
-	onReconcile     func(minSettleAge time.Duration, limit int) error
+	onReconcile     func(claimTimeout, minSettleAge time.Duration, limit int) error
 	statusUpdates   []statusUpdate
 	updateStatusErr error
 }
@@ -299,9 +376,9 @@ func (f *fakeSchedulerStore) GetRecoverableTenantPushJobs(_ context.Context, min
 	return nil, nil
 }
 
-func (f *fakeSchedulerStore) ReconcileTenantPushJobs(_ context.Context, minSettleAge time.Duration, limit int) error {
+func (f *fakeSchedulerStore) ReconcileTenantPushJobs(_ context.Context, claimTimeout, minSettleAge time.Duration, limit int) error {
 	if f.onReconcile != nil {
-		return f.onReconcile(minSettleAge, limit)
+		return f.onReconcile(claimTimeout, minSettleAge, limit)
 	}
 	return nil
 }

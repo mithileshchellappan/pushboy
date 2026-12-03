@@ -919,12 +919,12 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		t.Fatalf("remaining pending recipients = %v, %v, want [%s]", remaining, err, ids[1])
 	}
 
-	// 3. Stuck SENDING claim: fresh claim is untouched; expired (>5m) claim transitions to UNKNOWN (never PENDING) and completes the job.
+	// 3. Stuck SENDING claim: fresh claim is untouched; custom claimTimeout (e.g. for long OUTCOME_FLUSH_SECONDS) preserves claims within the window; expired claim transitions to UNKNOWN (never PENDING) and completes the job.
 	claim2 := uuid.New()
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, queuedJob.ID, ids[1], claim2); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ReconcileTenantPushJobs(ctx, 0, 10); err != nil {
+	if err := store.ReconcileTenantPushJobs(ctx, 5*time.Minute, 0, 10); err != nil {
 		t.Fatal(err)
 	}
 	afterFreshReconcile, err := store.GetTenantJob(ctx, tenant, queuedJob.ID)
@@ -934,7 +934,15 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `UPDATE delivery_receipts SET claimed_at = now() - INTERVAL '6 minutes' WHERE id = $1`, ids[1]); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ReconcileTenantPushJobs(ctx, 0, 10); err != nil {
+	// With a 15-minute claim timeout (e.g. high OUTCOME_FLUSH_SECONDS), a 6-minute-old claim must remain SENDING.
+	if err := store.ReconcileTenantPushJobs(ctx, 15*time.Minute, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	afterLongTimeout, err := store.GetTenantJob(ctx, tenant, queuedJob.ID)
+	if err != nil || afterLongTimeout.Status != model.NotificationJobStatusDispatched || afterLongTimeout.UnknownCount != 0 {
+		t.Fatalf("6-minute claim should not expire with 15m claimTimeout: %+v, %v", afterLongTimeout, err)
+	}
+	if err := store.ReconcileTenantPushJobs(ctx, 5*time.Minute, 0, 10); err != nil {
 		t.Fatal(err)
 	}
 	completedJob, err := store.GetTenantJob(ctx, tenant, queuedJob.ID)
@@ -994,7 +1002,7 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ReconcileTenantPushJobs(ctx, 0, 10); err != nil {
+	if err := store.ReconcileTenantPushJobs(ctx, 5*time.Minute, 0, 10); err != nil {
 		t.Fatal(err)
 	}
 	settledEmpty, err := store.GetTenantJob(ctx, tenant, emptyJob.ID)

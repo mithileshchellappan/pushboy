@@ -504,8 +504,8 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 	return jobs, rows.Err()
 }
 
-func (s *PostgresStore) ReconcileTenantPushJobs(ctx context.Context, minSettleAge time.Duration, limit int) error {
-	if limit < 1 {
+func (s *PostgresStore) ReconcileTenantPushJobs(ctx context.Context, claimTimeout, minSettleAge time.Duration, limit int) error {
+	if limit < 1 || claimTimeout <= 0 {
 		return ErrInvalidTenantResource
 	}
 	if minSettleAge < 0 {
@@ -516,9 +516,9 @@ func (s *PostgresStore) ReconcileTenantPushJobs(ctx context.Context, minSettleAg
 		SELECT DISTINCT tenant_id, job_id
 		FROM delivery_receipts
 		WHERE job_id IS NOT NULL AND tenant_id IS NOT NULL
-			AND status = 'SENDING' AND claimed_at <= now() - INTERVAL '5 minutes'
+			AND status = 'SENDING' AND claimed_at <= statement_timestamp() - make_interval(secs => $2)
 		ORDER BY tenant_id, job_id
-		LIMIT $1`, limit)
+		LIMIT $1`, limit, claimTimeout.Seconds())
 	if err != nil {
 		return fmt.Errorf("list expired tenant push claims: %w", err)
 	}
@@ -540,7 +540,7 @@ func (s *PostgresStore) ReconcileTenantPushJobs(ctx context.Context, minSettleAg
 		return err
 	}
 	for _, key := range expiredJobs {
-		if err := s.expireTenantPushJobClaims(ctx, key.tenantID, key.id); err != nil {
+		if err := s.expireTenantPushJobClaims(ctx, key.tenantID, key.id, claimTimeout); err != nil {
 			return err
 		}
 	}
@@ -567,7 +567,7 @@ func (s *PostgresStore) ReconcileTenantPushJobs(ctx context.Context, minSettleAg
 	return nil
 }
 
-func (s *PostgresStore) expireTenantPushJobClaims(ctx context.Context, tenantID uuid.UUID, jobID string) error {
+func (s *PostgresStore) expireTenantPushJobClaims(ctx context.Context, tenantID uuid.UUID, jobID string, claimTimeout time.Duration) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -591,8 +591,8 @@ func (s *PostgresStore) expireTenantPushJobClaims(ctx context.Context, tenantID 
 		UPDATE delivery_receipts
 		SET status = 'UNKNOWN', status_reason = $3, dispatched_at = clock_timestamp()
 		WHERE tenant_id = $1 AND job_id = $2
-			AND status = 'SENDING' AND claimed_at <= now() - INTERVAL '5 minutes'`,
-		tenantID, jobID, model.TenantPushReasonDeliveryUnknown)
+			AND status = 'SENDING' AND claimed_at <= statement_timestamp() - make_interval(secs => $4)`,
+		tenantID, jobID, model.TenantPushReasonDeliveryUnknown, claimTimeout.Seconds())
 	if err != nil {
 		return fmt.Errorf("expire tenant push claims: %w", err)
 	}

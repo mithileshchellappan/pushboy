@@ -269,7 +269,7 @@ func (b *blockedShutdownSchedulerStore) GetRecoverableTenantPushJobs(_ context.C
 	return nil, nil
 }
 
-func (b *blockedShutdownSchedulerStore) ReconcileTenantPushJobs(_ context.Context, _ time.Duration, _ int) error {
+func (b *blockedShutdownSchedulerStore) ReconcileTenantPushJobs(_ context.Context, _, _ time.Duration, _ int) error {
 	return nil
 }
 

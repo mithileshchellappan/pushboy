@@ -16,14 +16,26 @@ type schedulerStore interface {
 	FailTenantJobDispatch(context.Context, uuid.UUID, string) error
 	GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error)
 	GetRecoverableTenantPushJobs(ctx context.Context, minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
-	ReconcileTenantPushJobs(ctx context.Context, minSettleAge time.Duration, limit int) error
+	ReconcileTenantPushJobs(ctx context.Context, claimTimeout, minSettleAge time.Duration, limit int) error
 }
 
 const (
 	pushRecoveryMinAge     = 30 * time.Second
 	pushRecoveryBatchLimit = storage.ScheduledJobsBatchLimit
 	pushTrackedCooldown    = 5 * time.Second
+	minPushClaimTimeout    = 5 * time.Minute
+	recoverySubmitTimeout  = 2 * time.Second
 )
+
+// ClaimTimeoutForOutcomeFlush returns a SENDING-claim expiration window that always
+// exceeds OutcomeWorker's buffering and retry flush window so live buffered outcomes
+// are not expired to UNKNOWN before they flush.
+func ClaimTimeoutForOutcomeFlush(outcomeFlushSeconds int) time.Duration {
+	if outcomeFlushSeconds < 1 {
+		return minPushClaimTimeout
+	}
+	return max(minPushClaimTimeout, time.Duration(outcomeFlushSeconds)*time.Second*3+minPushClaimTimeout)
+}
 
 type pushJobProgress struct {
 	queued        int
@@ -33,12 +45,14 @@ type pushJobProgress struct {
 }
 
 type Scheduler struct {
-	store       schedulerStore
-	jobPipeline pipeline.Pipeline[model.JobItem]
-	stopChan    chan struct{}
-	interval    int
-	stopOnce    sync.Once
-	wg          sync.WaitGroup
+	store         schedulerStore
+	jobPipeline   pipeline.Pipeline[model.JobItem]
+	stopChan      chan struct{}
+	interval      int
+	claimTimeout  time.Duration
+	submitTimeout time.Duration
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
 
 	mu      sync.Mutex
 	tracked map[string]*pushJobProgress
@@ -49,12 +63,49 @@ func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], int
 		interval = 1
 	}
 	return &Scheduler{
-		store:       store,
-		jobPipeline: jobPipeline,
-		interval:    interval,
-		stopChan:    make(chan struct{}),
-		tracked:     make(map[string]*pushJobProgress),
+		store:         store,
+		jobPipeline:   jobPipeline,
+		interval:      interval,
+		claimTimeout:  minPushClaimTimeout,
+		submitTimeout: recoverySubmitTimeout,
+		stopChan:      make(chan struct{}),
+		tracked:       make(map[string]*pushJobProgress),
 	}
+}
+
+func (s *Scheduler) SetClaimTimeout(timeout time.Duration) {
+	if timeout < minPushClaimTimeout {
+		timeout = minPushClaimTimeout
+	}
+	s.claimTimeout = timeout
+}
+
+// WrapJobPipeline returns a pipeline wrapper that tracks externally submitted jobs
+// (such as immediate HTTP sends) from enqueue until master fanout takes over.
+func (s *Scheduler) WrapJobPipeline(next pipeline.Pipeline[model.JobItem]) pipeline.Pipeline[model.JobItem] {
+	return &trackedJobPipeline{scheduler: s, next: next}
+}
+
+type trackedJobPipeline struct {
+	scheduler *Scheduler
+	next      pipeline.Pipeline[model.JobItem]
+}
+
+func (p *trackedJobPipeline) Submit(ctx context.Context, item model.JobItem) error {
+	p.scheduler.markSubmitted(item.ID)
+	if err := p.next.Submit(ctx, item); err != nil {
+		p.scheduler.unmarkSubmitted(item.ID)
+		return err
+	}
+	return nil
+}
+
+func (p *trackedJobPipeline) Receive(ctx context.Context) (pipeline.Delivery[model.JobItem], error) {
+	return p.next.Receive(ctx)
+}
+
+func (p *trackedJobPipeline) Close(ctx context.Context) error {
+	return p.next.Close(ctx)
 }
 
 func (s *Scheduler) FanoutStarted(jobID string) {
@@ -255,43 +306,40 @@ func (s *Scheduler) reconcileTenantPushJobs(ctx context.Context, minSettleAge ti
 	if s.stopping(ctx) {
 		return
 	}
-	if err := s.store.ReconcileTenantPushJobs(ctx, minSettleAge, pushRecoveryBatchLimit); err != nil && ctx.Err() == nil {
+	if err := s.store.ReconcileTenantPushJobs(ctx, s.claimTimeout, minSettleAge, pushRecoveryBatchLimit); err != nil && ctx.Err() == nil {
 		log.Printf("Error reconciling tenant push jobs: %v", err)
 	}
 }
 
 func (s *Scheduler) recoverTenantPushJobs(ctx context.Context, minAge time.Duration) {
-	for {
+	if s.stopping(ctx) {
+		return
+	}
+	jobs, err := s.store.GetRecoverableTenantPushJobs(ctx, minAge, pushRecoveryBatchLimit, s.excludedJobIDs()...)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("Error reading recoverable tenant push jobs: %v", err)
+		}
+		return
+	}
+	for _, job := range jobs {
 		if s.stopping(ctx) {
 			return
 		}
-		jobs, err := s.store.GetRecoverableTenantPushJobs(ctx, minAge, pushRecoveryBatchLimit, s.excludedJobIDs()...)
+		jobItem := model.JobItem{
+			ID:       job.ID,
+			TenantID: job.TenantID,
+			JobType:  model.JobTypePush,
+			Payload:  job.Payload,
+			TopicID:  job.TopicID,
+			UserID:   job.UserID,
+		}
+		s.markSubmitted(job.ID)
+		submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
+		err := s.jobPipeline.Submit(submitCtx, jobItem)
+		cancel()
 		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("Error reading recoverable tenant push jobs: %v", err)
-			}
-			return
-		}
-		if len(jobs) == 0 {
-			return
-		}
-
-		for _, job := range jobs {
-			jobItem := model.JobItem{
-				ID:       job.ID,
-				TenantID: job.TenantID,
-				JobType:  model.JobTypePush,
-				Payload:  job.Payload,
-				TopicID:  job.TopicID,
-				UserID:   job.UserID,
-			}
-			s.markSubmitted(job.ID)
-			if err := s.jobPipeline.Submit(ctx, jobItem); err != nil {
-				s.unmarkSubmitted(job.ID)
-				return
-			}
-		}
-		if len(jobs) < pushRecoveryBatchLimit {
+			s.unmarkSubmitted(job.ID)
 			return
 		}
 	}

@@ -91,8 +91,9 @@ func main() {
 	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](cfg.TaskQueueSize)
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
-	scheduler := scheduler.New(store, jobPipeline, 10)
-	scheduler.Start(workerCtx)
+	pushScheduler := scheduler.New(store, jobPipeline, 10)
+	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
+	pushScheduler.Start(workerCtx)
 
 	var masterWg sync.WaitGroup
 	var senderWg sync.WaitGroup
@@ -101,17 +102,20 @@ func main() {
 		masterWg.Add(1)
 		master := workers.NewMaster[model.JobItem, model.SendTask](jobPipeline, taskPipeline, func(ctx context.Context,
 			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-			scheduler.FanoutStarted(job.ID)
-			defer scheduler.FanoutComplete(job.ID)
+			pushScheduler.FanoutStarted(job.ID)
+			defer pushScheduler.FanoutComplete(job.ID)
 			err := workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, func(ctx context.Context, task model.SendTask) error {
-				scheduler.TaskQueued(job.ID)
+				pushScheduler.TaskQueued(job.ID)
 				if err := emit(ctx, task); err != nil {
-					scheduler.TaskComplete(job.ID)
+					pushScheduler.TaskComplete(job.ID)
 					return err
 				}
 				return nil
 			})
 			if err != nil {
+				if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+					return err
+				}
 				failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
 				return errors.Join(err, store.RecordTenantPushFanoutFailure(failCtx, job.TenantID, job.ID))
@@ -128,7 +132,7 @@ func main() {
 		senderWg.Add(1)
 		sender := workers.NewSender(taskPipeline, func(ctx context.Context, task model.SendTask) error {
 			if task.Job != nil {
-				defer scheduler.TaskComplete(task.Job.ID)
+				defer pushScheduler.TaskComplete(task.Job.ID)
 			}
 			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, dlqPipeline)
 		})
@@ -147,7 +151,7 @@ func main() {
 	}(outcomeWorker)
 
 	laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
-	httpServer := server.New(store, jobPipeline, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
+	httpServer := server.New(store, pushScheduler.WrapJobPipeline(jobPipeline), service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {
 		if err := httpServer.Start(cfg.ServerPort); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -170,7 +174,7 @@ func main() {
 		shutdownTimeout,
 		workerStop,
 		func() {
-			scheduler.Stop()
+			pushScheduler.Stop()
 			stopLAScheduler()
 		},
 		append([]drainStage{
