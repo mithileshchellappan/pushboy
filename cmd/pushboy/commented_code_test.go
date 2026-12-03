@@ -115,6 +115,8 @@ func countGoCommentLines(lines []string) int {
 	return 0
 }
 
+var isWorkflowRun = regexp.MustCompile(`^(?:-\s+)?run:\s*[|>][+\-0-9]*(?:\s+#.*)?$`)
+
 var goDeclaration = regexp.MustCompile(`^(?:package|import|var|const|type|func)\s`)
 
 func parsesAsGo(source string) bool {
@@ -154,6 +156,19 @@ var (
 	containerCode = regexp.MustCompile(`^(?:FROM|RUN|COPY|ADD|USER|WORKDIR|ENTRYPOINT|CMD|EXPOSE|ENV|ARG|HEALTHCHECK|LABEL|VOLUME)\s+\S`)
 )
 
+func TestCommentedWorkflowRun(t *testing.T) {
+	source := `name: CI
+  # - run: |
+  #     ./first
+  #     ./second
+  # Separate operator note.
+`
+	live, disabled := markedCodeLines(source, "#", yamlCode)
+	if live != 1 || disabled != 3 {
+		t.Fatalf("got %d live and %d disabled lines, want 1 and 3", live, disabled)
+	}
+}
+
 func sourceCommentPattern(path string) (string, *regexp.Regexp) {
 	switch {
 	case strings.HasSuffix(path, ".sh"), strings.HasPrefix(path, ".githooks/"):
@@ -175,8 +190,9 @@ func sourceCommentPattern(path string) (string, *regexp.Regexp) {
 
 func markedCodeLines(source, prefix string, pattern *regexp.Regexp) (live, commented int) {
 	inBlock := false
-	for line := range strings.SplitSeq(source, "\n") {
-		line = strings.TrimSpace(line)
+	runIndent := -1
+	for raw := range strings.SplitSeq(source, "\n") {
+		line := strings.TrimSpace(raw)
 		if prefix == "--" && strings.HasPrefix(line, "/*") {
 			inBlock = true
 			line = strings.TrimPrefix(line, "/*")
@@ -190,10 +206,28 @@ func markedCodeLines(source, prefix string, pattern *regexp.Regexp) (live, comme
 			line = strings.TrimSpace(after)
 		}
 		if body, ok := strings.CutPrefix(line, prefix); ok {
-			if pattern.MatchString(strings.TrimSpace(body)) {
+			content := strings.TrimSpace(body)
+			if content == "" {
+				continue
+			}
+			if pattern == yamlCode {
+				indent := len(raw) - len(strings.TrimLeft(raw, " \t")) + len(body) - len(strings.TrimLeft(body, " \t"))
+				if runIndent >= 0 && indent > runIndent {
+					if !strings.HasPrefix(content, "#") {
+						commented++
+					}
+					continue
+				}
+				runIndent = -1
+				if isWorkflowRun.MatchString(content) {
+					runIndent = indent
+				}
+			}
+			if pattern.MatchString(content) {
 				commented++
 			}
 		} else if line != "" {
+			runIndent = -1
 			live++
 		}
 	}
