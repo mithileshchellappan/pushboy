@@ -19,7 +19,7 @@ func TestNoMostlyCommentedOutSourceFiles(t *testing.T) {
 			return err
 		}
 		if entry.IsDir() {
-			if path != "." && entry.Name() != ".githooks" &&
+			if path != "." && entry.Name() != ".githooks" && entry.Name() != ".github" &&
 				(strings.HasPrefix(entry.Name(), ".") || entry.Name() == "vendor") {
 				return fs.SkipDir
 			}
@@ -148,6 +148,9 @@ func parsesAsGo(source string) bool {
 var (
 	shellCode     = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*=|(?:export|readonly)\s+\w+=|(?:if|elif|while)\s+.*;\s*(?:then|do)\b|(?:then|else|fi|do|done|esac)\s*$|(?:echo|printf|exit|cd|mkdir|rm|cp|mv|curl|exec|set|trap)\s+(?:["'$-]|[./]|[0-9]+\s*$)|(?:git\s+(?:add|commit|fetch|init|push)|go\s+(?:build|fmt|mod|run|test|vet)|docker\s+(?:build|compose|push|run))\b)`)
 	sqlCode       = regexp.MustCompile(`(?i)^(?:SELECT\s+.*(?:\bFROM\b|;)|WITH\s+\w+\s+AS\s*\(|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET|(?:CREATE|DROP|ALTER|TRUNCATE)\s+(?:TABLE|SCHEMA|TYPE|INDEX|UNIQUE\s+INDEX|VIEW|FUNCTION|TRIGGER|EXTENSION)|(?:BEGIN|COMMIT|ROLLBACK);|DO\s+\$)`)
+	makeCode      = regexp.MustCompile(shellCode.String() + `|^(?:[.A-Za-z0-9_/$()-]+(?:[ \t]+[.A-Za-z0-9_/$()-]+)*:(?:\s|$)|[A-Za-z_][A-Za-z0-9_]*\s*[:?+]?=|@?(?:go|sh|bash|make|golangci-lint)\s+\S)`)
+	yamlCode      = regexp.MustCompile(`^(?:-\s+)?(?:[a-zA-Z_./][a-zA-Z0-9_./{}-]*:\s*(?:$|\S)|\$\{\{)`)
+	tomlCode      = regexp.MustCompile(`^(?:\[+[A-Za-z0-9_.-]+\]+|[A-Za-z_][A-Za-z0-9_.-]*\s*=)`)
 	containerCode = regexp.MustCompile(`^(?:FROM|RUN|COPY|ADD|USER|WORKDIR|ENTRYPOINT|CMD|EXPOSE|ENV|ARG|HEALTHCHECK|LABEL|VOLUME)\s+\S`)
 )
 
@@ -157,6 +160,12 @@ func sourceCommentPattern(path string) (string, *regexp.Regexp) {
 		return "#", shellCode
 	case strings.HasSuffix(path, ".sql"):
 		return "--", sqlCode
+	case path == "Makefile" || strings.HasSuffix(path, ".mk"):
+		return "#", makeCode
+	case strings.HasSuffix(path, ".yaml"), strings.HasSuffix(path, ".yml"):
+		return "#", yamlCode
+	case strings.HasSuffix(path, ".toml"):
+		return "#", tomlCode
 	case path == "Dockerfile":
 		return "#", containerCode
 	default:
