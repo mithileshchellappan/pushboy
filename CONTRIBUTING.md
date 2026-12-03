@@ -7,6 +7,7 @@ Pushboy is still pre-1.0, so contributions that clarify behavior, harden operati
 ## Ground Rules
 
 - Keep changes narrow and behavior-focused.
+- When replacing an implementation, update or move the existing code. In the same PR, switch its callers, port the behavior tests that still apply, and remove superseded code, interfaces, and configuration. If two implementations must coexist, identify the supported caller for each in the PR and name the condition for retiring any temporary path.
 - Do not commit secrets, device tokens, APNS `.p8` files, Firebase service-account JSON, `.env` files, database dumps, or production payloads.
 - Do not include real user data in issues, pull requests, tests, fixtures, screenshots, or logs.
 - Prefer explicit docs when behavior is intentionally limited. For example, the current runtime is Postgres-backed and single-node, with in-process worker queues.
