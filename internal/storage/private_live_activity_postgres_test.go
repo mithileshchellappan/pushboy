@@ -741,6 +741,8 @@ func TestPostgresPrivateLAWaitingForStartBinding(t *testing.T) {
 
 	privateLADispatch(t, store, update, 1)
 
+	privateLADispatch(t, store, privateLARequest(tenant, start.ActivityID, model.LiveActivityActionEnd), 1)
+
 	start.ActivityID, start.OperationID = "second", uuid.New()
 	d = privateLADispatch(t, store, start, 1)
 	second := privateLAClaims(t, store, d)[token]
@@ -972,6 +974,101 @@ func TestPostgresPrivateLARevokedStartCannotKeepUpdateWaiting(t *testing.T) {
 			if got := privateLADispatch(t, store, update, 0); got.Status != "COMPLETED" {
 				t.Fatalf("update after revoking pending start consent = %s", got.Status)
 			}
+		})
+	}
+}
+
+func TestPostgresPrivateLAStartConflictsWithActiveTarget(t *testing.T) {
+	for _, target := range []string{"direct", "topic"} {
+		t.Run(target, func(t *testing.T) {
+			store, tenant := privateLAFixture(t)
+			ctx := t.Context()
+			device := privateLADevice(t, store, tenant, nil)
+			route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "project")
+			token := privateLAToken(t, store, tenant, device.ID, route, model.FCM, "update", "endpoint", "match")
+			first := privateLARequest(tenant, "first", model.LiveActivityActionStart)
+			first.ActivityType = "match"
+			if target == "direct" {
+				first.UserUID = device.UID
+			} else {
+				first.TopicID = "matches"
+				if _, err := store.CreateTenantTopic(ctx, tenant, first.TopicID, "Matches"); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.SetTenantTopicMembership(ctx, tenant, device.UID, first.TopicID, TopicMembershipLaneAll, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second := first
+			second.ActivityID, second.OperationID = "second", uuid.New()
+
+			type startResult struct {
+				req      PrivateLADispatchRequest
+				job      *LiveActivityJob
+				dispatch *LiveActivityDispatch
+				err      error
+			}
+			results := make(chan startResult, 2)
+			ready := make(chan struct{})
+			for _, req := range []PrivateLADispatchRequest{first, second} {
+				go func() {
+					<-ready
+					job, dispatch, err := store.CreatePrivateLADispatch(ctx, req)
+					results <- startResult{req, job, dispatch, err}
+				}()
+			}
+			close(ready)
+			winner, loser := <-results, <-results
+			if winner.err != nil {
+				winner, loser = loser, winner
+			}
+			if winner.err != nil || winner.dispatch.TotalCount != 1 || !errors.Is(loser.err, Errors.Conflict) ||
+				loser.job != nil || loser.dispatch != nil {
+				t.Fatalf("concurrent starts returned %v and %v, with dispatches %+v and %+v",
+					winner.err, loser.err, winner.dispatch, loser.dispatch)
+			}
+			receipt := privateLAClaims(t, store, winner.dispatch)[token]
+			startAttempt, err := store.CheckPrivateLAAttempt(ctx, tenant, winner.dispatch.ID, receipt.ID, receipt.ClaimID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := store.db.ExecContext(ctx, `
+				UPDATE device_live_activity_settings SET auto_start_enabled = false, selected_start_registration_id = NULL
+				WHERE tenant_id = $1 AND device_id = $2 AND activity_type = $3`, tenant, device.ID, first.ActivityType); err != nil {
+				t.Fatal(err)
+			}
+			if job, dispatch, err := store.CreatePrivateLADispatch(ctx, loser.req); !errors.Is(err, Errors.Conflict) ||
+				job != nil || dispatch != nil {
+				t.Fatalf("second start with zero eligible recipients = %+v, %+v, %v", job, dispatch, err)
+			}
+			job, replay, err := store.CreatePrivateLADispatch(ctx, winner.req)
+			if err != nil || job.ID != winner.job.ID || job.Status != model.LiveActivityJobStatusActive ||
+				job.ClosedAt != nil || replay.ID != winner.dispatch.ID {
+				t.Fatalf("original start replay = %+v, %+v, %v", job, replay, err)
+			}
+			if _, err := store.GetPrivateLAJob(ctx, tenant, loser.req.ActivityID); !errors.Is(err, Errors.NotFound) {
+				t.Fatalf("rejected start persisted a job: %v", err)
+			}
+			update := privateLADispatch(t, store, privateLARequest(tenant, winner.req.ActivityID, model.LiveActivityActionUpdate), 1)
+			updateReceipt := privateLAClaims(t, store, update)[token]
+			attempt, err := store.CheckPrivateLAAttempt(ctx, tenant, update.ID, updateReceipt.ID, updateReceipt.ClaimID)
+			if err != nil || attempt.InstanceID != startAttempt.InstanceID {
+				t.Fatalf("update after conflicting start = %+v, %v", attempt, err)
+			}
+
+			otherType := first
+			otherType.ActivityID, otherType.OperationID, otherType.ActivityType = "independent", uuid.New(), "other-type"
+			privateLADispatch(t, store, otherType, 0)
+			if _, err := store.db.ExecContext(ctx, `
+				UPDATE live_activity_jobs SET expires_at = now() - INTERVAL '1 minute'
+				WHERE tenant_id = $1 AND id = $2`, tenant, job.ID); err != nil {
+				t.Fatal(err)
+			}
+			privateLADispatch(t, store, loser.req, 0)
 		})
 	}
 }
