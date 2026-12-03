@@ -108,6 +108,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 		return route
 	}
 	lostRoute := newRoute("com.example.Lost")
+	timeoutRoute := newRoute("com.example.Timeout")
 	refusedRoute := newRoute("com.example.Refused")
 	retryRoute := newRoute("com.example.Retry")
 	knownRoute := newRoute("com.example.Known")
@@ -144,6 +145,8 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 				return
 			}
 			_ = conn.Close()
+		case r.URL.Path == "/1/apps/com.example.Timeout/channels":
+			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPost && kid == "BBBB000002" && expired.CompareAndSwap(false, true):
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"reason":"ExpiredProviderToken"}`))
@@ -339,6 +342,30 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	checkError(channels.Delete(ctx, tenantA, lostRequest.ActivityID), nil)
 	_, err = channels.Get(ctx, tenantA, lostRequest.ActivityID)
 	checkError(err, storage.Errors.NotFound)
+
+	if _, err := db.Exec(`
+		CREATE FUNCTION slow_test_channel_ambiguity() RETURNS trigger AS $$
+		BEGIN PERFORM pg_sleep(3); RETURN NEW; END;
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER slow_test_channel_ambiguity
+		BEFORE UPDATE ON live_activity_channels FOR EACH ROW
+		WHEN (NEW.activity_id = 'ambiguous-save-timeout' AND NEW.state = 'ambiguous')
+		EXECUTE FUNCTION slow_test_channel_ambiguity();
+	`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(`DROP TRIGGER slow_test_channel_ambiguity ON live_activity_channels; DROP FUNCTION slow_test_channel_ambiguity()`); err != nil {
+			t.Error(err)
+		}
+	})
+	timeoutRequest := request("ambiguous-save-timeout", "race", timeoutRoute)
+	stillProvisioning := provision(tenantA, timeoutRequest, storage.TenantLAChannelProvisioning, false)
+	expectProvider(providerCall{method: http.MethodPost, path: "/1/apps/com.example.Timeout/channels", kid: "CCCC000003"})
+	if got := get(tenantA, timeoutRequest.ActivityID); got != stillProvisioning {
+		t.Fatalf("timed-out save returned %+v, persisted %+v", stillProvisioning, got)
+	}
+	checkError(channels.Delete(ctx, tenantA, timeoutRequest.ActivityID), storage.Errors.Conflict)
 
 	staleRequest := request("stale-provisioning", "race", featureRoute)
 	pending, reserved, err := store.ReserveTenantLAChannel(ctx, tenantA, staleRequest, featureRoute.CredentialVersion)

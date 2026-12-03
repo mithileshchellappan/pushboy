@@ -91,13 +91,16 @@ func (s *TenantLAChannels) releaseProvision(ctx context.Context, tenantID uuid.U
 }
 
 func (s *TenantLAChannels) uncertainProvision(ctx context.Context, tenantID uuid.UUID, channel storage.TenantLAChannel, channelID string) (storage.TenantLAChannel, bool, error) {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
-	defer cancel()
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
 	recorded, err := s.store.RecordTenantLAChannel(saveCtx, tenantID, channel, channelID, storage.TenantLAChannelAmbiguous)
+	saveCancel()
 	if err == nil {
 		return recorded, false, nil
 	}
-	current, err := s.store.GetTenantLAChannel(saveCtx, tenantID, channel.ActivityID)
+
+	readCtx, readCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
+	defer readCancel()
+	current, err := s.store.GetTenantLAChannel(readCtx, tenantID, channel.ActivityID)
 	if err == nil && current.ProvisioningID == channel.ProvisioningID && current.ChannelID == channelID {
 		return current, current.State == storage.TenantLAChannelActive, nil
 	}
@@ -111,9 +114,7 @@ func (s *TenantLAChannels) uncertainProvision(ctx context.Context, tenantID uuid
 	if err == nil {
 		return current, false, nil
 	}
-	channel.State = storage.TenantLAChannelAmbiguous
-	channel.ChannelID = channelID
-	return channel, false, nil
+	return storage.TenantLAChannel{}, false, err
 }
 
 func (s *TenantLAChannels) Get(ctx context.Context, tenantID uuid.UUID, activityID string) (storage.TenantLAChannel, error) {
