@@ -234,6 +234,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		return model.ErrProviderFailed
 	}
 
+	const maxBackoff = 2 * time.Second
 	backoff := 500 * time.Millisecond
 	retriedBearer := false
 	maxRetries := c.maxRetries
@@ -272,7 +273,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 					return ctx.Err()
 				case <-time.After(backoff):
 				}
-				backoff *= 2
+				backoff = min(backoff*2, maxBackoff)
 				retries++
 				continue
 			}
@@ -289,14 +290,29 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		}
 		transientRefusal := providerhttp.IsTransientRefusal(resp.StatusCode)
 		if retries < maxRetries && transientRefusal {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(backoff):
+			delay := backoff
+			now := time.Now()
+			retryInline := true
+			if retryAt := providerhttp.RetryAfter(resp, now); !retryAt.IsZero() {
+				delay = max(0, retryAt.Sub(now))
+				if delay > maxBackoff {
+					retryInline = false
+				}
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				// Without Retry-After, FCM guidance calls for a 60s cooldown on 429,
+				// which exceeds the inline retry budget.
+				retryInline = false
 			}
-			backoff *= 2
-			retries++
-			continue
+			if retryInline {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
+				}
+				backoff = min(backoff*2, maxBackoff)
+				retries++
+				continue
+			}
 		}
 		if admit != nil && transientRefusal {
 			if private {

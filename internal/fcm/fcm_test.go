@@ -652,3 +652,60 @@ func TestLiveActivityFCMCollapseKey(t *testing.T) {
 		})
 	}
 }
+
+func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		retryAfter   string
+		wantErr      error
+		wantAttempts int
+		minElapsed   time.Duration
+		maxElapsed   time.Duration
+	}{
+		{"zero Retry-After retries without default backoff", http.StatusServiceUnavailable, "0", nil, 2, 0, 400 * time.Millisecond},
+		{"short Retry-After within inline cap waits and retries", http.StatusTooManyRequests, "1", nil, 2, 900 * time.Millisecond, 2 * time.Second},
+		{"long Retry-After stops inline retry immediately", http.StatusTooManyRequests, "60", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
+		{"429 without Retry-After stops inline retry immediately", http.StatusTooManyRequests, "", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			client := &Client{
+				httpClients: []*http.Client{{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					attempts++
+					if attempts == 1 {
+						header := http.Header{}
+						if tc.retryAfter != "" {
+							header.Set("Retry-After", tc.retryAfter)
+						}
+						return &http.Response{
+							StatusCode: tc.status,
+							Header:     header,
+							Body:       io.NopCloser(strings.NewReader("{}")),
+						}, nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})}},
+				oauthGate: make(chan struct{}, 1),
+				loadToken: func(context.Context) (*oauth2.Token, error) {
+					return &oauth2.Token{AccessToken: "synthetic"}, nil
+				},
+				sem:        make(chan struct{}, 1),
+				projectID:  "project",
+				maxRetries: 2,
+			}
+			start := time.Now()
+			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("SendWithAdmission error = %v, want %v", err, tc.wantErr)
+			}
+			if attempts != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts, tc.wantAttempts)
+			}
+			elapsed := time.Since(start)
+			if elapsed < tc.minElapsed || elapsed > tc.maxElapsed {
+				t.Fatalf("elapsed = %v, want between %v and %v", elapsed, tc.minElapsed, tc.maxElapsed)
+			}
+		})
+	}
+}
