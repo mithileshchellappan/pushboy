@@ -848,3 +848,179 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 		t.Fatalf("enqueue failure removed first claim: %v", err)
 	}
 }
+
+func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
+	ctx := t.Context()
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
+
+	tenant := tenantPushJobTestTenant(t, store)
+	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
+	secondDevice := enrollPushRegistrationTestDevice(t, store, tenant)
+	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
+		tenant, secondDevice.ID, firstDevice.UID); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "recovery-project")
+	for _, device := range []TenantInstallation{firstDevice, secondDevice} {
+		if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+			OperationID: uuid.New(), ProviderConfigID: route, Token: device.ID.String(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Immediate job left QUEUED after crash: skipped when minAge=30s, recovered on startup (minAge=0) or after aging, and excluded when tracked.
+	queuedJob, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Orphaned queued"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err := store.GetRecoverableTenantPushJobs(ctx, 30*time.Second, 10); err != nil || len(jobs) != 0 {
+		t.Fatalf("fresh queued job should not be recovered with 30s minAge: %+v, %v", jobs, err)
+	}
+	if jobs, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10, queuedJob.ID); err != nil || len(jobs) != 0 {
+		t.Fatalf("excluded queued job should not be returned: %+v, %v", jobs, err)
+	}
+	recovered, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10)
+	if err != nil || len(recovered) != 1 || recovered[0].ID != queuedJob.ID {
+		t.Fatalf("startup recovery = %+v, %v, want [%s]", recovered, err, queuedJob.ID)
+	}
+
+	// 2. Partial dispatch: first receipt claimed and succeeded, job marked DISPATCHED, second receipt left PENDING.
+	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, queuedJob.ID, "", 10)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("recipients = %v, %v", ids, err)
+	}
+	claim1 := uuid.New()
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, queuedJob.ID, ids[0], claim1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinalizeTenantJobDispatch(ctx, tenant, queuedJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
+		ID: ids[0], TenantID: tenant, JobID: queuedJob.ID, ClaimID: claim1,
+		Status: model.DeliveryStatusSuccess, DispatchedAt: time.Now().UTC(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE publish_jobs SET created_at = now() - INTERVAL '1 minute' WHERE id = $1`, queuedJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err = store.GetRecoverableTenantPushJobs(ctx, 30*time.Second, 10)
+	if err != nil || len(recovered) != 1 || recovered[0].ID != queuedJob.ID {
+		t.Fatalf("aged DISPATCHED job recovery = %+v, %v", recovered, err)
+	}
+	remaining, err := store.GetTenantPushRecipientBatch(ctx, tenant, queuedJob.ID, "", 10)
+	if err != nil || len(remaining) != 1 || remaining[0] != ids[1] {
+		t.Fatalf("remaining pending recipients = %v, %v, want [%s]", remaining, err, ids[1])
+	}
+
+	// 3. Stuck SENDING claim: fresh claim is untouched; expired (>5m) claim transitions to UNKNOWN (never PENDING) and completes the job.
+	claim2 := uuid.New()
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, queuedJob.ID, ids[1], claim2); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileTenantPushJobs(ctx, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	afterFreshReconcile, err := store.GetTenantJob(ctx, tenant, queuedJob.ID)
+	if err != nil || afterFreshReconcile.Status != model.NotificationJobStatusDispatched || afterFreshReconcile.UnknownCount != 0 {
+		t.Fatalf("fresh SENDING claim should not expire: %+v, %v", afterFreshReconcile, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE delivery_receipts SET claimed_at = now() - INTERVAL '6 minutes' WHERE id = $1`, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileTenantPushJobs(ctx, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	completedJob, err := store.GetTenantJob(ctx, tenant, queuedJob.ID)
+	if err != nil || completedJob.Status != model.NotificationJobStatusCompleted || completedJob.SuccessCount != 1 ||
+		completedJob.UnknownCount != 1 || completedJob.CompletedAt == nil {
+		t.Fatalf("job after expired claim reconcile = %+v, %v", completedJob, err)
+	}
+	receipts, err := store.ListTenantJobReceipts(ctx, tenant, queuedJob.ID, "", 10)
+	if err != nil || len(receipts) != 2 {
+		t.Fatalf("receipts = %+v, %v", receipts, err)
+	}
+	foundUnknown := false
+	for _, r := range receipts {
+		if r.ID == ids[1] {
+			if r.Status != model.DeliveryStatusUnknown || r.StatusReason != model.TenantPushReasonDeliveryUnknown || r.DispatchedAt == nil {
+				t.Fatalf("expired receipt = %+v, want UNKNOWN delivery_unknown", r)
+			}
+			foundUnknown = true
+		}
+	}
+	if !foundUnknown {
+		t.Fatalf("missing expired receipt %s in %+v", ids[1], receipts)
+	}
+	// Late outcome for the expired claim must be a no-op (no double counting).
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
+		ID: ids[1], TenantID: tenant, JobID: queuedJob.ID, ClaimID: claim2,
+		Status: model.DeliveryStatusSuccess, DispatchedAt: time.Now().UTC(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	afterLateOutcome, err := store.GetTenantJob(ctx, tenant, queuedJob.ID)
+	if err != nil || afterLateOutcome.SuccessCount != 1 || afterLateOutcome.UnknownCount != 1 {
+		t.Fatalf("late outcome altered counters: %+v, %v", afterLateOutcome, err)
+	}
+
+	// 4. Scheduled job claimed by GetScheduledJobs (SCHEDULED -> QUEUED with queued_at) is recoverable.
+	past := time.Now().UTC().Add(-time.Minute)
+	schedJob, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Scheduled orphan"}, &past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due, err := store.GetScheduledJobs(ctx)
+	if err != nil || len(due) != 1 || due[0].ID != schedJob.ID {
+		t.Fatalf("GetScheduledJobs = %+v, %v", due, err)
+	}
+	recovered, err = store.GetRecoverableTenantPushJobs(ctx, 0, 10)
+	if err != nil || len(recovered) != 1 || recovered[0].ID != schedJob.ID {
+		t.Fatalf("scheduled orphan recovery = %+v, %v", recovered, err)
+	}
+
+	// 5. Zero-recipient job stuck in QUEUED is settled directly to COMPLETED by ReconcileTenantPushJobs.
+	emptyUser, err := store.CreateTenantUser(ctx, tenant, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyJob, err := store.CreateTenantUserJob(ctx, tenant, emptyUser.UID, &model.NotificationPayload{Title: "Empty orphan"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileTenantPushJobs(ctx, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	settledEmpty, err := store.GetTenantJob(ctx, tenant, emptyJob.ID)
+	if err != nil || settledEmpty.Status != model.NotificationJobStatusCompleted || settledEmpty.CompletedAt == nil {
+		t.Fatalf("orphaned 0-recipient job = %+v, %v, want COMPLETED", settledEmpty, err)
+	}
+
+	// 6. Redacted job (deleted user) is never returned by GetRecoverableTenantPushJobs.
+	if err := store.DeleteTenantUser(ctx, tenant, firstDevice.UID); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err = store.GetRecoverableTenantPushJobs(ctx, 0, 10)
+	if err != nil || len(recovered) != 0 {
+		t.Fatalf("redacted job should not be recovered: %+v, %v", recovered, err)
+	}
+}
+
+func TestPostgresTenantPushRecoveryMigrationDownUp(t *testing.T) {
+	m, _ := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("migrate down 000039: %v", err)
+	}
+	if err := m.Up(); err != nil {
+		t.Fatalf("migrate re-up 000039: %v", err)
+	}
+}

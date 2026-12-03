@@ -249,8 +249,8 @@ func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("shutdownWorkers took %v, expected bounded timeout + prompt cancel", elapsed)
 	}
-	if failedCount.Load() != 1 {
-		t.Fatalf("FailTenantJobDispatch calls = %d, want 1", failedCount.Load())
+	if failedCount.Load() != 0 {
+		t.Fatalf("FailTenantJobDispatch calls = %d, want 0 so startup recovery can redeliver queued jobs", failedCount.Load())
 	}
 }
 
@@ -263,6 +263,14 @@ type blockedShutdownSchedulerStore struct {
 func (b *blockedShutdownSchedulerStore) GetScheduledJobs(_ context.Context) ([]storage.PublishJob, error) {
 	b.onFetch()
 	return b.jobs, nil
+}
+
+func (b *blockedShutdownSchedulerStore) GetRecoverableTenantPushJobs(_ context.Context, _ time.Duration, _ int, _ ...string) ([]storage.PublishJob, error) {
+	return nil, nil
+}
+
+func (b *blockedShutdownSchedulerStore) ReconcileTenantPushJobs(_ context.Context, _ time.Duration, _ int) error {
+	return nil
 }
 
 func (b *blockedShutdownSchedulerStore) FailTenantJobDispatch(_ context.Context, _ uuid.UUID, _ string) error {
