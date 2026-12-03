@@ -40,17 +40,21 @@ func serverRequestID(next http.Handler) http.Handler {
 }
 
 func writeAPIError(w http.ResponseWriter, r *http.Request, message string, status int, err error) {
-	logAPIError(r, message, apiErrorCause(err))
+	logAPIError(r, message, apiErrorCause(err), uuid.Nil)
 	http.Error(w, message, status)
 }
 
-func logAPIError(r *http.Request, operation, cause string) {
+func logAPIError(r *http.Request, operation, cause string, jobID uuid.UUID) {
 	route := ""
 	if routeContext := chi.RouteContext(r.Context()); routeContext != nil {
 		route = routeContext.RoutePattern()
 	}
-	log.Printf("api error request_id=%s method=%s route=%q operation=%q cause=%s",
-		middleware.GetReqID(r.Context()), r.Method, route, operation, cause)
+	jobField := ""
+	if jobID != uuid.Nil {
+		jobField = " job_id=" + jobID.String()
+	}
+	log.Printf("api error request_id=%s method=%s route=%q operation=%q%s cause=%s",
+		middleware.GetReqID(r.Context()), r.Method, route, operation, jobField, cause)
 }
 
 func apiErrorCause(err error) string {

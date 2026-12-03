@@ -16,6 +16,8 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"github.com/mithileshchellappan/pushboy/internal/model"
+	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
@@ -30,6 +32,9 @@ type diagnosticStore struct {
 	bindingErr   error
 	issueErr     error
 	revokeErr    error
+	createdJobID string
+	failedJobID  string
+	markFailed   error
 }
 
 func (s *diagnosticStore) AuthenticateServerKey(context.Context, string) (storage.ServerKeyAccess, error) {
@@ -52,6 +57,24 @@ func (s *diagnosticStore) RevokeServerKey(context.Context, storage.ServerKeyAcce
 	return s.revokeErr
 }
 
+func (s *diagnosticStore) CreateTenantTopicJob(context.Context, uuid.UUID, string, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error) {
+	return &storage.PublishJob{ID: s.createdJobID}, nil
+}
+
+func (s *diagnosticStore) FailTenantJobDispatch(_ context.Context, _ uuid.UUID, id string) error {
+	s.failedJobID = id
+	return s.markFailed
+}
+
+type diagnosticJobPipeline struct {
+	pipeline.Pipeline[model.JobItem]
+	submitErr error
+}
+
+func (p diagnosticJobPipeline) Submit(context.Context, model.JobItem) error {
+	return p.submitErr
+}
+
 func TestRequestDiagnostics(t *testing.T) {
 	var diagnostics, access bytes.Buffer
 	oldOutput, oldFlags := log.Writer(), log.Flags()
@@ -67,8 +90,9 @@ func TestRequestDiagnostics(t *testing.T) {
 		middleware.DefaultLogger = oldLogger
 	})
 
-	actor := storage.ServerKeyAccess{TenantID: uuid.New(), KeyID: uuid.New(), Scopes: []string{"read", "keys:manage", "devices:write"}}
+	actor := storage.ServerKeyAccess{TenantID: uuid.New(), KeyID: uuid.New(), Scopes: []string{"read", "keys:manage", "devices:write", "send"}}
 	targetID := uuid.New()
+	jobID := uuid.NewString()
 	const authSecret = "authorization-secret"
 	const issuedSecret = "issued-secret"
 	const callerID = "caller-chosen-secret"
@@ -92,6 +116,7 @@ func TestRequestDiagnostics(t *testing.T) {
 		name, method, uri, body    string
 		auth, receipts, bindingErr error
 		issue, revoke              error
+		enqueueErr                 error
 		status                     int
 		operation, route, cause    string
 		audit                      bool
@@ -106,6 +131,9 @@ func TestRequestDiagnostics(t *testing.T) {
 		{name: "private activity binding", method: http.MethodPut, uri: bindingPath, body: binding,
 			bindingErr: fmt.Errorf("write rejected for token %s: %w", updateToken, dbErr), status: http.StatusInternalServerError,
 			operation: "Private Live Activity operation failed", route: "/v1/devices/{installationUUID}/live-activities/{activityID}/update-binding", cause: "postgres_sqlstate_25P04"},
+		{name: "enqueue failure", method: http.MethodPost, uri: "/v1/topics/topic/publish", body: `{"silent":true}`,
+			enqueueErr: fmt.Errorf("%s: %w", updateToken, pipeline.ErrClosed), status: http.StatusServiceUnavailable,
+			operation: "Enqueue notification job", route: "/v1/topics/{topicID}/publish", cause: "queue_closed mark_failed_cause=postgres_sqlstate_25P04"},
 		{name: "ordinary invalid key", method: http.MethodGet, uri: receiptPath,
 			auth: storage.ErrInvalidServerKey, status: http.StatusUnauthorized},
 		{name: "ordinary missing job", method: http.MethodGet, uri: receiptPath,
@@ -126,8 +154,9 @@ func TestRequestDiagnostics(t *testing.T) {
 			diagnostics.Reset()
 			access.Reset()
 			store := &diagnosticStore{actor: actor, targetID: targetID, issuedBearer: targetID.String() + "." + issuedSecret,
-				authErr: tc.auth, receiptsErr: tc.receipts, bindingErr: tc.bindingErr, issueErr: tc.issue, revokeErr: tc.revoke}
-			router := New(store, nil, nil, nil).setupRouter()
+				authErr: tc.auth, receiptsErr: tc.receipts, bindingErr: tc.bindingErr, issueErr: tc.issue, revokeErr: tc.revoke,
+				createdJobID: jobID, markFailed: dbErr}
+			router := New(store, diagnosticJobPipeline{submitErr: tc.enqueueErr}, nil, nil).setupRouter()
 			req := httptest.NewRequest(tc.method, tc.uri, strings.NewReader(tc.body))
 			req.Header.Set("Authorization", "Bearer "+actor.KeyID.String()+"."+authSecret)
 			for _, id := range tc.requestIDs {
@@ -151,7 +180,15 @@ func TestRequestDiagnostics(t *testing.T) {
 				want = fmt.Sprintf("server key audit request_id=%s operation=%s tenant_id=%s actor_key_id=%s target_key_id=%s\n",
 					id, tc.operation, actor.TenantID, actor.KeyID, targetID)
 			case tc.cause != "":
-				want = fmt.Sprintf("api error request_id=%s method=%s route=%q operation=%q cause=%s\n", id, tc.method, tc.route, tc.operation, tc.cause)
+				jobField := ""
+				if tc.enqueueErr != nil {
+					if store.failedJobID != jobID {
+						t.Fatalf("marked job %q failed, want %q", store.failedJobID, jobID)
+					}
+					jobField = " job_id=" + jobID
+				}
+				want = fmt.Sprintf("api error request_id=%s method=%s route=%q operation=%q%s cause=%s\n",
+					id, tc.method, tc.route, tc.operation, jobField, tc.cause)
 			}
 			if got := diagnostics.String(); got != want {
 				t.Fatalf("diagnostics = %q, want %q", got, want)

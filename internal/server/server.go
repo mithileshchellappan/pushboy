@@ -132,7 +132,11 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) err
 		if updateErr != nil {
 			cause += " mark_failed_cause=" + apiErrorCause(updateErr)
 		}
-		logAPIError(r, "Enqueue notification job", cause)
+		jobID, valid := parseNonzeroUUID(jobItem.ID)
+		if !valid || jobID.String() != jobItem.ID {
+			jobID = uuid.Nil
+		}
+		logAPIError(r, "Enqueue notification job", cause, jobID)
 		return err
 	}
 
@@ -288,7 +292,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data interface{
 
 	if data != nil {
 		if err := json.NewEncoder(w).Encode(data); err != nil {
-			logAPIError(r, "Encode response", apiErrorCause(err))
+			logAPIError(r, "Encode response", apiErrorCause(err), uuid.Nil)
 		}
 	}
 }
