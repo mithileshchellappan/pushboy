@@ -188,7 +188,7 @@ func TestPostgresTenantProviderEncryptionAndRotation(t *testing.T) {
 		}()
 	}
 	a, b := <-results, <-results
-	if !(a == nil && errors.Is(b, ErrProviderVersionConflict) || b == nil && errors.Is(a, ErrProviderVersionConflict)) {
+	if (a != nil || !errors.Is(b, ErrProviderVersionConflict)) && (b != nil || !errors.Is(a, ErrProviderVersionConflict)) {
 		t.Fatalf("concurrent rotation errors = %v, %v", a, b)
 	}
 	current := readEncrypted(first, firstRoute.ID)

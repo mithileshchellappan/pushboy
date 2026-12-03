@@ -13,10 +13,6 @@ import (
 
 const laTopicSuffix = ".push-type.liveactivity"
 
-func (c *Client) SendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest) error {
-	return c.SendLiveActivityWithAdmission(ctx, token, request, nil)
-}
-
 func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
 	if admit != nil {
 		if request == nil || request.InputPushChannel != "" {

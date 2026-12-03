@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,7 +108,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	}
 
 	if store, err := OpenPostgresStore(dsn.String(), false, 50); err == nil {
-		store.Close()
+		_ = store.Close()
 		t.Fatal("starting the server upgraded an existing schema")
 	}
 	store, err := OpenPostgresStore(dsn.String(), true, 50)
@@ -115,7 +117,13 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	job, err := store.GetJobStatus(ctx, "legacy-job")
+	readJob := func() (*PublishJob, error) {
+		return scanPublishJob(store.db.QueryRowContext(ctx, `
+			SELECT id, topic_id, COALESCE(user_id, ''), payload, status, total_count, success_count,
+			    failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+			FROM publish_jobs WHERE id = 'legacy-job' AND tenant_id IS NULL`))
+	}
+	job, err := readJob()
 	if err != nil {
 		t.Fatalf("read migrated job: %v", err)
 	}
@@ -143,7 +151,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("apply batch with completion blocked: %v", err)
 	}
 
-	job, err = store.GetJobStatus(ctx, job.ID)
+	job, err = readJob()
 	if err != nil {
 		t.Fatalf("read job after rollback: %v", err)
 	}
@@ -163,7 +171,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	if err := store.ApplyPushOutcomeBatch(ctx, receipts); err != nil {
 		t.Fatalf("retry batch: %v", err)
 	}
-	job, err = store.GetJobStatus(ctx, job.ID)
+	job, err = readJob()
 	if err != nil {
 		t.Fatalf("read job after retry: %v", err)
 	}
@@ -194,4 +202,38 @@ func TestPostgresRefusesUnversionedData(t *testing.T) {
 	if err := db.QueryRow("SELECT id = 'retained' AND to_regclass('topics') IS NULL FROM users").Scan(&intact); err != nil || !intact {
 		t.Fatalf("unversioned data preserved = %t, err = %v", intact, err)
 	}
+}
+
+func runConcurrently(count int, run func(int)) {
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for i := 0; i < count; i++ {
+		group.Add(1)
+		go func(i int) {
+			defer group.Done()
+			<-start
+			run(i)
+		}(i)
+	}
+	close(start)
+	group.Wait()
+}
+
+func openPostgresTestStore(t testing.TB, databaseURL string) *PostgresStore {
+	t.Helper()
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("get working directory: %v", err)
+	}
+	if err := os.Chdir(filepath.Clean(filepath.Join(workingDirectory, "..", ".."))); err != nil {
+		t.Fatalf("change to repository root: %v", err)
+	}
+	store, storeErr := OpenPostgresStore(databaseURL, false, 50)
+	if err := os.Chdir(workingDirectory); err != nil {
+		t.Fatalf("restore working directory: %v", err)
+	}
+	if storeErr != nil {
+		t.Fatalf("create store: %v", storeErr)
+	}
+	return store
 }

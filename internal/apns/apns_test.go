@@ -271,7 +271,7 @@ func TestAPNsAdmissionGuardsEachNormalPushAttempt(t *testing.T) {
 	client.cachedJWT = "synthetic"
 	client.jwtExpiry = time.Now().Add(time.Hour)
 	err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit)
-	if err != model.ErrProviderAdmission || attempts != 1 || checks != 2 || len(client.sem) != 0 {
+	if !errors.Is(err, model.ErrProviderAdmission) || attempts != 1 || checks != 2 || len(client.sem) != 0 {
 		t.Fatalf("send returned %v, attempts=%d checks=%d capacity=%d", err, attempts, checks, len(client.sem))
 	}
 }
@@ -291,7 +291,7 @@ func TestAPNsCanceledAdmissionIsProviderUnavailable(t *testing.T) {
 		cancel()
 		return nil
 	})
-	if err != model.ErrProviderUnavailable {
+	if !errors.Is(err, model.ErrProviderUnavailable) {
 		t.Fatalf("send returned %v, want provider unavailable", err)
 	}
 }
@@ -337,7 +337,7 @@ func TestAPNsTenantPushClassifiesFinalProviderRefusal(t *testing.T) {
 			if test.first == http.StatusTooManyRequests {
 				wantAttempts++
 			}
-			if err != test.want || attempts != wantAttempts || checks != wantAttempts {
+			if !errors.Is(err, test.want) || attempts != wantAttempts || checks != wantAttempts {
 				t.Fatalf("send returned %v with %d attempts and %d admission checks, want %v and %d each",
 					err, attempts, checks, test.want, wantAttempts)
 			}
@@ -409,7 +409,7 @@ func TestAPNsLostReplyOrDialRefusalPreserveDefinitiveOutcome(t *testing.T) {
 				}
 				return nil
 			}, false)
-			if err != test.want || attempts != 1 || checks != test.wantChecks {
+			if !errors.Is(err, test.want) || attempts != 1 || checks != test.wantChecks {
 				t.Fatalf("send returned %v, attempts=%d checks=%d; want %v and %d checks", err, attempts, checks, test.want, test.wantChecks)
 			}
 		})
@@ -454,9 +454,9 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 		Payload: []byte(`{"state":"new"}`),
 		Options: []byte(`{"alert":{"title":"Private event"},"attributesType":"Order","attributes":{"pushboyActivityId":"forged","pushboyInstanceId":"forged","pushboyInstallationId":"old","pushboyInstallationId":"forged","pushboyOwnershipVersion":99,"customerLabel":"expected"}}`),
 	}
-	admit := func(context.Context) error {
+	admit := func(ctx context.Context) error {
 		checks++
-		return nil
+		return ctx.Err()
 	}
 	for _, test := range []struct {
 		name       string
@@ -485,7 +485,7 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 	}
 	request.InputPushChannel = "public-channel"
 	attempts = 0
-	if err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit); err != model.ErrProviderFailed || attempts != 0 {
+	if err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit); !errors.Is(err, model.ErrProviderFailed) || attempts != 0 {
 		t.Fatalf("private APNs accepted broadcast channel or ran transport: err=%v attempts=%d", err, attempts)
 	}
 }

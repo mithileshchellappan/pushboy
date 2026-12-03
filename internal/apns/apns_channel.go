@@ -163,8 +163,9 @@ func (c *Client) doChannelManagementRequest(ctx context.Context, method string, 
 	resp, err := client.Do(req)
 	c.release()
 	if err != nil {
-		if requestErr, ok := err.(*url.Error); ok && !gotConnection.Load() {
-			if dialErr, ok := requestErr.Err.(*net.OpError); ok && dialErr.Op == "dial" &&
+		if !gotConnection.Load() {
+			dialErr, ok := errors.Unwrap(err).(*net.OpError) //nolint:errorlint // Only a direct dial failure proves the request was never sent.
+			if ok && dialErr.Op == "dial" &&
 				strings.HasPrefix(dialErr.Net, "tcp") && errors.Is(dialErr, syscall.ECONNREFUSED) {
 				return nil, fmt.Errorf("%w: APNs TCP connection refused", ErrChannelRequestRejected)
 			}
@@ -175,7 +176,7 @@ func (c *Client) doChannelManagementRequest(ctx context.Context, method string, 
 		return nil, errors.New("APNs channel request failed")
 	}
 	responseBody, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	expectedStatus := http.StatusCreated
 	if method == http.MethodDelete {

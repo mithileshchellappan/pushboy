@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -286,29 +287,36 @@ func testChannelClient(server *httptest.Server) *Client {
 
 type refusedChannelTransport struct {
 	previousConnection bool
+	wrapped            bool
 }
 
 func (t refusedChannelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.previousConnection {
 		httptrace.ContextClientTrace(req.Context()).GotConn(httptrace.GotConnInfo{Reused: true})
 	}
-	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	if t.wrapped {
+		return nil, fmt.Errorf("transport: %w", dialErr)
+	}
+	return nil, dialErr
 }
 
 func TestCreateChannelRefusalAfterTransportRetryIsAmbiguous(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		previousConnection bool
+		wrapped            bool
 		wantRejected       bool
 	}{
-		{"first dial refused", false, true},
-		{"dial refused after prior connection", true, false},
+		{"first dial refused", false, false, true},
+		{"wrapped transport error", false, true, false},
+		{"dial refused after prior connection", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := NewClient(nil, "", "", "com.example.app", false, "", 1, 1, 0)
 			client.cachedJWT = "synthetic"
 			client.jwtExpiry = time.Now().Add(time.Hour)
-			client.httpClients[0].Transport = refusedChannelTransport{previousConnection: tc.previousConnection}
+			client.httpClients[0].Transport = refusedChannelTransport{previousConnection: tc.previousConnection, wrapped: tc.wrapped}
 			_, err := client.CreateLiveActivityChannel(context.Background())
 			if err == nil || errors.Is(err, ErrChannelRequestRejected) != tc.wantRejected {
 				t.Fatalf("create error = %v, want definitive rejection %t", err, tc.wantRejected)

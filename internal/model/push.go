@@ -44,17 +44,6 @@ type NotificationPayload struct {
 	Category string `json:"category,omitempty"`  // Actionable notification category ID
 }
 
-//Helper methods
-
-func ParsePlatform(s string) (Platform, error) {
-	switch Platform(s) {
-	case APNS, FCM:
-		return Platform(s), nil
-	default:
-		return "", fmt.Errorf("invalid platform: %q", s)
-	}
-}
-
 func ParseNotificationJobStatus(s string) (NotificationJobStatus, error) {
 	switch NotificationJobStatus(s) {
 	case NotificationJobStatusQueued,

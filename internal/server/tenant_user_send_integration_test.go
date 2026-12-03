@@ -448,9 +448,9 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		case expected.id == b.id && payload.APS.Alert != nil && payload.APS.Alert.Title == "expired":
 			w.WriteHeader(http.StatusGone)
 			if ts := invalidSince.Load(); ts > 0 {
-				fmt.Fprintf(w, `{"reason":"Unregistered","timestamp":%d}`, ts)
+				_, _ = fmt.Fprintf(w, `{"reason":"Unregistered","timestamp":%d}`, ts)
 			} else {
-				fmt.Fprint(w, `{"reason":"Unregistered"}`)
+				_, _ = fmt.Fprint(w, `{"reason":"Unregistered"}`)
 			}
 			return
 		case r.URL.Path == "/3/device/"+aTabletToken && payload.APS.Alert != nil && payload.APS.Alert.Title == "tenant A":
@@ -869,6 +869,11 @@ func TestTenantUserSendIsolation(t *testing.T) {
 
 func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.PostgresStore {
 	t.Helper()
+	return openServerTestStore(t, tenantUserSendTestDSN(t, ctx))
+}
+
+func tenantUserSendTestDSN(t *testing.T, ctx context.Context) string {
+	t.Helper()
 	databaseURL := os.Getenv("PUSHBOY_TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("set PUSHBOY_TEST_DATABASE_URL to a disposable PostgreSQL database")
@@ -894,5 +899,5 @@ func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.Pos
 	params := dsn.Query()
 	params.Set("search_path", schema)
 	dsn.RawQuery = params.Encode()
-	return openServerTestStore(t, dsn.String())
+	return dsn.String()
 }

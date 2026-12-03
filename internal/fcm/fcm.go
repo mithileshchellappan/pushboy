@@ -71,20 +71,6 @@ type AndroidNotification struct {
 	ClickAction string `json:"click_action,omitempty"`
 }
 
-func NewClient(ctx context.Context, serviceAccountJSON []byte, poolSize int, maxConcurrent int, maxRetries int) (*Client, error) {
-	var account struct {
-		ProjectID string `json:"project_id"`
-	}
-	if json.Unmarshal(serviceAccountJSON, &account) != nil || account.ProjectID == "" {
-		return nil, errors.New("missing FCM service account project ID")
-	}
-	creds, err := google.CredentialsFromJSON(ctx, serviceAccountJSON, fcmScope)
-	if err != nil {
-		return nil, errors.New("invalid FCM service account credentials")
-	}
-	return newClient(account.ProjectID, poolSize, maxConcurrent, maxRetries, oauth2.ReuseTokenSource(nil, creds.TokenSource)), nil
-}
-
 func NewClientForProject(ctx context.Context, serviceAccountJSON []byte, projectID string, poolSize int, maxConcurrent int, maxRetries int) (*Client, error) {
 	return newClientForProject(ctx, serviceAccountJSON, projectID, poolSize, maxConcurrent, maxRetries, http.DefaultTransport)
 }
@@ -97,7 +83,7 @@ func newClientForProject(ctx context.Context, serviceAccountJSON []byte, project
 		return nil, errors.New("invalid FCM service account credentials")
 	}
 	credentials := bytes.Clone(serviceAccountJSON)
-	client := newClient(projectID, poolSize, maxConcurrent, maxRetries, nil)
+	client := newClient(projectID, poolSize, maxConcurrent, maxRetries)
 	client.oauthGate = make(chan struct{}, 1)
 	client.loadToken = func(ctx context.Context) (*oauth2.Token, error) {
 		authClient := &http.Client{
@@ -115,7 +101,7 @@ func newClientForProject(ctx context.Context, serviceAccountJSON []byte, project
 	return client, nil
 }
 
-func newClient(projectID string, poolSize, maxConcurrent, maxRetries int, legacyTokenSource oauth2.TokenSource) *Client {
+func newClient(projectID string, poolSize, maxConcurrent, maxRetries int) *Client {
 	if poolSize < 1 {
 		poolSize = 1
 	}
@@ -139,9 +125,6 @@ func newClient(projectID string, poolSize, maxConcurrent, maxRetries int, legacy
 				TLSHandshakeTimeout: 10 * time.Second,
 			},
 		}
-		if legacyTokenSource != nil {
-			httpClients[i].Transport = &oauth2.Transport{Source: legacyTokenSource, Base: httpClients[i].Transport}
-		}
 	}
 
 	return &Client{
@@ -150,10 +133,6 @@ func newClient(projectID string, poolSize, maxConcurrent, maxRetries int, legacy
 		projectID:   projectID,
 		maxRetries:  maxRetries,
 	}
-}
-
-func (c *Client) Send(ctx context.Context, token string, payload *model.NotificationPayload) error {
-	return c.SendWithAdmission(ctx, token, payload, nil)
 }
 
 func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *model.NotificationPayload, admit model.ProviderAdmission) error {
@@ -249,10 +228,6 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	return err
 }
 
-func (c *Client) sendMessage(ctx context.Context, message FcmMessage) error {
-	return c.sendMessageWithAdmission(ctx, message, nil, false)
-}
-
 func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessage, admit model.ProviderAdmission, private bool) error {
 	payloadBytes, err := json.Marshal(FcmRequest{Message: message})
 	if err != nil {
@@ -301,7 +276,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 				retries++
 				continue
 			}
-			if ctx.Err() != nil && err == model.ErrProviderFailed {
+			if ctx.Err() != nil && errors.Is(err, model.ErrProviderFailed) {
 				return ctx.Err()
 			}
 			return err
@@ -334,7 +309,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 			return model.ErrProviderTransientRefusal
 		}
 		err = parseFCMError(body, resp.StatusCode)
-		if err != errBearerRejected {
+		if !errors.Is(err, errBearerRejected) {
 			return err
 		}
 		if bearer == nil {

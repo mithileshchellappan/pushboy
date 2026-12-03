@@ -151,7 +151,7 @@ func tenantKeyManagementStore(t *testing.T) *PostgresStore {
 	if dsn == "" {
 		t.Skip("set PUSHBOY_TEST_DATABASE_URL to a disposable PostgreSQL database")
 	}
-	store := newLAChannelTestStore(t, dsn)
+	store := openPostgresTestStore(t, dsn)
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Errorf("close store: %v", err)
@@ -296,7 +296,7 @@ func TestServerKeyManagementRevalidatesAuthorizationAndBoundsDelegation(t *testi
 			if count != 1 {
 				t.Fatalf("failed issuance persisted %d keys, want 1", count)
 			}
-			if tc.want == ErrInvalidServerKey || tc.name == "missing management scope" {
+			if errors.Is(tc.want, ErrInvalidServerKey) || tc.name == "missing management scope" {
 				if err := store.RevokeServerKey(ctx, actor, actor.KeyID); !errors.Is(err, tc.want) {
 					t.Fatalf("revoke with stale actor = %v, want %v", err, tc.want)
 				}
@@ -351,7 +351,7 @@ func TestServerKeyConcurrentRevocationAndIssuance(t *testing.T) {
 		close(start)
 		one, two := <-results, <-results
 		cancel()
-		if !(one == nil && errors.Is(two, ErrInvalidServerKey) || two == nil && errors.Is(one, ErrInvalidServerKey)) {
+		if (one != nil || !errors.Is(two, ErrInvalidServerKey)) && (two != nil || !errors.Is(one, ErrInvalidServerKey)) {
 			t.Fatalf("reciprocal revocation: %v, %v", one, two)
 		}
 	}

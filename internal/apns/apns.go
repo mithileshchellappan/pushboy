@@ -268,10 +268,6 @@ func (c *Client) generateJWT() (string, error) {
 	return tokenString, nil
 }
 
-func (c *Client) Send(ctx context.Context, token string, payload *model.NotificationPayload) error {
-	return c.SendWithAdmission(ctx, token, payload, nil)
-}
-
 func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *model.NotificationPayload, admit model.ProviderAdmission) error {
 	if payload == nil || token == "" {
 		return model.ErrProviderFailed
@@ -430,7 +426,7 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 				}
 				continue
 			}
-			if ctx.Err() != nil && err == model.ErrProviderFailed {
+			if ctx.Err() != nil && errors.Is(err, model.ErrProviderFailed) {
 				return ctx.Err()
 			}
 			return err

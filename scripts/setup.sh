@@ -147,8 +147,6 @@ Next steps:
 Health check:
   curl http://localhost:8080/v1/ping
 
-Provider credentials:
-  - APNS .p8 files go in ${INSTALL_DIR}/keys
-  - Firebase service-account JSON goes in ${INSTALL_DIR}/keys/service-account.json
-
+Configure provider credentials using the setup guide shipped with this checkout:
+  ${INSTALL_DIR}/docs/setup.md
 EOF

@@ -12,6 +12,10 @@ settings="$settings_dir/settings.env"
 trap 'chmod u+w "$settings_dir"; if [ -d "$install" ]; then chmod u+w "$install"; fi; rm -rf "$fixture"' EXIT
 git init -q -b main "$origin"
 cp compose.yaml compose.pushboy.yaml "$origin"
+cat >> "$origin/compose.pushboy.yaml" <<'EOF'
+    environment:
+      FCM_KEY_PATH: ${FCM_KEY_PATH:-/app/keys/service-account.json}
+EOF
 printf 'FIXTURE_VERSION=release\n' > "$origin/.env.example"
 git -C "$origin" add compose.yaml compose.pushboy.yaml .env.example
 git -C "$origin" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
@@ -19,9 +23,11 @@ git -C "$origin" tag v0.1.0
 release_revision="$(git -C "$origin" rev-parse HEAD)"
 printf 'FIXTURE_VERSION=main\n' > "$origin/.env.example"
 printf 'from main\n' > "$origin/main-only"
-git -C "$origin" add .env.example main-only
+cp compose.pushboy.yaml "$origin"
+git -C "$origin" add compose.pushboy.yaml .env.example main-only
 git -C "$origin" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm main
 main_revision="$(git -C "$origin" rev-parse HEAD)"
+git -C "$origin" tag v0.2.0
 git clone -q "$origin" "$install"
 printf 'APNS_KEY_ID=before\nKEEP_SETTING=original\n' > "$settings"
 chmod 640 "$settings"
@@ -33,7 +39,8 @@ run_setup() {
 }
 
 setup() {
-  run_setup "$1" > /dev/null
+  run_setup "$1" > "$fixture/setup-output"
+  grep -Fqx "  $install/docs/setup.md" "$fixture/setup-output"
   test "$(readlink "$install/.env")" = ../shared/settings.env
   test -n "$(find "$settings" -perm 0640 -print)"
   grep -qx 'KEEP_SETTING=original' "$settings"
@@ -91,11 +98,14 @@ test "$(git -C "$install" rev-parse HEAD)" = "$main_revision"
 if grep -q '^PUSHBOY_\(IMAGE\|COMPOSE_SERVICE\)=' "$settings"; then
   exit 1
 fi
-printf 'APNS_BUNDLE_ID=app.later\n' >> "$settings"
+printf 'PROVIDER_ENCRYPTION_ACTIVE_KEY_ID=key.later\n' >> "$settings"
 chmod 550 "$settings_dir"
 setup main
 config | jq -e '.services.pushboy |
-  has("build") and .environment.APNS_BUNDLE_ID == "app.later" and .environment.APNS_TEAM_ID == "from-local-override"'
+  has("build") and .environment.PROVIDER_ENCRYPTION_ACTIVE_KEY_ID == "key.later" and .environment.APNS_TEAM_ID == "from-local-override"'
 
 PUSHBOY_VERSION=v0.1.0 PUSHBOY_HOME="$fixture/fresh" PUSHBOY_REPO_URL="$origin" sh scripts/setup.sh > /dev/null
 grep -qx 'FIXTURE_VERSION=release' "$fixture/fresh/.env"
+
+PUSHBOY_VERSION=v0.2.0 PUSHBOY_HOME="$fixture/new-tag" PUSHBOY_REPO_URL="$origin" sh scripts/setup.sh > "$fixture/new-tag-output"
+grep -Fqx "  $fixture/new-tag/docs/setup.md" "$fixture/new-tag-output"

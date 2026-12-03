@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -38,20 +37,20 @@ func TestTenantResourceIsolationAndLegacyCoexistence(t *testing.T) {
 	second := createTenantResourceTestTenant(t, store)
 
 	legacyUserID := uuid.New()
-	if _, err := store.CreateUser(ctx, &User{ID: legacyUserID.String()}); err != nil {
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO users (id) VALUES ($1)`, legacyUserID.String()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := store.DeleteUser(context.Background(), legacyUserID.String()); err != nil {
+		if _, err := store.db.Exec(`DELETE FROM users WHERE tenant_id IS NULL AND id = $1`, legacyUserID.String()); err != nil {
 			t.Error(err)
 		}
 	})
 	legacyTopic := Topic{ID: uuid.NewString(), Name: "legacy " + legacyUserID.String()}
-	if err := store.CreateTopic(ctx, &legacyTopic); err != nil {
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO topics (id, name) VALUES ($1, $2)`, legacyTopic.ID, legacyTopic.Name); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := store.DeleteTopic(context.Background(), legacyTopic.ID); err != nil {
+		if _, err := store.db.Exec(`DELETE FROM topics WHERE tenant_id IS NULL AND id = $1`, legacyTopic.ID); err != nil {
 			t.Error(err)
 		}
 	})
@@ -67,9 +66,7 @@ func TestTenantResourceIsolationAndLegacyCoexistence(t *testing.T) {
 	if err != nil || firstUser.Kind != "identified" || firstUser.UID == uuid.Nil {
 		t.Fatalf("identified user = %+v, err = %v", firstUser, err)
 	}
-	if _, err := store.GetUser(ctx, firstUser.UID.String()); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("tenant user visible through legacy lookup = %v, want NotFound", err)
-	}
+
 	var gotIdentity TenantUserIdentity
 	err = store.db.QueryRow(`
 		SELECT namespace, external_id FROM tenant_user_identities
@@ -115,8 +112,9 @@ func TestTenantResourceIsolationAndLegacyCoexistence(t *testing.T) {
 		t.Fatalf("duplicate topic name = %v, want AlreadyExists", err)
 	}
 
-	if got, err := store.GetTopicByID(ctx, legacyTopic.ID); err != nil || *got != legacyTopic {
-		t.Fatalf("legacy topic after scoped writes = %+v, err = %v", got, err)
+	var name string
+	if err := store.db.QueryRowContext(ctx, `SELECT name FROM topics WHERE tenant_id IS NULL AND id = $1`, legacyTopic.ID).Scan(&name); err != nil || name != legacyTopic.Name {
+		t.Fatalf("legacy topic name after scoped writes = %q, err = %v", name, err)
 	}
 }
 
@@ -127,7 +125,7 @@ func TestConcurrentTenantUserCreationRollsBackDuplicateIdentities(t *testing.T) 
 	identity := TenantUserIdentity{Namespace: "account", ExternalID: "account-42"}
 	const callers = 8
 	results := make([]error, callers)
-	runLAChannelConcurrent(callers, func(i int) {
+	runConcurrently(callers, func(i int) {
 		_, results[i] = store.CreateTenantUser(ctx, tenantID, &identity, nil)
 	})
 
@@ -170,7 +168,7 @@ func TestConcurrentTenantUserIdentityLinks(t *testing.T) {
 
 	alias := TenantUserIdentity{Namespace: "other", ExternalID: " Reused ID "}
 	var results [8]error
-	runLAChannelConcurrent(len(results), func(i int) {
+	runConcurrently(len(results), func(i int) {
 		results[i] = store.LinkTenantUserIdentity(ctx, tenant, users[i%len(users)].UID, alias)
 	})
 	var owner uuid.UUID
@@ -341,7 +339,7 @@ func TestConcurrentTenantUserCreationReplaysSameRequest(t *testing.T) {
 	const callers = 8
 	users := make([]TenantUser, callers)
 	errs := make([]error, callers)
-	runLAChannelConcurrent(callers, func(i int) {
+	runConcurrently(callers, func(i int) {
 		users[i], errs[i] = store.CreateTenantUser(ctx, tenantID, &identity, &requestID)
 	})
 	for i, err := range errs {
@@ -377,7 +375,7 @@ func TestTenantResourceCreateRejectsInvalidFields(t *testing.T) {
 		}
 		if _, err := store.IdentifyInstallation(ctx, tenantID, uuid.New(), InstallationOwnershipChange{
 			OperationID: uuid.New(), ExpectedOwnershipVersion: 1,
-		}, InstallationIdentification{Identity: &identity}); err != ErrInvalidTenantResource {
+		}, InstallationIdentification{Identity: &identity}); !errors.Is(err, ErrInvalidTenantResource) {
 			t.Fatalf("invalid installation identity = %v, want ErrInvalidTenantResource", err)
 		}
 	}

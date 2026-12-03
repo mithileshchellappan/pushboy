@@ -6,38 +6,6 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
-func TestParsePlatform(t *testing.T) {
-	tests := []struct {
-		name    string
-		raw     string
-		want    model.Platform
-		wantErr bool
-	}{
-		{name: "apns", raw: "apns", want: model.APNS},
-		{name: "fcm", raw: "fcm", want: model.FCM},
-		{name: "empty", raw: "", wantErr: true},
-		{name: "unknown", raw: "web", wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := model.ParsePlatform(tt.raw)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("ParsePlatform(%q) error = nil, want error", tt.raw)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ParsePlatform(%q) error = %v", tt.raw, err)
-			}
-			if got != tt.want {
-				t.Fatalf("ParsePlatform(%q) = %q, want %q", tt.raw, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestParseNotificationJobStatus(t *testing.T) {
 	valid := []model.NotificationJobStatus{
 		model.NotificationJobStatusQueued,

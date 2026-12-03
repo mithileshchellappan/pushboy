@@ -42,7 +42,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 		err    error
 	}
 	results := make([]enrollment, callers)
-	runLAChannelConcurrent(callers, func(i int) {
+	runConcurrently(callers, func(i int) {
 		results[i].device, results[i].first, results[i].err = store.EnrollInstallation(ctx, tenantID, id, observations, nil)
 	})
 	initial := results[0].device
@@ -227,7 +227,7 @@ func TestPostgresInstallationEnrollmentWithOwner(t *testing.T) {
 	results := make([]enrollment, attempts)
 	owners := []uuid.UUID{first, second, first, second}
 	os := "iOS"
-	runLAChannelConcurrent(attempts, func(i int) {
+	runConcurrently(attempts, func(i int) {
 		results[i].device, results[i].created, results[i].err = store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{OS: &os}, &owners[i])
 	})
 	var winner uuid.UUID
@@ -271,7 +271,7 @@ func TestPostgresInstallationEnrollmentWithOwner(t *testing.T) {
 	var identifyResult TenantInstallation
 	var identifyErr error
 	var refresh enrollment
-	runLAChannelConcurrent(2, func(i int) {
+	runConcurrently(2, func(i int) {
 		if i == 0 {
 			identifyResult, identifyErr = store.IdentifyInstallation(ctx, tenantID, id, InstallationOwnershipChange{
 				OperationID: uuid.New(), ExpectedOwnershipVersion: 1,
@@ -295,7 +295,7 @@ func TestPostgresInstallationEnrollmentWithOwner(t *testing.T) {
 	newID := uuid.New()
 	var deleteErr error
 	var newDevice enrollment
-	runLAChannelConcurrent(2, func(i int) {
+	runConcurrently(2, func(i int) {
 		if i == 0 {
 			deleteErr = store.DeleteTenantUser(ctx, tenantID, next)
 		} else {

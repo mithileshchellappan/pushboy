@@ -2,14 +2,12 @@ package storage
 
 import (
 	"errors"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
-	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 func TestPostgresTopicMembershipConsolidation(t *testing.T) {
@@ -40,17 +38,7 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 		INSERT INTO live_activity_user_topic_subscriptions (id, user_id, topic_id, created_at) VALUES
 		    ('historical-id', 'la', 'shared-topic', '2026-01-05Z'),
 		    ('la-overlap-id', 'both', 'shared-topic', '2026-01-06Z');
-		INSERT INTO tokens (id, user_id, platform, token, created_at) VALUES
-		    ('push-normal', 'normal', 'apns', 'push-normal', now()),
-		    ('push-both', 'both', 'apns', 'push-both', now()),
-		    ('push-la', 'la', 'apns', 'push-la', now());
-		INSERT INTO live_activity_tokens (id, user_id, platform, token_type, token, created_at, last_seen_at) VALUES
-		    ('la-normal', 'normal', 'apns', 'start', 'la-normal', now(), now()),
-		    ('la-both', 'both', 'apns', 'start', 'la-both', now(), now()),
-		    ('la-la', 'la', 'apns', 'start', 'la-la', now(), now());
-		INSERT INTO publish_jobs (id, topic_id, payload, status, total_count, success_count, failure_count, created_at, scheduled_at) VALUES
-		    ('before', 'shared-topic', '{}', 'COMPLETED', 0, 0, 0, '2026-01-03Z', NULL),
-		    ('on-boundary', 'shared-topic', '{}', 'COMPLETED', 0, 0, 0, '2026-01-03Z', '2026-01-04Z');
+
 	`)
 	first, second := uuid.New(), uuid.New()
 	sharedUID, secondUID := uuid.New(), uuid.New()
@@ -113,114 +101,6 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 			t.Fatalf("bad membership SQLSTATE = %v, want %s: %s", err, test.code, test.query)
 		}
 	}
-
-	store := &PostgresStore{db: db}
-	push, err := store.GetTokenBatchForTopic(ctx, "shared-topic", "", 10)
-	if err != nil || len(push.Tokens) != 2 || push.Tokens[0].ID != "push-both" || push.Tokens[1].ID != "push-normal" {
-		t.Fatalf("normal tokens = %+v, %v", push, err)
-	}
-	laPager := &postgresLATokenPager{store: store, scope: liveActivityFanoutScope{topicID: "shared-topic", action: model.LiveActivityActionStart}}
-	la, err := laPager.Next(ctx, "", 10)
-	if err != nil || len(la.Tokens) != 2 || la.Tokens[0].ID != "la-both" || la.Tokens[1].ID != "la-la" {
-		t.Fatalf("LA tokens = %+v, %v", la, err)
-	}
-	if count, err := store.GetTopicSubscriberCount(ctx, "shared-topic"); err != nil || count != 2 {
-		t.Fatalf("legacy subscriber count = %d, %v", count, err)
-	}
-	boundary := time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)
-	subs, err := store.GetUserSubscriptions(ctx, "both")
-	if err != nil || len(subs) != 1 || subs[0].ID != "normal-overlap-id" || !subs[0].CreatedAt.Equal(boundary) {
-		t.Fatalf("legacy subscriptions = %+v, %v", subs, err)
-	}
-	for user, want := range map[string][]string{"both": {"on-boundary"}, "la": nil} {
-		jobs, err := store.ListUserNotifications(ctx, user, NotificationListQuery{Limit: 10})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var ids []string
-		for _, job := range jobs {
-			ids = append(ids, job.ID)
-		}
-		if !slices.Equal(ids, want) {
-			t.Fatalf("legacy notifications for %q = %v, want %v", user, ids, want)
-		}
-	}
-
-	exec(`
-		INSERT INTO publish_jobs (id, topic_id, user_id, payload, status, total_count, success_count, failure_count, created_at, scheduled_at) VALUES
-			('filtered-direct', NULL, 'both', '{}', 'FAILED', 0, 0, 0, '2026-01-08Z', NULL),
-			('filtered-topic', 'shared-topic', NULL, '{}', 'FAILED', 0, 0, 0, '2026-01-08Z', NULL),
-			('tie-d', NULL, 'both', '{}', 'COMPLETED', 0, 0, 0, '2026-01-05Z', '2026-01-06Z'),
-			('tie-c', 'shared-topic', NULL, '{}', 'COMPLETED', 0, 0, 0, '2026-01-07Z', '2026-01-06Z'),
-			('tie-b', NULL, 'both', '{}', 'COMPLETED', 0, 0, 0, '2026-01-06Z', NULL),
-			('tie-a', 'shared-topic', NULL, '{}', 'COMPLETED', 0, 0, 0, '2026-01-06Z', NULL);
-	`)
-	page := NotificationListQuery{Limit: 1, Status: model.NotificationJobStatusCompleted}
-	for _, want := range []string{"tie-d", "tie-c", "tie-b", "tie-a", "on-boundary"} {
-		jobs, err := store.ListUserNotifications(ctx, "both", page)
-		if err != nil || len(jobs) != 1 || jobs[0].ID != want {
-			t.Fatalf("legacy notification page after %q = %+v, %v, want %q", page.Cursor.ID, jobs, err, want)
-		}
-		at := jobs[0].CreatedAt
-		if jobs[0].ScheduledAt != nil {
-			at = *jobs[0].ScheduledAt
-		}
-		page.Cursor = PageCursor{SortValue: at, ID: jobs[0].ID}
-	}
-
-	if err := store.UnsubscribeUserFromTopic(ctx, "both", "shared-topic"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UnsubscribeUserFromTopic(ctx, "both", "shared-topic"); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("repeat legacy normal unsubscribe = %v", err)
-	}
-	legacyLAAt := time.Date(2026, 1, 6, 0, 0, 0, 0, time.UTC)
-	refreshed, err := store.SubscribeUserToLATopic(ctx, &LiveActivityUserTopicSubscription{
-		ID: "new-la-id", UserID: "both", TopicID: "shared-topic", CreatedAt: legacyLAAt.Add(time.Hour),
-	})
-	if err != nil || refreshed.ID != "la-overlap-id" || !refreshed.CreatedAt.Equal(legacyLAAt) {
-		t.Fatalf("legacy LA subscription after normal unsubscribe = %+v, %v", refreshed, err)
-	}
-	normal, err := store.SubscribeUserToTopic(ctx, &UserTopicSubscription{UserID: "both", TopicID: "shared-topic"})
-	if err != nil || normal.ID != "sub:both:shared-topic" {
-		t.Fatalf("legacy normal resubscribe = %+v, %v", normal, err)
-	}
-	if _, err := store.SubscribeUserToTopic(ctx, &UserTopicSubscription{UserID: "both", TopicID: "shared-topic"}); !errors.Is(err, Errors.AlreadyExists) {
-		t.Fatalf("repeat legacy normal subscribe = %v", err)
-	}
-	verify(`SELECT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE user_id = 'both'
-	    AND legacy_normal_subscription_id = 'sub:both:shared-topic' AND normal_subscribed_at IS NOT NULL
-	    AND legacy_la_subscription_id = 'la-overlap-id' AND la_subscribed_at = $1)`, legacyLAAt)
-	if err := store.UnsubscribeUserFromTopic(ctx, "normal", "shared-topic"); err != nil {
-		t.Fatal(err)
-	}
-	verify(`SELECT NOT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE user_id = 'normal')`)
-
-	if _, err := store.SubscribeUserToTopic(ctx, &UserTopicSubscription{UserID: "normal", TopicID: "shared-topic"}); err != nil {
-		t.Fatal(err)
-	}
-	start := make(chan struct{})
-	results := make(chan error, 2)
-	go func() {
-		<-start
-		results <- store.UnsubscribeUserFromTopic(ctx, "normal", "shared-topic")
-	}()
-	go func() {
-		<-start
-		_, err := store.SubscribeUserToLATopic(ctx, &LiveActivityUserTopicSubscription{
-			ID: "new-la-id", UserID: "normal", TopicID: "shared-topic", CreatedAt: boundary,
-		})
-		results <- err
-	}()
-	close(start)
-	for range 2 {
-		if err := <-results; err != nil {
-			t.Errorf("concurrent legacy lane change: %v", err)
-		}
-	}
-	verify(`SELECT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE user_id = 'normal'
-	    AND normal_subscribed_at IS NULL AND legacy_normal_subscription_id IS NULL
-	    AND legacy_la_subscription_id = 'new-la-id' AND la_subscribed_at = $1)`, boundary)
 
 	exec(`DELETE FROM topics WHERE tenant_id IS NULL AND id = 'shared-topic'`)
 	verify(`SELECT NOT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE tenant_id IS NULL)

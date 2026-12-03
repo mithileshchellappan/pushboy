@@ -8,21 +8,24 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 )
 
-type SenderWorker[T any, O any] struct {
+type DispatchFunc[T any] func(
+	ctx context.Context,
+	task T,
+) error
+
+type SenderWorker[T any] struct {
 	taskPipeline pipeline.Pipeline[T]
-	dlqPipeline  pipeline.Pipeline[O]
-	dispatch     DispatchFunc[T, O]
+	dispatch     DispatchFunc[T]
 }
 
-func NewSender[T any, O any](taskPipeline pipeline.Pipeline[T], dlqPipeline pipeline.Pipeline[O], dispatchFunc DispatchFunc[T, O]) SenderWorker[T, O] {
-	return SenderWorker[T, O]{
+func NewSender[T any](taskPipeline pipeline.Pipeline[T], dispatchFunc DispatchFunc[T]) SenderWorker[T] {
+	return SenderWorker[T]{
 		taskPipeline: taskPipeline,
-		dlqPipeline:  dlqPipeline,
 		dispatch:     dispatchFunc,
 	}
 }
 
-func (s *SenderWorker[T, O]) Start(ctx context.Context) {
+func (s *SenderWorker[T]) Start(ctx context.Context) {
 	for {
 		delivery, err := s.taskPipeline.Receive(ctx)
 

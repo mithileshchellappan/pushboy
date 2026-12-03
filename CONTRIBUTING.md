@@ -7,7 +7,7 @@ Pushboy is still pre-1.0, so contributions that clarify behavior, harden operati
 ## Ground Rules
 
 - Keep changes narrow and behavior-focused.
-- When replacing an implementation, update or move the existing code. In the same PR, switch its callers, port the behavior tests that still apply, and remove superseded code, interfaces, and configuration. If two implementations must coexist, identify the supported caller for each in the PR and name the condition for retiring any temporary path.
+- Follow the [implementation and test rules](AGENTS.md). If two implementations must coexist, identify the supported caller for each in the PR and name the condition for retiring any temporary path.
 - Do not commit secrets, device tokens, APNS `.p8` files, Firebase service-account JSON, `.env` files, database dumps, or production payloads.
 - Do not include real user data in issues, pull requests, tests, fixtures, screenshots, or logs.
 - Prefer explicit docs when behavior is intentionally limited. For example, the current runtime is Postgres-backed and single-node, with in-process worker queues.
@@ -67,17 +67,15 @@ docker compose down -v
 
 ## Verification
 
-Before opening a pull request, export `PUSHBOY_TEST_DATABASE_URL` with the URL of a disposable PostgreSQL database. The role must be able to create schemas. Both CI suites require the migration and rollback test to pass. Without that URL, the integration test skips locally.
+Set `PUSHBOY_TEST_DATABASE_URL` to a disposable PostgreSQL database whose role can create schemas. `make test` migrates that database and runs the normal and race suites. It requires the named integration tests to pass. Install `jq`, `make`, and [golangci-lint v2.11.4](https://github.com/golangci/golangci-lint/releases/tag/v2.11.4). The deadcode tool uses Go 1.26.11. The server builds with the version in `go.mod`.
 
 ```bash
-go mod tidy -diff
-go test ./...
-go test -race ./...
-go vet ./...
-go build ./cmd/pushboy
+make lint deadcode test
 npx --yes @redocly/cli@2.30.6 lint docs/openapi.yaml
 git diff --check
 ```
+
+Run `make hooks` once in a clone to use the tracked pre-commit hook. It runs the same three Make targets and requires the disposable database. This sets the clone's `core.hooksPath` to `.githooks`.
 
 Add or update focused automated tests for changed behavior. For a reported bug, include a regression test that fails before the fix. Build the Docker image or run a Compose smoke test when deployment files change.
 
@@ -111,7 +109,7 @@ Migration expectations:
 3. Exercise the changed behavior with dummy data. For API changes, start Pushboy against disposable PostgreSQL, call the affected routes over HTTP and pass returned IDs into subsequent calls where the workflow uses them. Check tenant isolation where relevant and rehearse changed migrations against a populated disposable database. For docs-only PRs, check the changed instructions and links. Record the tested commit SHA, what you ran, and the result in the PR.
 4. Read the diff line by line and remove redundancy, unnecessary helpers, and unnecessary comments. If cleanup or a later push changes behavior covered by the live check, rerun the affected paths and update the result and tested SHA.
 5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the final review link and commit SHA in the PR.
-6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit (Go and PostgreSQL, OpenAPI, and Docker and Compose). When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
+6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit (Lint, Deadcode, Go and PostgreSQL, OpenAPI, and Docker and Compose). When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
 
 ## Good First Contributions
 
@@ -120,6 +118,5 @@ Useful starter areas:
 - Tests for config parsing, Live Activity option parsing, scheduled date validation, and pipeline close behavior.
 - `SECURITY.md` follow-up once GitHub private vulnerability reporting is enabled.
 - API response DTOs with stable JSON casing.
-- Native API key auth.
 - Better readiness checks.
 - Metrics for queue depth, provider errors, and dispatch latency.

@@ -18,7 +18,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `
-		INSERT INTO users (id) VALUES ('old-owner'), ('legacy-refreshed');
+		INSERT INTO users (id) VALUES ('old-owner');
 		INSERT INTO live_activity_tokens (id, user_id, platform, token_type, token, created_at, last_seen_at)
 		VALUES ('legacy-token', 'old-owner', 'fcm', 'update', 'shared-fixture', '2026-01-01Z', '2026-01-02Z');
 		INSERT INTO live_activity_token_activities (activity_id, token_id, created_at, last_seen_at)
@@ -64,16 +64,11 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		t.Fatalf("same endpoint registered concurrently: %v, %v", first, second)
 	}
 
-	legacy, err := store.UpsertLiveActivityToken(ctx, &LiveActivityToken{
-		ID: "legacy-retry", UserID: "legacy-refreshed", Platform: model.FCM,
-		TokenType: model.LiveActivityTokenTypeUpdate, Token: "shared-fixture",
-	})
-	if err != nil || legacy.ID != "legacy-token" || legacy.UserID != "legacy-refreshed" {
-		t.Fatalf("legacy upsert did not select the original row: %+v, %v", legacy, err)
-	}
 	var preserved bool
 	if err := db.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM live_activity_tokens WHERE tenant_id = $1 AND token = 'shared-fixture') = 1
+		AND EXISTS (SELECT 1 FROM live_activity_tokens WHERE tenant_id IS NULL AND id = 'legacy-token'
+		    AND user_id = 'old-owner' AND token = 'shared-fixture' AND last_seen_at = '2026-01-02Z')
 		AND EXISTS (SELECT 1 FROM live_activity_token_activities WHERE token_id = 'legacy-token'
 		    AND activity_id = 'legacy-activity' AND created_at = '2026-01-02Z' AND last_seen_at = '2026-01-03Z')
 	`, tenant).Scan(&preserved); err != nil || !preserved {

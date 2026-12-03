@@ -33,9 +33,3 @@ type LASendTask struct {
 	SupportsBroadcastChannels bool
 	ChannelID                 string
 }
-
-type LASendOutcome struct {
-	Task           LASendTask
-	Receipt        DeliveryReceipt
-	ProviderReason string
-}

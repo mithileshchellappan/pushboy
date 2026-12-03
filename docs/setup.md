@@ -29,7 +29,6 @@ Set `PUSHBOY_VERSION=main` in the installer to clear the release image selection
 ```bash
 git clone https://github.com/mithileshchellappan/pushboy.git
 cd pushboy
-mkdir -p keys
 docker compose up --build
 ```
 
@@ -45,7 +44,7 @@ Expected response:
 pong
 ```
 
-Compose creates a local PostgreSQL database. The retained `./keys` mount is for the pre-tenant release. Tenant provider routes use encrypted credentials stored in PostgreSQL.
+Compose creates a local PostgreSQL database. Tenant provider routes use encrypted credentials stored in PostgreSQL.
 
 ## Option 2: Local Go Process
 
@@ -612,34 +611,7 @@ If the state is `ambiguous`, use `DELETE` before provisioning again. For a known
 
 ## Configuration
 
-The main runtime settings are:
-
-| Variable | Purpose |
-| --- | --- |
-| `SERVER_PORT` | HTTP bind address. Default is `:8080`. |
-| `DATABASE_URL` | Postgres connection string. |
-| `WORKER_COUNT` | Number of master workers that fan out jobs into token batches. |
-| `SENDER_COUNT` | Number of sender workers that call APNS/FCM. |
-| `JOB_QUEUE_SIZE` | Pending push-job buffer size. |
-| `TASK_QUEUE_SIZE` | Buffer between push fanout and senders. |
-| `DLQ_QUEUE_SIZE` | Buffer between push senders and outcome persistence. |
-| `BATCH_SIZE` | Number of tokens loaded per Postgres batch. |
-| `OUTCOME_BATCH_SIZE` | Outcomes persisted per database flush. |
-| `OUTCOME_FLUSH_SECONDS` | Maximum seconds between outcome flushes. |
-| `SHUTDOWN_TIMEOUT_SECONDS` | Maximum seconds spent draining in-memory work on shutdown. |
-| `APNS_CLIENT_POOL` | Number of push-lane APNs HTTP/2 client transports. |
-| `APNS_MAX_CONCURRENT` | Push-lane APNs in-flight cap; `0` derives from the pool size. |
-| `LA_WORKER_COUNT` | Number of private Live Activity fanout workers. |
-| `LA_SENDER_COUNT` | Number of private Live Activity senders. |
-| `LA_APNS_CLIENT_POOL` | APNs channel-management and private Live Activity transports per route pool. Defaults to `APNS_CLIENT_POOL`. |
-| `LA_APNS_MAX_CONCURRENT` | APNs Live Activity in-flight cap per route pool. Defaults to `APNS_MAX_CONCURRENT`. |
-| `LA_FCM_CLIENT_POOL` | Private Live Activity FCM transports per route. Defaults to `FCM_CLIENT_POOL`. |
-| `LA_FCM_MAX_CONCURRENT` | Private Live Activity FCM in-flight cap per route. Defaults to `FCM_MAX_CONCURRENT`. |
-| `FCM_CLIENT_POOL` | Number of push-lane FCM HTTP client transports. |
-| `FCM_MAX_CONCURRENT` | Push-lane FCM in-flight cap; `0` derives from the pool size. |
-| `MAX_RETRY_NOTIFICATION` | Provider retries after the initial APNS or FCM attempt. |
-
-See `.env.example` for settings and retained legacy options.
+See the [runtime settings and defaults](../README.md#configuration) and [local environment example](../.env.example). For a bundled Compose deployment, set `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` and `PROVIDER_ENCRYPTION_KEYS` through the host environment or Compose settings. Use a Compose override to pass additional runtime settings into the service.
 
 ### Production throughput profile
 

@@ -112,7 +112,7 @@ func TestTenantServerKeyManagement(t *testing.T) {
 		}
 		return response
 	}
-	issue := func(key, body string) (string, string) {
+	issue := func(key, body string) string {
 		t.Helper()
 		response := request(t, http.MethodPost, keys, key, body, http.StatusCreated)
 		var issued map[string]string
@@ -125,7 +125,7 @@ func TestTenantServerKeyManagement(t *testing.T) {
 			t.Fatal("issuance returned an invalid ID or bearer")
 		}
 		secrets = append(secrets, newKey)
-		return id.String(), newKey
+		return newKey
 	}
 
 	request(t, http.MethodPost, keys, "", read, http.StatusUnauthorized)
@@ -150,9 +150,9 @@ func TestTenantServerKeyManagement(t *testing.T) {
 	withExpiry := func(scopes string, expiry time.Time) string {
 		return fmt.Sprintf(`{"scopes":%s,"expiresAt":%q}`, scopes, expiry.Format(time.RFC3339))
 	}
-	_, manager := issue(oldKey, withExpiry(`["keys:manage","read"]`, expires))
-	_, reader := issue(manager, withExpiry(`["read"]`, expires))
-	_, unboundedReader := issue(oldKey, read)
+	manager := issue(oldKey, withExpiry(`["keys:manage","read"]`, expires))
+	reader := issue(manager, withExpiry(`["read"]`, expires))
+	unboundedReader := issue(oldKey, read)
 	request(t, http.MethodGet, topics, oldKey, "", http.StatusOK)
 	request(t, http.MethodGet, topics, manager, "", http.StatusOK)
 	request(t, http.MethodGet, topics, reader, "", http.StatusOK)

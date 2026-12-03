@@ -209,7 +209,7 @@ func TestTenantUserDeletionSerializesWithIdentification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer block.Rollback()
+	defer func() { _ = block.Rollback() }()
 	var blocker int
 	if err := block.QueryRowContext(ctx, `
 		SELECT pg_backend_pid() FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE

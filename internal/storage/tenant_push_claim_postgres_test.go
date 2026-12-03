@@ -43,7 +43,7 @@ func TestPostgresCompetingPushClaims(t *testing.T) {
 	claim := TenantPushClaim{Source: snapshot, ExpectedOwnershipVersion: targets[0].OwnershipVersion}
 	var registrations [2]TenantPushRegistration
 	var errs [2]error
-	runLAChannelConcurrent(2, func(i int) {
+	runConcurrently(2, func(i int) {
 		registrations[i], errs[i] = store.ClaimPush(ctx, tenant, targets[i].ID, changes[i], claim)
 	})
 	winner, loser := 0, 1

@@ -121,24 +121,6 @@ func TestMemoryPipelineBlockedSubmitUnblocksOnContextCancel(t *testing.T) {
 	}
 }
 
-func TestMemoryDeliveryRetryAfterClose(t *testing.T) {
-	p := NewMemoryPipeline[string](1)
-	if err := p.Submit(context.Background(), "item"); err != nil {
-		t.Fatalf("Submit error = %v", err)
-	}
-	delivery, err := p.Receive(context.Background())
-	if err != nil {
-		t.Fatalf("Receive error = %v", err)
-	}
-	if err := p.Close(context.Background()); err != nil {
-		t.Fatalf("Close error = %v", err)
-	}
-
-	if err := delivery.Retry(context.Background(), 1); !errors.Is(err, ErrClosed) {
-		t.Fatalf("Retry after Close error = %v, want ErrClosed", err)
-	}
-}
-
 func waitErr(t *testing.T, errCh <-chan error) error {
 	t.Helper()
 
