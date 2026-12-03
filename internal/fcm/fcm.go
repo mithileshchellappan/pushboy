@@ -234,6 +234,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		return model.ErrProviderFailed
 	}
 
+	const maxBackoff = 2 * time.Second
 	backoff := 500 * time.Millisecond
 	retriedBearer := false
 	maxRetries := c.maxRetries
@@ -272,7 +273,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 					return ctx.Err()
 				case <-time.After(backoff):
 				}
-				backoff *= 2
+				backoff = min(backoff*2, maxBackoff)
 				retries++
 				continue
 			}
@@ -289,12 +290,17 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		}
 		transientRefusal := providerhttp.IsTransientRefusal(resp.StatusCode)
 		if retries < maxRetries && transientRefusal {
+			delay := backoff
+			now := time.Now()
+			if retryAt := providerhttp.RetryAfter(resp, now); !retryAt.IsZero() {
+				delay = min(max(0, retryAt.Sub(now)), maxBackoff)
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(backoff):
+			case <-time.After(delay):
 			}
-			backoff *= 2
+			backoff = min(backoff*2, maxBackoff)
 			retries++
 			continue
 		}

@@ -652,3 +652,50 @@ func TestLiveActivityFCMCollapseKey(t *testing.T) {
 		})
 	}
 }
+
+func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retryAfter string
+		minElapsed time.Duration
+		maxElapsed time.Duration
+	}{
+		{"zero Retry-After retries without default backoff", "0", 0, 400 * time.Millisecond},
+		{"huge Retry-After is clamped to max backoff", "3600", 1500 * time.Millisecond, 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			client := &Client{
+				httpClients: []*http.Client{{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					attempts++
+					if attempts == 1 {
+						return &http.Response{
+							StatusCode: http.StatusTooManyRequests,
+							Header:     http.Header{"Retry-After": []string{tc.retryAfter}},
+							Body:       io.NopCloser(strings.NewReader("{}")),
+						}, nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})}},
+				oauthGate: make(chan struct{}, 1),
+				loadToken: func(context.Context) (*oauth2.Token, error) {
+					return &oauth2.Token{AccessToken: "synthetic"}, nil
+				},
+				sem:        make(chan struct{}, 1),
+				projectID:  "project",
+				maxRetries: 1,
+			}
+			start := time.Now()
+			if err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil }); err != nil {
+				t.Fatalf("SendWithAdmission error = %v", err)
+			}
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+			elapsed := time.Since(start)
+			if elapsed < tc.minElapsed || elapsed > tc.maxElapsed {
+				t.Fatalf("elapsed = %v, want between %v and %v", elapsed, tc.minElapsed, tc.maxElapsed)
+			}
+		})
+	}
+}

@@ -68,11 +68,7 @@ func (c *Client) channelManagementRequest(
 		if !errors.As(err, &providerErr) || providerErr.reason != "ExpiredProviderToken" || providerErr.status != http.StatusForbidden {
 			return headers, err
 		}
-		c.jwtMutex.Lock()
-		if c.cachedJWT == jwtToken {
-			c.cachedJWT = ""
-		}
-		c.jwtMutex.Unlock()
+		c.evictJWT(jwtToken)
 		if attempt == 1 {
 			return nil, err
 		}

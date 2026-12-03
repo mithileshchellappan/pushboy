@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -37,8 +38,8 @@ func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string
 		return model.SafeProviderError(err)
 	}
 
-	url := fmt.Sprintf("%s/3/device/%s", c.endpoint, token)
-	return safeAdmittedError(c.sendWithRetryAdmission(ctx, url, payloadBytes, headers, admit, request.Private != nil))
+	endpoint := fmt.Sprintf("%s/3/device/%s", c.endpoint, url.PathEscape(token))
+	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, request.Private != nil))
 }
 
 func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options model.ParsedLiveActivityOptions) ([]byte, map[string]string, error) {

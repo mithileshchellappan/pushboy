@@ -236,6 +236,15 @@ func (c *Client) getJWT() (string, error) {
 	return jwt, nil
 }
 
+func (c *Client) evictJWT(rejected string) {
+	c.jwtMutex.Lock()
+	if c.cachedJWT == rejected {
+		c.cachedJWT = ""
+		c.jwtExpiry = time.Time{}
+	}
+	c.jwtMutex.Unlock()
+}
+
 func (c *Client) generateJWT() (string, error) {
 	token := jwt.New(jwt.SigningMethodES256)
 
@@ -298,10 +307,7 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		aps.Category = payload.Category
 	}
 
-	apnsRequest := ApnsRequest{
-		"aps": aps,
-	}
-
+	apnsRequest := make(ApnsRequest, len(payload.Data)+2)
 	for key, value := range payload.Data {
 		apnsRequest[key] = value
 	}
@@ -309,6 +315,7 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	if payload.ImageURL != "" {
 		apnsRequest["image_url"] = payload.ImageURL
 	}
+	apnsRequest["aps"] = aps
 
 	payloadBytes, err := json.Marshal(apnsRequest)
 	if err != nil {
@@ -367,12 +374,13 @@ func safeAdmittedError(err error) error {
 
 func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, headers map[string]string, admit model.ProviderAdmission, private bool) error {
 	backoff := initialBackoff
+	retriedJWT := false
 	maxRetries := c.maxRetries
 	if private {
 		maxRetries = 0
 	}
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; {
 		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(payloadBytes))
 		if err != nil {
 			return errors.New("invalid APNs request")
@@ -388,7 +396,7 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 		if err := c.acquire(ctx); err != nil {
 			return err
 		}
-		resp, retry, err := c.attempt(req, admit)
+		resp, retry, usedJWT, err := c.attempt(req, admit)
 		c.release()
 		if err != nil {
 			if attempt < maxRetries && retry && ctx.Err() == nil {
@@ -397,10 +405,8 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 					return ctx.Err()
 				case <-time.After(backoff):
 				}
-				backoff *= 2
-				if backoff > maxBackoff {
-					backoff = maxBackoff
-				}
+				backoff = min(backoff*2, maxBackoff)
+				attempt++
 				continue
 			}
 			if ctx.Err() != nil && errors.Is(err, model.ErrProviderFailed) {
@@ -429,22 +435,20 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if attempt < maxRetries {
-				if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
-					if seconds, err := strconv.Atoi(retryAfter); err == nil {
-						backoff = time.Duration(seconds) * time.Second
-					}
+				delay := backoff
+				now := time.Now()
+				if retryAt := providerhttp.RetryAfter(resp, now); !retryAt.IsZero() {
+					delay = min(max(0, retryAt.Sub(now)), maxBackoff)
 				}
 
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(backoff):
+				case <-time.After(delay):
 				}
 
-				backoff *= 2
-				if backoff > maxBackoff {
-					backoff = maxBackoff
-				}
+				backoff = min(backoff*2, maxBackoff)
+				attempt++
 				continue
 			}
 		}
@@ -453,6 +457,14 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 		}
 
 		providerErr := newResponseError(resp.StatusCode, body)
+		if providerErr.status == http.StatusForbidden && providerErr.reason == "ExpiredProviderToken" {
+			c.evictJWT(usedJWT)
+			if !private && !retriedJWT {
+				retriedJWT = true
+				continue
+			}
+			return model.ErrProviderUnavailable
+		}
 		if providerErr.reason != "" || errors.Is(providerErr, model.ErrProviderAuthorization) {
 			return providerErr
 		}
@@ -462,14 +474,15 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 	return fmt.Errorf("max retries exceeded")
 }
 
-func (c *Client) attempt(req *http.Request, admit model.ProviderAdmission) (*http.Response, bool, error) {
+func (c *Client) attempt(req *http.Request, admit model.ProviderAdmission) (*http.Response, bool, string, error) {
 	client := c.httpClients[c.next.Add(1)%uint32(len(c.httpClients))]
 	jwtToken, err := c.getJWT()
 	if err != nil {
-		return nil, false, model.ErrProviderUnavailable
+		return nil, false, "", model.ErrProviderUnavailable
 	}
 	req.Header.Set("Authorization", "Bearer "+jwtToken)
-	return providerhttp.Attempt(client, req, admit)
+	resp, retry, err := providerhttp.Attempt(client, req, admit)
+	return resp, retry, jwtToken, err
 }
 
 // acquire blocks until an in-flight slot frees up. A nil semaphore (tests
