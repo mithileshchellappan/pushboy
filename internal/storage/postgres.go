@@ -293,7 +293,7 @@ func (s *PostgresStore) bulkInsertReceiptsTx(ctx context.Context, tx *sql.Tx, re
 	return nil
 }
 
-const scheduledJobsBatchLimit = 500
+const ScheduledJobsBatchLimit = 500
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
 	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
@@ -305,7 +305,7 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 	) RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload,
 		    status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`
 
-	rows, err := s.db.QueryContext(ctx, query, scheduledJobsBatchLimit)
+	rows, err := s.db.QueryContext(ctx, query, ScheduledJobsBatchLimit)
 
 	if err != nil {
 		return nil, fmt.Errorf("error fetching pending jobs: %w", err)

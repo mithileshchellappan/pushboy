@@ -86,8 +86,8 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 		{delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome("ok-3")}},
 	}
 
-	retry := worker.flushBatch(context.Background(), batch)
-	if len(retry) != 1 || retry[0].delivery.Get().Receipt.JobID != "poison" || retry[0].attempts != 1 {
+	retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.SendOutcome]{batch})
+	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].delivery.Get().Receipt.JobID != "poison" || retry[0][0].attempts != 1 {
 		t.Fatalf("retry after first flush = %+v, want single poison item with attempts=1", retry)
 	}
 	mu.Lock()
@@ -99,11 +99,11 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 	}
 
 	// Exhaust remaining retry attempts; item must be dropped after maxOutcomeFlushAttempts.
-	retry = worker.flushBatch(context.Background(), retry)
-	if len(retry) != 1 || retry[0].attempts != 2 {
+	retry = worker.processChunkQueue(context.Background(), retry)
+	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].attempts != 2 {
 		t.Fatalf("retry after second flush = %+v, want attempts=2", retry)
 	}
-	retry = worker.flushBatch(context.Background(), retry)
+	retry = worker.processChunkQueue(context.Background(), retry)
 	if len(retry) != 0 {
 		t.Fatalf("retry after third flush = %+v, want dropped", retry)
 	}
@@ -166,7 +166,7 @@ func TestPushOutcomeWorkerStartIsolatesPoisonAndDrainsCleanly(t *testing.T) {
 }
 
 func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T) {
-	t.Run("clustered poison front does not starve healthy right half", func(t *testing.T) {
+	t.Run("distributed poison in large batch preserves all healthy receipts across ticks", func(t *testing.T) {
 		applied := 0
 		writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
 			for _, r := range receipts {
@@ -177,11 +177,11 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			applied += len(receipts)
 			return nil
 		})
-		worker := NewPushOutcomeWorker(writer, nil, 64, 10)
-		batch := make([]pendingOutcome[model.SendOutcome], 64)
+		worker := NewPushOutcomeWorker(writer, nil, 1000, 10)
+		batch := make([]pendingOutcome[model.SendOutcome], 1000)
 		for i := range batch {
 			id := "healthy"
-			if i < 16 {
+			if i%50 == 0 {
 				id = "poison"
 			}
 			batch[i] = pendingOutcome[model.SendOutcome]{
@@ -189,12 +189,18 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			}
 		}
 
-		retry := worker.flushBatch(context.Background(), batch)
-		if applied != 48 {
-			t.Fatalf("applied healthy receipts = %d, want 48", applied)
+		queue := [][]pendingOutcome[model.SendOutcome]{batch}
+		for range 20 {
+			if len(queue) == 0 {
+				break
+			}
+			queue = worker.processChunkQueue(context.Background(), queue)
 		}
-		if len(retry) != 16 {
-			t.Fatalf("remaining poison receipts = %d, want 16", len(retry))
+		if len(queue) != 0 {
+			t.Fatalf("unresolved queue chunks remaining = %d, want 0", len(queue))
+		}
+		if applied != 980 {
+			t.Fatalf("applied healthy receipts = %d, want 980", applied)
 		}
 	})
 
@@ -212,12 +218,16 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			}
 		}
 
-		retry := worker.flushBatch(context.Background(), batch)
-		if len(retry) != 64 {
-			t.Fatalf("retry len = %d, want 64", len(retry))
+		retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.SendOutcome]{batch})
+		total := 0
+		for _, chunk := range retry {
+			total += len(chunk)
 		}
-		if calls > 1+maxOutcomeBisectCalls {
-			t.Fatalf("apply calls = %d, want <= %d", calls, 1+maxOutcomeBisectCalls)
+		if total != 64 {
+			t.Fatalf("remaining items = %d, want 64", total)
+		}
+		if calls > maxOutcomeBisectCalls {
+			t.Fatalf("apply calls = %d, want <= %d", calls, maxOutcomeBisectCalls)
 		}
 	})
 }

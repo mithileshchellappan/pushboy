@@ -154,30 +154,21 @@ func main() {
 	}
 	httpShutdownCancel()
 
-	scheduler.Stop()
-	stopLAScheduler()
-	shutdownCtx, cancel := newShutdownPhaseContext(shutdownTimeout)
-	defer cancel()
-	gracefulDone := make(chan struct{})
-
-	go func() {
-		drainChain(shutdownCtx, append([]drainStage{
+	if shutdownWorkers(
+		shutdownTimeout,
+		workerStop,
+		func() {
+			scheduler.Stop()
+			stopLAScheduler()
+		},
+		append([]drainStage{
 			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
 			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
 			{name: "outcome pipeline", pipe: dlqPipeline, workers: &outcomeWg},
-		}, laStages...))
-		if err := store.Close(); err != nil {
-			log.Printf("Error closing database: %v", err)
-		}
-		close(gracefulDone)
-	}()
-
-	select {
-	case <-gracefulDone:
+		}, laStages...),
+		store.Close,
+	) {
 		log.Printf("Gracefully Shutdown all workers.")
-	case <-shutdownCtx.Done():
-		log.Printf("Timed out waiting for outcome worker shutdown: %v", shutdownCtx.Err())
-		workerStop()
 	}
 
 	log.Println("Pushboy exiting. See ya!")

@@ -38,6 +38,17 @@ func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], int
 	}
 }
 
+func (s *Scheduler) stopping(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-s.stopChan:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Scheduler) Start(ctx context.Context) {
 	s.wg.Add(1)
 	go func() {
@@ -48,12 +59,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 		for {
 			select {
 			case <-ticker.C:
-				select {
-				case <-ctx.Done():
+				if s.stopping(ctx) {
 					return
-				case <-s.stopChan:
-					return
-				default:
 				}
 				s.processScheduledJobs(ctx)
 			case <-ctx.Done():
@@ -73,29 +80,42 @@ func (s *Scheduler) Stop() {
 }
 
 func (s *Scheduler) processScheduledJobs(ctx context.Context) {
-	jobs, err := s.store.GetScheduledJobs(ctx)
-	if err != nil {
-		log.Printf("Error starting scheduled jobs: %v", err)
-		return
-	}
-
-	for _, job := range jobs {
-		jobItem := model.JobItem{
-			ID:       job.ID,
-			TenantID: job.TenantID,
-			JobType:  model.JobTypePush,
-			Payload:  job.Payload,
-			TopicID:  job.TopicID,
-			UserID:   job.UserID,
+	for {
+		if s.stopping(ctx) {
+			return
+		}
+		jobs, err := s.store.GetScheduledJobs(ctx)
+		if err != nil {
+			log.Printf("Error starting scheduled jobs: %v", err)
+			return
+		}
+		if len(jobs) == 0 {
+			return
 		}
 
-		if err := s.jobPipeline.Submit(ctx, jobItem); err != nil {
-			statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			updateErr := s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
-			statusCancel()
-			if updateErr != nil {
-				log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobItem.ID, updateErr)
+		submitFailed := false
+		for _, job := range jobs {
+			jobItem := model.JobItem{
+				ID:       job.ID,
+				TenantID: job.TenantID,
+				JobType:  model.JobTypePush,
+				Payload:  job.Payload,
+				TopicID:  job.TopicID,
+				UserID:   job.UserID,
 			}
+
+			if err := s.jobPipeline.Submit(ctx, jobItem); err != nil {
+				submitFailed = true
+				statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				updateErr := s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
+				statusCancel()
+				if updateErr != nil {
+					log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobItem.ID, updateErr)
+				}
+			}
+		}
+		if submitFailed || len(jobs) < storage.ScheduledJobsBatchLimit {
+			return
 		}
 	}
 }

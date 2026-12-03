@@ -20,8 +20,54 @@ type drainStage struct {
 	workers *sync.WaitGroup
 }
 
+const forcedShutdownJoinTimeout = 5 * time.Second
+
 func newShutdownPhaseContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), timeout)
+}
+
+// shutdownWorkers stops upstream producers, drains pipelines upstream-first,
+// and closes the store under a single bounded timeout. If the timeout expires,
+// cancelWorkers unblocks any in-flight producer or worker and waits briefly so
+// detached failure writes can complete before process exit.
+func shutdownWorkers(
+	timeout time.Duration,
+	cancelWorkers func(),
+	stopProducers func(),
+	stages []drainStage,
+	closeStore func() error,
+) bool {
+	shutdownCtx, cancel := newShutdownPhaseContext(timeout)
+	defer cancel()
+	gracefulDone := make(chan struct{})
+
+	go func() {
+		if stopProducers != nil {
+			stopProducers()
+		}
+		drainChain(shutdownCtx, stages)
+		if closeStore != nil {
+			if err := closeStore(); err != nil {
+				log.Printf("Error closing database: %v", err)
+			}
+		}
+		close(gracefulDone)
+	}()
+
+	select {
+	case <-gracefulDone:
+		return true
+	case <-shutdownCtx.Done():
+		log.Printf("Timed out waiting for worker shutdown: %v", shutdownCtx.Err())
+		if cancelWorkers != nil {
+			cancelWorkers()
+		}
+		select {
+		case <-gracefulDone:
+		case <-time.After(forcedShutdownJoinTimeout):
+		}
+		return false
+	}
 }
 
 // drainChain shuts a worker chain down upstream-first: each stage's pipeline

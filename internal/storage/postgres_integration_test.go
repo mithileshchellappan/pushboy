@@ -220,7 +220,7 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 		t.Fatalf("create tenant user: %v", err)
 	}
 
-	totalJobs := scheduledJobsBatchLimit + 2
+	totalJobs := ScheduledJobsBatchLimit + 2
 	past := time.Now().UTC().Add(-time.Minute)
 	if _, err := store.db.ExecContext(ctx, `
 		INSERT INTO publish_jobs (id, tenant_id, user_uid, payload, status, total_count, success_count, failure_count, created_at, scheduled_at)
@@ -234,8 +234,8 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first GetScheduledJobs: %v", err)
 	}
-	if len(first) != scheduledJobsBatchLimit {
-		t.Fatalf("first GetScheduledJobs len = %d, want %d", len(first), scheduledJobsBatchLimit)
+	if len(first) != ScheduledJobsBatchLimit {
+		t.Fatalf("first GetScheduledJobs len = %d, want %d", len(first), ScheduledJobsBatchLimit)
 	}
 
 	second, err := store.GetScheduledJobs(ctx)

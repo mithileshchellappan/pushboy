@@ -71,6 +71,36 @@ func TestProcessScheduledJobsMarksFailedWhenSubmitFails(t *testing.T) {
 	}
 }
 
+func TestProcessScheduledJobsDrainsFullBurstBatches(t *testing.T) {
+	tid := uuid.New()
+	fullBatch := make([]storage.PublishJob, storage.ScheduledJobsBatchLimit)
+	for i := range fullBatch {
+		fullBatch[i] = storage.PublishJob{ID: "batch1", TenantID: tid}
+	}
+	tailBatch := []storage.PublishJob{{ID: "batch2", TenantID: tid}}
+
+	fetches := 0
+	store := &fakeSchedulerStore{
+		onFetch: func() ([]storage.PublishJob, error) {
+			fetches++
+			if fetches == 1 {
+				return fullBatch, nil
+			}
+			return tailBatch, nil
+		},
+	}
+	pipe := &fakeJobPipeline{}
+	s := New(store, pipe, 10)
+	s.processScheduledJobs(context.Background())
+
+	if fetches != 2 {
+		t.Fatalf("fetches = %d, want 2", fetches)
+	}
+	if len(pipe.submitted) != storage.ScheduledJobsBatchLimit+1 {
+		t.Fatalf("submitted = %d, want %d", len(pipe.submitted), storage.ScheduledJobsBatchLimit+1)
+	}
+}
+
 func TestSchedulerStopWaitsForInFlightTick(t *testing.T) {
 	tid := uuid.New()
 	inFetch := make(chan struct{})

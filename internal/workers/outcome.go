@@ -82,7 +82,7 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 	}()
 
 	outcomeBatch := make([]pendingOutcome[O], 0, o.queueSize)
-	retryBatch := make([]pendingOutcome[O], 0, o.queueSize)
+	var retryQueue [][]pendingOutcome[O]
 	ticker := time.NewTicker(time.Duration(o.queueFlushTime) * time.Second)
 	defer ticker.Stop()
 
@@ -93,18 +93,11 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		return ctx, func() {}
 	}
 
-	enqueueRetry := func(failed []pendingOutcome[O]) {
-		if len(failed) == 0 {
+	enqueueRetry := func(chunks [][]pendingOutcome[O]) {
+		if len(chunks) == 0 {
 			return
 		}
-		retryBatch = append(retryBatch, failed...)
-		if len(retryBatch) > o.queueSize {
-			excess := len(retryBatch) - o.queueSize
-			log.Printf("Outcome retry buffer full; dropping %d oldest outcomes", excess)
-			copy(retryBatch, retryBatch[excess:])
-			clear(retryBatch[o.queueSize:])
-			retryBatch = retryBatch[:o.queueSize]
-		}
+		retryQueue = trimRetryQueue(append(retryQueue, chunks...), o.queueSize)
 	}
 
 	flushFresh := func() {
@@ -114,22 +107,20 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		flushCtx, cancel := flushContext()
 		defer cancel()
 
-		failed := o.flushBatch(flushCtx, outcomeBatch)
+		batch := append([]pendingOutcome[O](nil), outcomeBatch...)
 		clear(outcomeBatch)
 		outcomeBatch = outcomeBatch[:0]
-		enqueueRetry(failed)
+		enqueueRetry(o.processChunkQueue(flushCtx, [][]pendingOutcome[O]{batch}))
 	}
 
 	flushRetry := func() {
-		if len(retryBatch) == 0 {
+		if len(retryQueue) == 0 {
 			return
 		}
 		flushCtx, cancel := flushContext()
 		defer cancel()
 
-		failed := o.flushBatch(flushCtx, retryBatch)
-		clear(retryBatch)
-		retryBatch = append(retryBatch[:0], failed...)
+		retryQueue = trimRetryQueue(o.processChunkQueue(flushCtx, retryQueue), o.queueSize)
 	}
 
 	for {
@@ -155,57 +146,70 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 	}
 }
 
-func (o *OutcomeWorker[O]) flushBatch(ctx context.Context, batch []pendingOutcome[O]) []pendingOutcome[O] {
-	if len(batch) == 0 {
-		return nil
-	}
-	if err := o.processPending(ctx, batch); err == nil {
-		return nil
-	} else {
-		log.Printf("Error processing outcome batch (%d items): %v", len(batch), err)
-	}
-
+func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pendingOutcome[O]) [][]pendingOutcome[O] {
 	budget := maxOutcomeBisectCalls
-	failed := o.isolateFailed(ctx, batch, &budget)
-	retry := make([]pendingOutcome[O], 0, len(failed))
+	var remaining [][]pendingOutcome[O]
 	dropped := 0
-	for _, item := range failed {
-		item.attempts++
-		if item.attempts >= maxOutcomeFlushAttempts {
-			dropped++
+
+	for len(queue) > 0 {
+		chunk := queue[0]
+		queue = queue[1:]
+		if len(chunk) == 0 {
 			continue
 		}
-		retry = append(retry, item)
+		if ctx.Err() != nil || budget <= 0 {
+			remaining = append(remaining, chunk)
+			continue
+		}
+		budget--
+		if err := o.processPending(ctx, chunk); err == nil {
+			continue
+		} else {
+			log.Printf("Error processing outcome batch (%d items): %v", len(chunk), err)
+		}
+		if len(chunk) == 1 {
+			item := chunk[0]
+			item.attempts++
+			if item.attempts >= maxOutcomeFlushAttempts {
+				dropped++
+				continue
+			}
+			remaining = append(remaining, []pendingOutcome[O]{item})
+			continue
+		}
+		mid := len(chunk) / 2
+		queue = append(queue, chunk[:mid], chunk[mid:])
 	}
+
 	if dropped > 0 {
 		log.Printf("Dropping %d outcomes after %d failed attempts", dropped, maxOutcomeFlushAttempts)
 	}
-	return retry
+	return remaining
 }
 
-func (o *OutcomeWorker[O]) isolateFailed(ctx context.Context, batch []pendingOutcome[O], budget *int) []pendingOutcome[O] {
-	queue := [][]pendingOutcome[O]{batch}
-	var failed []pendingOutcome[O]
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
-		if len(current) <= 1 || ctx.Err() != nil || *budget <= 0 {
-			failed = append(failed, current...)
+func trimRetryQueue[O any](queue [][]pendingOutcome[O], maxItems int) [][]pendingOutcome[O] {
+	total := 0
+	for _, chunk := range queue {
+		total += len(chunk)
+	}
+	if total <= maxItems {
+		return queue
+	}
+	excess := total - maxItems
+	log.Printf("Outcome retry buffer full; dropping %d oldest outcomes", excess)
+	for excess > 0 && len(queue) > 0 {
+		if len(queue[0]) <= excess {
+			excess -= len(queue[0])
+			clear(queue[0])
+			queue[0] = nil
+			queue = queue[1:]
 			continue
 		}
-		mid := len(current) / 2
-		for _, half := range [][]pendingOutcome[O]{current[:mid], current[mid:]} {
-			if ctx.Err() != nil || *budget <= 0 {
-				failed = append(failed, half...)
-				continue
-			}
-			*budget--
-			if err := o.processPending(ctx, half); err != nil {
-				queue = append(queue, half)
-			}
-		}
+		clear(queue[0][:excess])
+		queue[0] = queue[0][excess:]
+		excess = 0
 	}
-	return failed
+	return queue
 }
 
 func (o *OutcomeWorker[O]) processPending(ctx context.Context, batch []pendingOutcome[O]) error {
