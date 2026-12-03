@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
@@ -373,7 +374,7 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	claimable := status == model.NotificationJobStatusQueued || status == model.NotificationJobStatusInProgress ||
 		status == model.NotificationJobStatusDispatched
 	result, err := tx.ExecContext(ctx, `
-		UPDATE delivery_receipts SET status = 'SENDING', claim_id = $4
+		UPDATE delivery_receipts SET status = 'SENDING', claim_id = $4, claimed_at = COALESCE(claimed_at, clock_timestamp())
 		WHERE tenant_id = $1 AND job_id = $2 AND id = $3
 			AND ((status = 'PENDING' AND $5) OR (status = 'SENDING' AND claim_id = $4))`,
 		tenantID, jobID, receiptID, claimID, claimable)
@@ -409,7 +410,7 @@ func (s *PostgresStore) FinalizeTenantJobDispatch(ctx context.Context, tenantID 
 				THEN 'COMPLETED' ELSE 'DISPATCHED' END,
 			completed_at = CASE WHEN success_count + failure_count + skipped_count + unknown_count = total_count
 				THEN clock_timestamp() END
-		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS')`, tenantID, jobID)
+		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')`, tenantID, jobID)
 	return err
 }
 
@@ -462,4 +463,153 @@ func completeTenantPushJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, 
 		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
 			AND completed_at IS NULL AND success_count + failure_count + skipped_count + unknown_count = total_count`, tenantID, jobID)
 	return err
+}
+
+func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge time.Duration, limit int, excluded ...string) ([]PublishJob, error) {
+	if limit < 1 {
+		return nil, ErrInvalidTenantResource
+	}
+	if minAge < 0 {
+		minAge = 0
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT j.id, COALESCE(j.tenant_topic_id, ''), COALESCE(j.user_uid::text, ''), j.payload, j.status,
+			j.total_count, j.success_count, j.failure_count, j.created_at, j.completed_at, j.scheduled_at,
+			j.tenant_id, j.skipped_count, j.unknown_count
+		FROM publish_jobs j
+		WHERE j.tenant_id IS NOT NULL
+			AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+			AND j.payload IS NOT NULL AND j.payload <> 'null'::jsonb
+			AND COALESCE(j.scheduled_at, j.created_at) <= statement_timestamp() - make_interval(secs => $2)
+			AND j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[]))
+			AND EXISTS (
+				SELECT 1 FROM delivery_receipts r
+				WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
+			)
+		ORDER BY COALESCE(j.scheduled_at, j.created_at) ASC, j.id ASC
+		LIMIT $1`, limit, minAge.Seconds(), pq.Array(excluded))
+	if err != nil {
+		return nil, fmt.Errorf("list recoverable tenant push jobs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var jobs []PublishJob
+	for rows.Next() {
+		job, err := scanPublishJob(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan recoverable tenant push job: %w", err)
+		}
+		jobs = append(jobs, *job)
+	}
+	return jobs, rows.Err()
+}
+
+func (s *PostgresStore) ReconcileTenantPushJobs(ctx context.Context, claimTimeout, minSettleAge time.Duration, limit int) error {
+	if limit < 1 || claimTimeout <= 0 {
+		return ErrInvalidTenantResource
+	}
+	if minSettleAge < 0 {
+		minSettleAge = 0
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT tenant_id, job_id
+		FROM delivery_receipts
+		WHERE job_id IS NOT NULL AND tenant_id IS NOT NULL
+			AND status = 'SENDING' AND claimed_at <= statement_timestamp() - make_interval(secs => $2)
+		ORDER BY tenant_id, job_id
+		LIMIT $1`, limit, claimTimeout.Seconds())
+	if err != nil {
+		return fmt.Errorf("list expired tenant push claims: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type jobKey struct {
+		tenantID uuid.UUID
+		id       string
+	}
+	var expiredJobs []jobKey
+	for rows.Next() {
+		var key jobKey
+		if err := rows.Scan(&key.tenantID, &key.id); err != nil {
+			return fmt.Errorf("scan expired tenant push claim job: %w", err)
+		}
+		expiredJobs = append(expiredJobs, key)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, key := range expiredJobs {
+		if err := s.expireTenantPushJobClaims(ctx, key.tenantID, key.id, claimTimeout); err != nil {
+			return err
+		}
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		WITH settled AS (
+			SELECT tenant_id, id
+			FROM publish_jobs
+			WHERE tenant_id IS NOT NULL
+				AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+				AND completed_at IS NULL
+				AND success_count + failure_count + skipped_count + unknown_count = total_count
+				AND COALESCE(scheduled_at, created_at) <= statement_timestamp() - make_interval(secs => $2)
+			ORDER BY COALESCE(scheduled_at, created_at) ASC, id ASC
+			LIMIT $1
+			FOR NO KEY UPDATE SKIP LOCKED
+		)
+		UPDATE publish_jobs j
+		SET status = 'COMPLETED', completed_at = clock_timestamp()
+		FROM settled s
+		WHERE j.tenant_id = s.tenant_id AND j.id = s.id`, limit, minSettleAge.Seconds()); err != nil {
+		return fmt.Errorf("settle orphaned tenant push jobs: %w", err)
+	}
+	return nil
+}
+
+func (s *PostgresStore) expireTenantPushJobClaims(ctx context.Context, tenantID uuid.UUID, jobID string, claimTimeout time.Duration) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var locked string
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM publish_jobs
+		WHERE tenant_id = $1 AND id = $2
+			AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
+		FOR NO KEY UPDATE SKIP LOCKED`, tenantID, jobID).Scan(&locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock tenant push job for claim expiration: %w", err)
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		UPDATE delivery_receipts
+		SET status = 'UNKNOWN', status_reason = $3, dispatched_at = clock_timestamp()
+		WHERE tenant_id = $1 AND job_id = $2
+			AND status = 'SENDING' AND claimed_at <= statement_timestamp() - make_interval(secs => $4)`,
+		tenantID, jobID, model.TenantPushReasonDeliveryUnknown, claimTimeout.Seconds())
+	if err != nil {
+		return fmt.Errorf("expire tenant push claims: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE publish_jobs SET unknown_count = unknown_count + $3
+		WHERE tenant_id = $1 AND id = $2`, tenantID, jobID, count); err != nil {
+		return fmt.Errorf("count expired tenant push claims: %w", err)
+	}
+	if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

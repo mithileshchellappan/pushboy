@@ -179,10 +179,179 @@ func TestSchedulerClampsIntervalAndExitsOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestProcessScheduledJobsSkipsFailWhenStopping(t *testing.T) {
+	tid := uuid.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &fakeSchedulerStore{
+		jobs: []storage.PublishJob{{ID: "stopping-job", TenantID: tid}},
+	}
+	pipe := &fakeJobPipeline{
+		onSubmit:  cancel,
+		submitErr: context.Canceled,
+	}
+	s := New(store, pipe, 10)
+	s.processScheduledJobs(ctx)
+
+	if len(store.statusUpdates) != 0 {
+		t.Fatalf("status updates = %#v, want none when stopping so crash recovery can pick it up", store.statusUpdates)
+	}
+}
+
+func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
+	tid := uuid.New()
+	payload := &model.NotificationPayload{Title: "recovered"}
+	var gotExcluded [][]string
+	var gotMinAges []time.Duration
+	reconcileCalls := 0
+
+	store := &fakeSchedulerStore{
+		onReconcile: func(claimTimeout, minSettleAge time.Duration, limit int) error {
+			reconcileCalls++
+			if claimTimeout != minPushClaimTimeout {
+				t.Errorf("claimTimeout = %v, want %v", claimTimeout, minPushClaimTimeout)
+			}
+			return nil
+		},
+		onRecover: func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error) {
+			gotMinAges = append(gotMinAges, minAge)
+			copied := append([]string(nil), excluded...)
+			gotExcluded = append(gotExcluded, copied)
+			for _, id := range excluded {
+				if id == "orphan-1" {
+					return nil, nil
+				}
+			}
+			return []storage.PublishJob{{ID: "orphan-1", TenantID: tid, UserID: "u1", Payload: payload}}, nil
+		},
+	}
+	pipe := &fakeJobPipeline{}
+	s := New(store, pipe, 10)
+
+	s.reconcileTenantPushJobs(context.Background(), 0)
+	s.recoverTenantPushJobs(context.Background(), 0)
+
+	if reconcileCalls != 1 {
+		t.Fatalf("reconcileCalls = %d, want 1", reconcileCalls)
+	}
+	if len(pipe.submitted) != 1 || pipe.submitted[0].ID != "orphan-1" {
+		t.Fatalf("submitted = %#v, want orphan-1", pipe.submitted)
+	}
+
+	// Simulate master starting fanout and queueing a task; second recovery pass must exclude orphan-1.
+	s.FanoutStarted("orphan-1")
+	s.TaskQueued("orphan-1")
+	s.FanoutComplete("orphan-1")
+
+	s.recoverTenantPushJobs(context.Background(), pushRecoveryMinAge)
+	if len(pipe.submitted) != 1 {
+		t.Fatalf("submitted = %d, want 1 while task still in flight", len(pipe.submitted))
+	}
+	if len(gotExcluded) != 2 || len(gotExcluded[1]) != 1 || gotExcluded[1][0] != "orphan-1" {
+		t.Fatalf("excluded calls = %#v, want orphan-1 excluded on second pass", gotExcluded)
+	}
+	if gotMinAges[0] != 0 || gotMinAges[1] != pushRecoveryMinAge {
+		t.Fatalf("minAges = %v, want [0 %v]", gotMinAges, pushRecoveryMinAge)
+	}
+
+	// Complete the task and expire cooldown; orphan-1 is no longer excluded.
+	s.TaskComplete("orphan-1")
+	s.mu.Lock()
+	s.tracked["orphan-1"].cooldownUntil = time.Now().Add(-time.Second)
+	s.mu.Unlock()
+
+	if excluded := s.excludedJobIDs(); len(excluded) != 0 {
+		t.Fatalf("excluded after cooldown = %v, want empty", excluded)
+	}
+
+	// Submit failure during recovery must NOT fail the job in storage.
+	failPipe := &fakeJobPipeline{submitErr: errors.New("queue full")}
+	s2 := New(store, failPipe, 10)
+	s2.recoverTenantPushJobs(context.Background(), 0)
+	if len(store.statusUpdates) != 0 {
+		t.Fatalf("status updates = %#v, want none when recovery submit fails", store.statusUpdates)
+	}
+}
+
+func TestClaimTimeoutForOutcomeFlush(t *testing.T) {
+	if got := ClaimTimeoutForOutcomeFlush(0); got != 5*time.Minute {
+		t.Fatalf("ClaimTimeoutForOutcomeFlush(0) = %v, want 5m", got)
+	}
+	if got := ClaimTimeoutForOutcomeFlush(10); got != 5*time.Minute+30*time.Second {
+		t.Fatalf("ClaimTimeoutForOutcomeFlush(10) = %v, want 5m30s", got)
+	}
+	if got := ClaimTimeoutForOutcomeFlush(600); got != 35*time.Minute {
+		t.Fatalf("ClaimTimeoutForOutcomeFlush(600) = %v, want 35m", got)
+	}
+}
+
+func TestWrapJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
+	tid := uuid.New()
+	var seenExcluded [][]string
+	store := &fakeSchedulerStore{
+		onRecover: func(_ time.Duration, _ int, excluded ...string) ([]storage.PublishJob, error) {
+			seenExcluded = append(seenExcluded, append([]string(nil), excluded...))
+			for _, id := range excluded {
+				if id == "imm-1" {
+					return nil, nil
+				}
+			}
+			return []storage.PublishJob{{ID: "imm-1", TenantID: tid}}, nil
+		},
+	}
+	backing := pipeline.NewMemoryPipeline[model.JobItem](1)
+	s := New(store, backing, 10)
+	wrapped := s.WrapJobPipeline(backing)
+
+	// Submit an immediate job that sits buffered waiting for a master worker.
+	if err := wrapped.Submit(context.Background(), model.JobItem{ID: "imm-1", TenantID: tid}); err != nil {
+		t.Fatalf("wrapped Submit error: %v", err)
+	}
+	// A periodic recovery sweep must see imm-1 in excluded and NOT enqueue a duplicate copy.
+	s.recoverTenantPushJobs(context.Background(), pushRecoveryMinAge)
+	if len(seenExcluded) != 1 || len(seenExcluded[0]) != 1 || seenExcluded[0][0] != "imm-1" {
+		t.Fatalf("excluded = %#v, want [[imm-1]]", seenExcluded)
+	}
+
+	// Failed submission (queue full) must release the reservation immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := wrapped.Submit(ctx, model.JobItem{ID: "imm-failed", TenantID: tid}); err == nil {
+		t.Fatal("expected Submit to fail on full queue")
+	}
+	for _, id := range s.excludedJobIDs() {
+		if id == "imm-failed" {
+			t.Fatal("failed Submit left imm-failed tracked")
+		}
+	}
+}
+
+func TestRecoverTenantPushJobsRespectsSubmitTimeout(t *testing.T) {
+	tid := uuid.New()
+	fullPipe := pipeline.NewMemoryPipeline[model.JobItem](0)
+	store := &fakeSchedulerStore{
+		onRecover: func(_ time.Duration, _ int, _ ...string) ([]storage.PublishJob, error) {
+			return []storage.PublishJob{{ID: "backlog-1", TenantID: tid}}, nil
+		},
+	}
+	s := New(store, fullPipe, 10)
+	s.submitTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	s.recoverTenantPushJobs(context.Background(), 0)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("recoverTenantPushJobs blocked %v on full queue, want bounded timeout", elapsed)
+	}
+	if excluded := s.excludedJobIDs(); len(excluded) != 0 {
+		t.Fatalf("timed-out recovery left job tracked: %v", excluded)
+	}
+}
+
 type fakeSchedulerStore struct {
 	jobs            []storage.PublishJob
 	getScheduledErr error
 	onFetch         func() ([]storage.PublishJob, error)
+	onRecover       func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
+	onReconcile     func(claimTimeout, minSettleAge time.Duration, limit int) error
 	statusUpdates   []statusUpdate
 	updateStatusErr error
 }
@@ -198,6 +367,20 @@ func (f *fakeSchedulerStore) GetScheduledJobs(ctx context.Context) ([]storage.Pu
 		return f.onFetch()
 	}
 	return f.jobs, f.getScheduledErr
+}
+
+func (f *fakeSchedulerStore) GetRecoverableTenantPushJobs(_ context.Context, minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error) {
+	if f.onRecover != nil {
+		return f.onRecover(minAge, limit, excluded...)
+	}
+	return nil, nil
+}
+
+func (f *fakeSchedulerStore) ReconcileTenantPushJobs(_ context.Context, claimTimeout, minSettleAge time.Duration, limit int) error {
+	if f.onReconcile != nil {
+		return f.onReconcile(claimTimeout, minSettleAge, limit)
+	}
+	return nil
 }
 
 func (f *fakeSchedulerStore) FailTenantJobDispatch(_ context.Context, tenant uuid.UUID, id string) error {
