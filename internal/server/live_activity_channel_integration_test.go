@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/config"
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
+	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/service"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
@@ -77,12 +79,14 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	const appB = "com.example.RaceB"
 	a, b := bootstrap("Channel A", appA), bootstrap("Channel B", appB)
 
-	var calls atomic.Int32
+	var calls, createsA atomic.Int32
 	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/1/apps/"+appA+"/channels":
-			w.Header().Set("apns-channel-id", "channel-a")
+			if createsA.Add(1) == 1 {
+				w.Header().Set("apns-channel-id", "channel-a")
+			}
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPost && r.URL.Path == "/1/apps/"+appB+"/channels":
 			w.Header().Set("apns-channel-id", "channel-b")
@@ -116,7 +120,8 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		var got storage.TenantLAChannel
 		if err := json.Unmarshal([]byte(raw), &got); err != nil || got.ActivityID != activityID ||
 			got.TopicID != "race" || got.ProviderConfigID != route || got.ProvisioningID == uuid.Nil ||
-			got.State != state || got.ChannelID != channelID || got.CreatedAt.IsZero() {
+			got.State != state || got.ChannelID != channelID || got.CreatedAt.IsZero() ||
+			(state != storage.TenantLAChannelActive && strings.Contains(raw, `"channelId"`)) {
 			t.Fatalf("channel response = %s, err = %v", raw, err)
 		}
 		return got
@@ -142,27 +147,55 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	assertChannel(request(http.MethodPut, path, b.key, body(b.route, true), http.StatusCreated),
 		activity, "channel-b", b.route, storage.TenantLAChannelActive)
 
-	pending, _, err := store.ReserveTenantLAChannel(ctx, a.id, storage.TenantLAChannel{
-		ActivityID: "uncertain", TopicID: "race", ProviderConfigID: a.route,
-	}, 1)
-	if err != nil {
-		t.Fatal(err)
+	const uncertainActivity = "uncertain"
+	ambiguousPath := pathPrefix + uncertainActivity
+	uncertain := assertChannel(request(http.MethodPut, ambiguousPath, a.key, body(a.route, true), http.StatusAccepted),
+		uncertainActivity, "", a.route, storage.TenantLAChannelAmbiguous)
+	assertChannel(request(http.MethodGet, ambiguousPath, a.key, "", http.StatusOK),
+		uncertainActivity, "", a.route, storage.TenantLAChannelAmbiguous)
+	replay = assertChannel(request(http.MethodPut, ambiguousPath, a.key, body(a.route, true), http.StatusAccepted),
+		uncertainActivity, "", a.route, storage.TenantLAChannelAmbiguous)
+	if replay.ProvisioningID != uncertain.ProvisioningID || !replay.CreatedAt.Equal(uncertain.CreatedAt) || createsA.Load() != 2 {
+		t.Fatalf("ambiguous replay changed metadata or contacted APNs: first=%+v replay=%+v creates=%d", uncertain, replay, createsA.Load())
 	}
+	privateStart := storage.PrivateLADispatchRequest{
+		TenantID: a.id, TopicID: "race", OperationID: uuid.New(), ActivityID: uncertainActivity,
+		ActivityType: "Race", Action: model.LiveActivityActionStart, Payload: []byte(`{"lap":1}`),
+	}
+	if _, _, err := store.CreatePrivateLADispatch(ctx, privateStart); !errors.Is(err, storage.Errors.Conflict) {
+		t.Fatalf("private start while reserved = %v, want conflict", err)
+	}
+	request(http.MethodDelete, ambiguousPath, b.key, "", http.StatusNotFound)
+	request(http.MethodDelete, ambiguousPath, a.key, "", http.StatusNoContent)
+	request(http.MethodGet, ambiguousPath, a.key, "", http.StatusNotFound)
+	if _, _, err := store.CreatePrivateLADispatch(ctx, privateStart); err != nil {
+		t.Fatalf("private start after explicit recovery: %v", err)
+	}
+	request(http.MethodPut, ambiguousPath, a.key, body(a.route, true), http.StatusConflict)
+
+	pending, reserved, err := store.ReserveTenantLAChannel(ctx, a.id, storage.TenantLAChannel{
+		ActivityID: "known", TopicID: "race", ProviderConfigID: a.route,
+	}, 1)
+	if err != nil || !reserved {
+		t.Fatalf("reserve channel: reserved = %t, err = %v", reserved, err)
+	}
+	knownPath := pathPrefix + pending.ActivityID
+	assertChannel(request(http.MethodPut, knownPath, a.key, body(a.route, true), http.StatusAccepted),
+		pending.ActivityID, "", a.route, storage.TenantLAChannelProvisioning)
 	if _, err := store.RecordTenantLAChannel(ctx, a.id, pending, "unconfirmed-channel", storage.TenantLAChannelAmbiguous); err != nil {
 		t.Fatal(err)
 	}
-	ambiguousPath := pathPrefix + pending.ActivityID
-	assertChannel(request(http.MethodGet, ambiguousPath, a.key, "", http.StatusOK),
+	assertChannel(request(http.MethodGet, knownPath, a.key, "", http.StatusOK),
 		pending.ActivityID, "", a.route, storage.TenantLAChannelAmbiguous)
-	assertChannel(request(http.MethodPut, ambiguousPath, a.key, body(a.route, true), http.StatusOK),
+	assertChannel(request(http.MethodPut, knownPath, a.key, body(a.route, true), http.StatusAccepted),
 		pending.ActivityID, "", a.route, storage.TenantLAChannelAmbiguous)
-	request(http.MethodDelete, ambiguousPath, a.key, "", http.StatusConflict)
+
 	request(http.MethodDelete, path, b.key, "", http.StatusNoContent)
 	request(http.MethodGet, path, b.key, "", http.StatusNotFound)
 	assertChannel(request(http.MethodGet, path, a.key, "", http.StatusOK),
 		activity, "channel-a", a.route, storage.TenantLAChannelActive)
-	if got := calls.Load(); got != 3 {
-		t.Fatalf("APNs calls = %d, want two provisions and one deletion", got)
+	if got := calls.Load(); got != 4 {
+		t.Fatalf("APNs calls = %d, want three provisions and one deletion", got)
 	}
 }
 

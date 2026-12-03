@@ -1,5 +1,7 @@
 # Live Activity Broadcast Channels
 
+The examples below describe the pre-tenant release. For the current tenant-scoped management API, see [Public Live Activity channel recovery](setup.md#public-live-activity-channel-recovery).
+
 Pushboy supports APNs broadcast channels as an additional Live Activity
 delivery cohort. It does not replace the existing per-activity APNs and FCM
 token path.

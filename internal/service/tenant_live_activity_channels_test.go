@@ -118,7 +118,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	}
 	calls := make(chan providerCall, 32)
 	var expired atomic.Bool
-	var retryRequests, absentResponses, confirmedDeletes atomic.Int32
+	var retryRequests, knownDeletes, absentResponses, confirmedDeletes atomic.Int32
 	jwtHeaders := make(chan string, 2)
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, _, err := jwt.NewParser().ParseUnverified(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), jwt.MapClaims{})
@@ -160,8 +160,15 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 				w.WriteHeader(http.StatusCreated)
 			}
 		case r.URL.Path == "/1/apps/com.example.Known/channels":
-			w.Header().Set("apns-channel-id", "known-provider-channel")
-			w.WriteHeader(http.StatusCreated)
+			if r.Method == http.MethodPost {
+				w.Header().Set("apns-channel-id", "known-provider-channel")
+				w.WriteHeader(http.StatusCreated)
+			} else if knownDeletes.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"reason":"BadChannelId"}`))
+			} else {
+				w.WriteHeader(http.StatusNoContent)
+			}
 		case r.Method == http.MethodDelete && r.URL.Path == "/1/apps/com.example.Feature/channels":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"reason":"FeatureNotEnabled"}`))
@@ -325,6 +332,55 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	get(tenantA, lostRequest.ActivityID)
 	_, err = channels.Get(ctx, tenantB, lostRequest.ActivityID)
 	checkError(err, storage.Errors.NotFound)
+	disabled := false
+	if _, err := providers.Update(ctx, tenantA, lostRoute.ID, lostRoute.CredentialVersion, &disabled, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkError(channels.Delete(ctx, tenantA, lostRequest.ActivityID), nil)
+	_, err = channels.Get(ctx, tenantA, lostRequest.ActivityID)
+	checkError(err, storage.Errors.NotFound)
+
+	staleRequest := request("stale-provisioning", "race", featureRoute)
+	pending, reserved, err := store.ReserveTenantLAChannel(ctx, tenantA, staleRequest, featureRoute.CredentialVersion)
+	if err != nil || !reserved {
+		t.Fatalf("reserve channel: reserved = %t, err = %v", reserved, err)
+	}
+	if got := provision(tenantA, staleRequest, storage.TenantLAChannelProvisioning, false); got != pending {
+		t.Fatalf("in-flight provision changed generation: %+v", got)
+	}
+	checkError(channels.Delete(ctx, tenantA, staleRequest.ActivityID), storage.Errors.Conflict)
+	makeStale := func(ch storage.TenantLAChannel) storage.TenantLAChannel {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE live_activity_channels SET created_at = now() - interval '1 hour' WHERE tenant_id = $1 AND provisioning_id = $2`,
+			tenantA, ch.ProvisioningID); err != nil {
+			t.Fatal(err)
+		}
+		return get(tenantA, ch.ActivityID)
+	}
+	stale := makeStale(pending)
+	if got := provision(tenantA, staleRequest, storage.TenantLAChannelProvisioning, false); got != stale {
+		t.Fatalf("stale provision changed without DELETE: %+v", got)
+	}
+	checkError(channels.Delete(ctx, tenantA, staleRequest.ActivityID), nil)
+	_, err = channels.Get(ctx, tenantA, staleRequest.ActivityID)
+	checkError(err, storage.Errors.NotFound)
+	recovered, reserved, err := store.ReserveTenantLAChannel(ctx, tenantA, staleRequest, featureRoute.CredentialVersion)
+	if err != nil || !reserved || recovered.ProvisioningID == pending.ProvisioningID {
+		t.Fatalf("reserve replacement = %+v, reserved = %t, err = %v", recovered, reserved, err)
+	}
+	_, err = store.RecordTenantLAChannel(ctx, tenantA, pending, "late-provider-channel", storage.TenantLAChannelActive)
+	checkError(err, storage.Errors.NotFound)
+	if got := get(tenantA, staleRequest.ActivityID); got != recovered {
+		t.Fatalf("late provider completion changed the replacement: %+v", got)
+	}
+	recovered = makeStale(recovered)
+	checkError(store.RetireUnresolvedTenantLAChannel(ctx, tenantA, stale, time.Minute), storage.Errors.Conflict)
+	active, err := store.RecordTenantLAChannel(ctx, tenantA, recovered, "replacement-channel", storage.TenantLAChannelActive)
+	checkError(err, nil)
+	checkError(store.RetireUnresolvedTenantLAChannel(ctx, tenantA, recovered, time.Minute), storage.Errors.Conflict)
+	if got := get(tenantA, staleRequest.ActivityID); got != active {
+		t.Fatalf("retirement changed the active replacement: %+v", got)
+	}
 
 	retryRequest := request("safe-provider-retry", "race", retryRoute)
 	for range 2 {
@@ -361,6 +417,22 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 		t.Fatalf("known provider channel ID was lost: %+v", persisted)
 	}
 	provision(tenantA, knownRequest, storage.TenantLAChannelAmbiguous, false)
+	checkError(channels.Delete(ctx, tenantB, knownRequest.ActivityID), storage.Errors.NotFound)
+	knownDelete := providerCall{method: http.MethodDelete, path: "/1/apps/com.example.Known/channels", kid: "CCCC000003", channel: "known-provider-channel"}
+	err = channels.Delete(ctx, tenantA, knownRequest.ActivityID)
+	checkError(err, ErrLAChannelProviderFailed)
+	if err.Error() != ErrLAChannelProviderFailed.Error() {
+		t.Fatalf("delete exposed the provider rejection: %v", err)
+	}
+	expectProvider(knownDelete)
+	if got := get(tenantA, knownRequest.ActivityID); got.State != storage.TenantLAChannelDeleting ||
+		got.ProvisioningID != persisted.ProvisioningID || got.ChannelID != persisted.ChannelID {
+		t.Fatalf("provider rejection exposed or lost the ambiguous channel: %+v", got)
+	}
+	checkError(channels.Delete(ctx, tenantA, knownRequest.ActivityID), nil)
+	expectProvider(knownDelete)
+	_, err = channels.Get(ctx, tenantA, knownRequest.ActivityID)
+	checkError(err, storage.Errors.NotFound)
 
 	featureRequest := request("feature-disabled", "race", featureRoute)
 	provision(tenantA, featureRequest, storage.TenantLAChannelActive, true)
@@ -368,6 +440,20 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	checkError(channels.Delete(ctx, tenantA, featureRequest.ActivityID), nil)
 	expectProvider(providerCall{method: http.MethodDelete, path: "/1/apps/com.example.Feature/channels", kid: "CCCC000003", channel: "shared-provider-channel"})
 	_, err = channels.Get(ctx, tenantA, featureRequest.ActivityID)
+	checkError(err, storage.Errors.NotFound)
+
+	lateDeleteRequest := request("late-confirmed-delete", "race", featureRoute)
+	channel := provision(tenantA, lateDeleteRequest, storage.TenantLAChannelActive, true)
+	expectProvider(providerCall{method: http.MethodPost, path: "/1/apps/com.example.Feature/channels", kid: "CCCC000003"})
+	firstAttempt, err := store.BeginTenantLAChannelDeletion(ctx, tenantA, channel, featureRoute.CredentialVersion)
+	checkError(err, nil)
+	secondAttempt, err := store.BeginTenantLAChannelDeletion(ctx, tenantA, firstAttempt, featureRoute.CredentialVersion)
+	checkError(err, nil)
+	if secondAttempt.DeletionAttempt <= firstAttempt.DeletionAttempt {
+		t.Fatal("the second deletion attempt did not advance")
+	}
+	checkError(store.RemoveTenantLAChannel(ctx, tenantA, firstAttempt), nil)
+	_, err = channels.Get(ctx, tenantA, lateDeleteRequest.ActivityID)
 	checkError(err, storage.Errors.NotFound)
 
 	refA := model.ProviderRef{TenantID: tenantA, RouteID: routeA.ID}
@@ -402,7 +488,6 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 		t.Fatalf("authorization failure affected another tenant: %v", err)
 	}
 	checkError(channels.Delete(ctx, tenantA, activity), storage.ErrProviderRouteUnavailable)
-	disabled := false
 	if _, err := providers.Update(ctx, tenantA, routeA.ID, 1, &disabled, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -455,9 +540,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 	if _, err := store.BeginTenantLAChannelDeletion(ctx, tenantB, replacement, 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RemoveTenantLAChannel(ctx, tenantB, firstDeletion); err != nil {
-		t.Fatal(err)
-	}
+	checkError(store.RemoveTenantLAChannel(ctx, tenantB, firstDeletion), nil)
 	assertDeleting(tenantB, routeB)
 	checkError(channels.Delete(ctx, tenantB, activity), nil)
 	expectProvider(bDelete)

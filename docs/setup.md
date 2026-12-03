@@ -604,6 +604,12 @@ A definite failure counts immediately if the next permitted retry falls at or af
 
 Account changes stop private delivery to the activity under the previous ownership version, including when the same account returns later. The client handles local dismissal and cleanup on logout. Public APNs channels use their own routes and are for public event data.
 
+## Public Live Activity channel recovery
+
+On `/v1/live-activity/channels/{activityID}`, the tenant key needs `providers:manage` for `PUT` and `DELETE`, and `read` for `GET`. Repeating `PUT` for the same mapping returns its state without sending another create request to APNs. A new active mapping returns 201, an existing active mapping returns 200, and an unfinished or uncertain creation returns 202. Only an active mapping exposes `channelId`.
+
+If the state is `ambiguous`, use `DELETE` before provisioning again. For a known channel ID, Pushboy contacts the recorded APNs route. If deletion is interrupted, the mapping stays hidden in `deleting` and the operator can retry. If Pushboy never recorded a channel ID, deletion releases the local mapping and Apple may still have the channel. A crashed `provisioning` reservation can be removed after its 36-second creation and finalization window. During that window, `DELETE` returns 409. After a successful deletion, a new `PUT` can reuse the activity ID.
+
 ## Configuration
 
 The main runtime settings are:
