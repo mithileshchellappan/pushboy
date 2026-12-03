@@ -421,9 +421,8 @@ var errBearerRejected = errors.New("FCM bearer rejected")
 
 type unregisteredTokenError struct{}
 
-func (unregisteredTokenError) Error() string          { return "registration-token-not-registered" }
-func (unregisteredTokenError) ProviderReason() string { return "registration-token-not-registered" }
-func (unregisteredTokenError) Is(target error) bool   { return target == model.ErrProviderInvalidToken }
+func (unregisteredTokenError) Error() string        { return "registration-token-not-registered" }
+func (unregisteredTokenError) Is(target error) bool { return target == model.ErrProviderInvalidToken }
 
 func parseFCMError(body []byte, status int) error {
 	var response struct {
