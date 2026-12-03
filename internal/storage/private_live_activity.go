@@ -316,19 +316,25 @@ func startPrivateLAJob(ctx context.Context, tx *sql.Tx, req PrivateLADispatchReq
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = now(), updated_at = now()
+		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = statement_timestamp(), updated_at = statement_timestamp()
 		WHERE tenant_id = $1 AND activity_type = $2 AND status = 'ACTIVE'
 		    AND ending_at IS NULL AND closed_at IS NULL
+		    AND expires_at <= statement_timestamp()
 		    AND (user_uid = $3 OR tenant_topic_id = $4)`, req.TenantID, req.ActivityType, userUID, nullableString(req.TopicID)); err != nil {
 		return nil, err
 	}
-	return scanPrivateLAJob(tx.QueryRowContext(ctx, `
+	job, err := scanPrivateLAJob(tx.QueryRowContext(ctx, `
 		INSERT INTO live_activity_jobs AS j
 		    (id, tenant_id, activity_id, activity_type, user_uid, tenant_topic_id, status, latest_payload,
 		     options, created_at, updated_at, expires_at, delivery_class, private_dispatch_version)
 		VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, now(), now(), $9, 'private', 1)
+		ON CONFLICT DO NOTHING
 		RETURNING `+privateLAJobColumns, uuid.NewString(), req.TenantID, req.ActivityID, req.ActivityType, userUID,
 		nullableString(req.TopicID), req.Payload, nullableJSONRawMessage(req.Options), expiry))
+	if errors.Is(err, Errors.NotFound) {
+		return nil, Errors.Conflict
+	}
+	return job, err
 }
 
 func advancePrivateLAJob(ctx context.Context, tx *sql.Tx, req PrivateLADispatchRequest) (*LiveActivityJob, error) {

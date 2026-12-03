@@ -1402,7 +1402,9 @@ paths:
       description: |
         Requires send scope. Set exactly one account or topic. Each selected
         installation needs opt-in for the activity type and a usable start
-        transport. An empty start returns a FAILED activity and dispatch.
+        transport. A distinct start returns HTTP 409 while an unexpired activity of
+        the same type is active for the same tenant and target and has no accepted end.
+        An accepted start with no eligible installation returns a FAILED activity and dispatch.
       security:
         - TenantKey: []
       requestBody:

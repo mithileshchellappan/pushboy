@@ -584,6 +584,8 @@ The response returns `registrationId` and `bindingVersion`. The first binding us
 
 An accepted start returns HTTP 202. If it finds no eligible installation, both the activity and the dispatch have status `FAILED`. Replaying the same start returns the same dispatch. Use a new logical activity ID for a new run.
 
+A distinct start for the same tenant, user or topic, and activity type returns HTTP 409 while the existing activity is active, unexpired, and has no accepted end. After Pushboy accepts an explicit end, you can start a new activity of that type with a new logical activity ID.
+
 Send changes with `POST /v1/live-activity/activities/{activityID}/update` and an object `payload`. Each update uses the bindings eligible at submission time. If no binding is ready and at least one current start is awaiting its update token, Pushboy returns HTTP 409. Retry the same update and key after a binding is ready. An activity with no remaining eligible starts or bindings completes an empty update. A device that binds later participates in future updates.
 
 Send an explicit `POST .../{activityID}/end` with the final payload, or an empty request object to reuse the latest content state. End closes the activity to late starts and bindings and targets the eligible instances already bound. Use a fresh idempotency key for each operation and repeat that key and request if you retry.
