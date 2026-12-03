@@ -62,12 +62,12 @@ func Load() *Config {
 
 	return &Config{
 		ServerPort:           getEnv("SERVER_PORT", ":8080"),
-		WorkerCount:          getIntEnv("WORKER_COUNT", 10),
-		SenderCount:          getIntEnv("SENDER_COUNT", 2000),
-		JobQueueSize:         getIntEnv("JOB_QUEUE_SIZE", 1000),
+		WorkerCount:          getPositiveIntEnv("WORKER_COUNT", 10),
+		SenderCount:          getPositiveIntEnv("SENDER_COUNT", 2000),
+		JobQueueSize:         getNonNegativeIntEnv("JOB_QUEUE_SIZE", 1000),
 		TaskQueueSize:        getNonNegativeIntEnv("TASK_QUEUE_SIZE", 10000),
 		DLQQueueSize:         getNonNegativeIntEnv("DLQ_QUEUE_SIZE", 50000),
-		BatchSize:            getIntEnv("BATCH_SIZE", 5000),
+		BatchSize:            getPositiveIntEnv("BATCH_SIZE", 5000),
 		OutcomeBatchSize:     getPositiveIntEnv("OUTCOME_BATCH_SIZE", 1000),
 		OutcomeFlushSeconds:  getPositiveIntEnv("OUTCOME_FLUSH_SECONDS", 10),
 		ShutdownTimeoutSecs:  getPositiveIntEnv("SHUTDOWN_TIMEOUT_SECONDS", 120),
