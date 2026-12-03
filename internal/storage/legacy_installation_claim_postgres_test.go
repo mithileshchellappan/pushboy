@@ -62,7 +62,7 @@ func TestPostgresMappedLiveActivityMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	mapperID := privateLAToken(t, store, foreignTenant, legacyDevice, foreignRoute, model.FCM, "update", "mapped-active-endpoint", "")
-	if err := migration.Up(); err != nil {
+	if err := migration.Migrate(37); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("upgrade preserves activity history", func(t *testing.T) {
@@ -295,13 +295,13 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 func TestPostgresMappedLegacyLiveActivityClaim(t *testing.T) {
 	ctx := t.Context()
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Up(); err != nil {
+	if err := migration.Migrate(37); err != nil {
 		t.Fatal(err)
 	}
 	if err := migration.Migrate(35); err != nil {
 		t.Fatalf("roll back without mapped registrations: %v", err)
 	}
-	if err := migration.Up(); err != nil {
+	if err := migration.Migrate(37); err != nil {
 		t.Fatalf("reapply legacy registration ID migration: %v", err)
 	}
 	store := &PostgresStore{db: db}

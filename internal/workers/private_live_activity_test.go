@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
@@ -60,17 +61,22 @@ func (f privateLARouteFunc) SendPrivateLiveActivity(ctx context.Context, ref mod
 
 func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 	tenantID, routeID := uuid.New(), uuid.New()
+	retryAt := time.Now().Add(time.Minute)
 	identity := model.PrivateLiveActivityIdentity{
 		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 2, DispatchVersion: 1,
 	}
 	for _, tc := range []struct {
-		name      string
-		change    func(storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error)
-		result    error
-		want      model.DeliveryStatus
-		reason    string
-		wantCalls int
-		cancel    bool
+		name        string
+		change      func(storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error)
+		result      error
+		want        model.DeliveryStatus
+		reason      string
+		wantCalls   int
+		cancel      bool
+		noRetries   bool
+		wantRetry   int
+		wantRetryAt time.Time
+		wantBackoff time.Duration
 	}{
 		{name: "persists after sender cancellation", want: model.DeliveryStatusSuccess, wantCalls: 1, cancel: true},
 		{name: "ownership changed", change: func(attempt storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error) {
@@ -86,8 +92,24 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 		}, want: model.DeliveryStatusSkipped, reason: model.TenantPushReasonRecipientStale},
 		{name: "provider detail stays private", result: fmt.Errorf("token-secret and payload-secret"), want: model.DeliveryStatusFailed,
 			reason: model.TenantPushReasonProviderRejected, wantCalls: 1},
-		{name: "uncertain provider result", result: model.ErrProviderOutcomeUnknown, want: model.DeliveryStatusUnknown,
+		{name: "uncertain provider result", result: fmt.Errorf("%w: %w", model.ErrProviderOutcomeUnknown, context.DeadlineExceeded), want: model.DeliveryStatusUnknown,
 			reason: model.TenantPushReasonDeliveryUnknown, wantCalls: 1},
+		{name: "transient provider refusal", result: model.ErrProviderTransientRefusal, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3},
+		{name: "pre-submission failure", result: model.ErrProviderUnavailable, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3},
+		{name: "provider authorization failure", result: model.ErrProviderAuthorization, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
+		{name: "unclassified cancellation", result: context.Canceled, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
+		{name: "unclassified timeout", result: context.DeadlineExceeded, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
+		{name: "provider retry delay", result: &model.ProviderRetryAfter{Time: retryAt, Backoff: 10 * time.Second}, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3, wantRetryAt: retryAt, wantBackoff: 10 * time.Second},
+		{name: "invalid registration", result: model.ErrProviderInvalidToken, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonInvalidRegistration, wantCalls: 1},
+		{name: "disabled retries", result: model.ErrProviderTransientRefusal, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, noRetries: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &privateLATestStore{attempt: storage.PrivateLAAttempt{
@@ -126,7 +148,11 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 				Target:    model.SendTarget{ReceiptID: "receipt", Token: "untrusted"},
 				ChannelID: "untrusted-channel",
 			}
-			if err := DispatchPrivateLA(ctx, store, routes, task); err != nil {
+			maxRetries := 3
+			if tc.noRetries {
+				maxRetries = 0
+			}
+			if err := DispatchPrivateLA(ctx, store, routes, task, maxRetries); err != nil {
 				t.Fatal(err)
 			}
 			if len(store.receipts) != 1 {
@@ -134,7 +160,8 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			}
 			receipt := store.receipts[0]
 			if calls != tc.wantCalls || receipt.ID != "receipt" || receipt.JobID != "dispatch" || receipt.TenantID != tenantID ||
-				receipt.ClaimID == uuid.Nil || receipt.ClaimID != store.claim || receipt.Status != tc.want || receipt.StatusReason != tc.reason {
+				receipt.ClaimID == uuid.Nil || receipt.ClaimID != store.claim || receipt.Status != tc.want || receipt.StatusReason != tc.reason ||
+				receipt.RetryLimit != tc.wantRetry || receipt.RetryBackoff != tc.wantBackoff || !receipt.RetryAt.Equal(tc.wantRetryAt) {
 				t.Fatalf("provider calls=%d, receipt=%+v", calls, receipt)
 			}
 		})

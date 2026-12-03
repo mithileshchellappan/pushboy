@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
+	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
@@ -56,4 +60,16 @@ func ReadResponseBody(body io.ReadCloser) []byte {
 func IsTransientRefusal(status int) bool {
 	return status == http.StatusTooManyRequests || status == http.StatusInternalServerError ||
 		status == http.StatusServiceUnavailable
+}
+
+func RetryAfter(response *http.Response, now time.Time) time.Time {
+	header := strings.TrimSpace(response.Header.Get("Retry-After"))
+	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		delay := time.Duration(min(seconds, math.MaxInt64/uint64(time.Second))) * time.Second
+		return now.Add(delay)
+	}
+	if retryAt, err := http.ParseTime(header); err == nil && !retryAt.Before(now) {
+		return retryAt
+	}
+	return time.Time{}
 }

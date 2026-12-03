@@ -161,7 +161,7 @@ Migration 33 supports tenant topic jobs. Before the first such job is accepted, 
 
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 37. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 38. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 
@@ -262,6 +262,12 @@ Migration 35 adds private Live Activity instances and dispatch receipts while pr
 ### Migration 36 rollback
 
 Migration 36 adds a nullable activation version to normal push registrations. It leaves existing rows and receipts intact. A receipt whose registration version already lagged at upgrade stays stale because older versions cannot establish whether the registration was continuously active. Rolling back removes the activation version and restores exact registration-version matching for pending deliveries.
+
+### Migration 38 upgrade and rollback
+
+Stop and drain all older private Live Activity workers before upgrading. Older workers can claim a pending receipt before its retry is due. Migration 38 adds the retry count and due time with defaults that satisfy the new check for existing rows. PostgreSQL enforces the check on writes without scanning receipt history during the upgrade.
+
+The 38 → 37 downgrade refuses to run while a retry is pending or in flight (SQLSTATE `55000`). A refused downgrade can leave a dirty version 37 marker with schema 38 intact. With Pushboy stopped, verify that the intended database still has both retry columns and the retry data. Restore the migration marker to clean 38 with the matching release, restart it to drain retries, then stop it before downgrading again.
 
 ## Tenant bootstrap
 
@@ -591,6 +597,10 @@ Send changes with `POST /v1/live-activity/activities/{activityID}/update` and an
 Send an explicit `POST .../{activityID}/end` with the final payload, or an empty request object to reuse the latest content state. End closes the activity to late starts and bindings and targets the eligible instances already bound. Use a fresh idempotency key for each operation and repeat that key and request if you retry.
 
 With `read` scope, use `GET .../{activityID}` for logical state and `GET .../{activityID}/dispatches/{dispatchID}` with the returned dispatch ID for provider outcomes. `successCount` records provider acceptance. `failureCount` includes all other terminal outcomes. Its `skippedCount` subset changed eligibility before send, and the `unknownCount` subset has an unconfirmed provider outcome. Use client telemetry to confirm presentation or local dismissal.
+
+Private dispatches retry individual recipients after a definite temporary refusal or a failure before submission, up to `MAX_RETRY_NOTIFICATION` retries. APNs server errors wait at least 15 minutes. FCM uses exponential backoff with jitter starting at 60 seconds for rate limits and 10 seconds for server errors. A longer `Retry-After` delay takes precedence. [APNs retry guidance](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) · [FCM retry guidance](https://firebase.google.com/docs/cloud-messaging/scale-fcm#handling_retries) · [FCM quota guidance](https://firebase.google.com/docs/cloud-messaging/error-codes#quota-exceeded)
+
+A definite failure counts immediately if the next permitted retry falls at or after activity expiry. Ambiguous submissions and expired claims count as terminal unknown outcomes. An end closes the activity after all recipients have a terminal outcome.
 
 Account changes stop private delivery to the activity under the previous ownership version, including when the same account returns later. The client handles local dismissal and cleanup on logout. Public APNs channels use their own routes and are for public event data.
 

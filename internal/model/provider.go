@@ -27,6 +27,14 @@ type TokenInvalidSince struct {
 func (e *TokenInvalidSince) Error() string { return ErrProviderInvalidToken.Error() }
 func (e *TokenInvalidSince) Unwrap() error { return ErrProviderInvalidToken }
 
+type ProviderRetryAfter struct {
+	Time    time.Time
+	Backoff time.Duration
+}
+
+func (e *ProviderRetryAfter) Error() string { return ErrProviderTransientRefusal.Error() }
+func (e *ProviderRetryAfter) Unwrap() error { return ErrProviderTransientRefusal }
+
 type ProviderRef struct {
 	TenantID uuid.UUID
 	RouteID  uuid.UUID
@@ -53,6 +61,10 @@ func (admit ProviderAdmission) Check(ctx context.Context) error {
 func SafeProviderError(err error) error {
 	if err == nil {
 		return nil
+	}
+	var retryAfter *ProviderRetryAfter
+	if errors.As(err, &retryAfter) {
+		return retryAfter
 	}
 	for _, safe := range []error{
 		ErrProviderOutcomeUnknown, ErrProviderAdmission, ErrProviderAdmissionCheck, ErrProviderAuthorization,

@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -35,6 +38,7 @@ func (s *PostgresStore) GetPendingPrivateLADispatches(ctx context.Context, limit
 		  AND d.id <> ALL(COALESCE($2::text[], ARRAY[]::text[])) AND EXISTS (
 		    SELECT 1 FROM delivery_receipts r WHERE r.tenant_id = d.tenant_id
 		        AND r.la_dispatch_id = d.id AND r.status = 'PENDING'
+		        AND (r.la_retry_at IS NULL OR r.la_retry_at <= statement_timestamp())
 		)
 		ORDER BY d.created_at, d.id LIMIT $1`, limit, pq.Array(excluded))
 	if err != nil {
@@ -62,6 +66,7 @@ func (s *PostgresStore) PrivateLARecipients(ctx context.Context, tenantID uuid.U
 		FROM delivery_receipts r JOIN live_activity_dispatches d ON d.tenant_id = r.tenant_id AND d.id = r.la_dispatch_id
 		WHERE r.tenant_id = $1 AND r.la_dispatch_id = $2 AND r.id > $3 AND r.status = 'PENDING'
 		  AND d.status = 'DISPATCHED'
+		  AND (r.la_retry_at IS NULL OR r.la_retry_at <= statement_timestamp())
 		ORDER BY r.id LIMIT $4`, tenantID, dispatchID, cursor, limit)
 	if err != nil {
 		return nil, err
@@ -85,10 +90,12 @@ func (s *PostgresStore) ClaimPrivateLAAttempt(ctx context.Context, tenantID uuid
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE delivery_receipts r
-		SET status = 'SENDING', claim_id = $4, la_claimed_at = COALESCE(r.la_claimed_at, clock_timestamp())
+		SET status = 'SENDING', claim_id = $4, la_claimed_at = COALESCE(r.la_claimed_at, clock_timestamp()),
+		    la_retry_at = NULL, la_attempt_count = r.la_attempt_count + (r.status = 'PENDING')::int
 		FROM live_activity_dispatches d
 		WHERE r.tenant_id = $1 AND r.la_dispatch_id = $2 AND r.id = $3
-		    AND (r.status = 'PENDING' OR (r.status = 'SENDING' AND r.claim_id = $4))
+		    AND ((r.status = 'PENDING' AND (r.la_retry_at IS NULL OR r.la_retry_at <= statement_timestamp()))
+		        OR (r.status = 'SENDING' AND r.claim_id = $4))
 		    AND d.tenant_id = r.tenant_id AND d.id = r.la_dispatch_id AND d.status = 'DISPATCHED'`,
 		tenantID, dispatchID, receiptID, claimID)
 	if err != nil {
@@ -255,9 +262,10 @@ func (s *PostgresStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model
 	defer tx.Rollback()
 
 	var action model.LiveActivityAction
+	var expiry sql.NullTime
 	err = tx.QueryRowContext(ctx, `
-		SELECT d.action FROM live_activity_dispatches d JOIN live_activity_jobs j ON j.tenant_id = d.tenant_id AND j.id = d.live_activity_job_id
-		WHERE d.tenant_id = $1 AND d.id = $2 FOR UPDATE OF j, d`, receipt.TenantID, receipt.JobID).Scan(&action)
+		SELECT d.action, j.expires_at FROM live_activity_dispatches d JOIN live_activity_jobs j ON j.tenant_id = d.tenant_id AND j.id = d.live_activity_job_id
+		WHERE d.tenant_id = $1 AND d.id = $2 FOR UPDATE OF j, d`, receipt.TenantID, receipt.JobID).Scan(&action, &expiry)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -266,15 +274,51 @@ func (s *PostgresStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model
 	}
 
 	var deviceID uuid.UUID
+	var attempts int
 	err = tx.QueryRowContext(ctx, `
-		SELECT device_id FROM delivery_receipts
+		SELECT device_id, la_attempt_count FROM delivery_receipts
 		WHERE tenant_id = $1 AND la_dispatch_id = $2 AND id = $3 AND claim_id = $4 AND status = 'SENDING'
-		FOR UPDATE`, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID).Scan(&deviceID)
+		FOR UPDATE`, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID).Scan(&deviceID, &attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+
+	if receipt.Status == model.DeliveryStatusFailed && receipt.StatusReason == model.TenantPushReasonProviderUnavailable &&
+		attempts > 0 && attempts <= min(receipt.RetryLimit, math.MaxInt32-1) {
+		backoff := 4 * time.Second
+		if attempts == 1 {
+			backoff = time.Second
+		}
+		if receipt.RetryBackoff > 0 {
+			backoff = receipt.RetryBackoff << min(attempts-1, 4)
+			backoff += rand.N(backoff/4 + 1)
+		}
+		retryAt := sql.NullTime{Time: receipt.RetryAt, Valid: !receipt.RetryAt.IsZero()}
+		observedAt := sql.NullTime{Time: receipt.DispatchedAt, Valid: !receipt.DispatchedAt.IsZero()}
+		result, err := tx.ExecContext(ctx, `
+			WITH retry AS (
+			    SELECT GREATEST(
+			        statement_timestamp(),
+			        COALESCE($6::timestamptz, statement_timestamp()) + $5::bigint * INTERVAL '1 microsecond',
+			        $7::timestamptz
+			    ) AS due_at
+			)
+			UPDATE delivery_receipts SET status = 'PENDING', claim_id = NULL, la_claimed_at = NULL, la_admitted_at = NULL,
+			    la_retry_at = retry.due_at
+			FROM retry WHERE tenant_id = $1 AND la_dispatch_id = $2 AND id = $3 AND claim_id = $4
+			    AND retry.due_at < $8::timestamptz`,
+			receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, backoff.Microseconds()+1, observedAt, retryAt, expiry)
+		if err != nil {
+			return err
+		}
+		if queued, err := result.RowsAffected(); err != nil {
+			return err
+		} else if queued != 0 {
+			return tx.Commit()
+		}
 	}
 
 	invalidates := receipt.Status == model.DeliveryStatusFailed && receipt.InvalidateRegistration &&

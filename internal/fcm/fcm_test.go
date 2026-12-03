@@ -503,8 +503,11 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 	}
 }
 
-func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
+func TestPrivateLiveActivityFCMReturnsRetryableRefusalAfterOneSubmission(t *testing.T) {
 	attempts, checks := 0, 0
+	retryAt := time.Now().UTC().Truncate(time.Second).Add(75 * time.Second)
+	var status int
+	var retryAfter string
 	identity := model.PrivateLiveActivityIdentity{
 		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 12, DispatchVersion: 5,
 	}
@@ -525,7 +528,7 @@ func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
 				data["state"] != "new" || data["action"] != "update" {
 				t.Fatalf("unexpected private FCM data: %+v", data)
 			}
-			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
+			return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{retryAfter}},
 				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"device-token-sentinel"}}`))}, nil
 		})}},
 		oauthGate: make(chan struct{}, 1),
@@ -536,18 +539,51 @@ func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
 		sem:        make(chan struct{}, 1),
 		maxRetries: 1,
 	}
-	err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", &model.LiveActivityRequest{
+	request := &model.LiveActivityRequest{
 		Action: model.LiveActivityActionUpdate, ActivityID: "order", ActivityType: "Order", Private: &identity,
 		Payload: []byte(`{"state":"new","instance_id":"forged","installation_id":"first","installation_id":"second","ownership_version":99,"dispatch_version":100,"activity_id":"bogus","action":"end"}`),
-	}, func(context.Context) error {
-		checks++
-		if checks > 1 {
-			return model.ErrProviderAdmission
-		}
-		return nil
-	})
-	if err != model.ErrProviderAdmission || checks != 2 || attempts != 1 {
-		t.Fatalf("private FCM send returned %v, attempts=%d checks=%d", err, attempts, checks)
+	}
+	for _, test := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		delay      time.Duration
+		backoff    time.Duration
+	}{
+		{"service unavailable with date hint", http.StatusServiceUnavailable, retryAt.Format(http.TimeFormat), 0, 10 * time.Second},
+		{"server error without hint", http.StatusInternalServerError, "", 0, 10 * time.Second},
+		{"rate limit without hint", http.StatusTooManyRequests, "", 0, time.Minute},
+		{"rate limit with invalid hint", http.StatusTooManyRequests, "invalid", 0, time.Minute},
+		{"rate limit with expired hint", http.StatusTooManyRequests, retryAt.Add(-time.Hour).Format(http.TimeFormat), 0, time.Minute},
+		{"rate limit with zero hint", http.StatusTooManyRequests, "0", 0, time.Minute},
+		{"rate limit with short hint", http.StatusTooManyRequests, "1", time.Second, time.Minute},
+		{"rate limit with long hint", http.StatusTooManyRequests, "120", 2 * time.Minute, time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			status, retryAfter = test.status, test.retryAfter
+			attempts, checks = 0, 0
+			before := time.Now()
+			err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, func(context.Context) error {
+				checks++
+				return nil
+			})
+			var hint *model.ProviderRetryAfter
+			if !errors.Is(err, model.ErrProviderTransientRefusal) || !errors.As(err, &hint) || checks != 1 || attempts != 1 {
+				t.Fatalf("private FCM send returned %v, attempts=%d checks=%d", err, attempts, checks)
+			}
+			if hint.Backoff != test.backoff {
+				t.Fatalf("private FCM retry backoff = %s, want %s", hint.Backoff, test.backoff)
+			}
+			earliest, latest := before.Add(test.delay), time.Now().Add(test.delay)
+			if test.retryAfter == retryAt.Format(http.TimeFormat) {
+				earliest, latest = retryAt, retryAt
+			} else if test.delay == 0 && test.retryAfter != "0" {
+				earliest, latest = time.Time{}, time.Time{}
+			}
+			if hint.Time.Before(earliest) || hint.Time.After(latest) {
+				t.Fatalf("private FCM retry time = %v, want between %v and %v", hint.Time, earliest, latest)
+			}
+		})
 	}
 }
 

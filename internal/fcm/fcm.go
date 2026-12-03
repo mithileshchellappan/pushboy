@@ -242,7 +242,7 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		message.Android = android
 	}
 
-	err := c.sendMessageWithAdmission(ctx, message, admit)
+	err := c.sendMessageWithAdmission(ctx, message, admit, false)
 	if admit != nil {
 		return model.SafeProviderError(err)
 	}
@@ -250,10 +250,10 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 }
 
 func (c *Client) sendMessage(ctx context.Context, message FcmMessage) error {
-	return c.sendMessageWithAdmission(ctx, message, nil)
+	return c.sendMessageWithAdmission(ctx, message, nil, false)
 }
 
-func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessage, admit model.ProviderAdmission) error {
+func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessage, admit model.ProviderAdmission, private bool) error {
 	payloadBytes, err := json.Marshal(FcmRequest{Message: message})
 	if err != nil {
 		return model.ErrProviderFailed
@@ -261,6 +261,10 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 
 	backoff := 500 * time.Millisecond
 	retriedBearer := false
+	maxRetries := c.maxRetries
+	if private {
+		maxRetries = 0
+	}
 
 	for retries := 0; ; {
 		req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf(fcmEndpoint, url.PathEscape(c.projectID)), bytes.NewReader(payloadBytes))
@@ -287,7 +291,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		<-c.sem
 
 		if err != nil {
-			if retries < c.maxRetries && retry && ctx.Err() == nil {
+			if retries < maxRetries && retry && ctx.Err() == nil {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -309,7 +313,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 			return nil
 		}
 		transientRefusal := providerhttp.IsTransientRefusal(resp.StatusCode)
-		if retries < c.maxRetries && transientRefusal {
+		if retries < maxRetries && transientRefusal {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -320,6 +324,13 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 			continue
 		}
 		if admit != nil && transientRefusal {
+			if private {
+				backoff := 10 * time.Second
+				if resp.StatusCode == http.StatusTooManyRequests {
+					backoff = time.Minute
+				}
+				return &model.ProviderRetryAfter{Time: providerhttp.RetryAfter(resp, time.Now()), Backoff: backoff}
+			}
 			return model.ErrProviderTransientRefusal
 		}
 		err = parseFCMError(body, resp.StatusCode)
@@ -330,7 +341,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 			return model.ErrProviderUnavailable
 		}
 		c.evictBearer(bearer.AccessToken)
-		if retriedBearer {
+		if private || retriedBearer {
 			return model.ErrProviderUnavailable
 		}
 		retriedBearer = true

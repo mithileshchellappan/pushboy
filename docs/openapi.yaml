@@ -1376,7 +1376,11 @@ paths:
     get:
       tags: [LiveActivity]
       summary: Get private Live Activity dispatch progress
-      description: Requires read scope. Counts reflect server-side delivery outcomes.
+      description: |
+        Requires read scope. A recipient waiting for a retry remains pending.
+        Counts reflect terminal server-side delivery outcomes after any retries.
+        A definite failure is terminal if the next retry would reach or exceed activity expiry.
+        A submission with an unknown outcome is terminal.
       security:
         - TenantKey: []
       responses:
