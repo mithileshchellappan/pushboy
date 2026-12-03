@@ -408,7 +408,7 @@ func TestAPNsLostReplyOrDialRefusalPreserveDefinitiveOutcome(t *testing.T) {
 					return model.ErrProviderAdmission
 				}
 				return nil
-			})
+			}, false)
 			if err != test.want || attempts != 1 || checks != test.wantChecks {
 				t.Fatalf("send returned %v, attempts=%d checks=%d; want %v and %d checks", err, attempts, checks, test.want, test.wantChecks)
 			}
@@ -416,7 +416,7 @@ func TestAPNsLostReplyOrDialRefusalPreserveDefinitiveOutcome(t *testing.T) {
 	}
 }
 
-func TestPrivateLiveActivityAPNsChecksEveryAttempt(t *testing.T) {
+func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *testing.T) {
 	client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 1)
 	client.cachedJWT = "synthetic"
 	client.jwtExpiry = time.Now().Add(time.Hour)
@@ -444,7 +444,7 @@ func TestPrivateLiveActivityAPNsChecksEveryAttempt(t *testing.T) {
 			attributes["customerLabel"] != "expected" || body.APS.RequestUpdate != 1 || body.APS.Channel != "" {
 			t.Fatalf("unexpected private APNs request: %+v", body)
 		}
-		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"0"}},
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"30"}},
 			Body: io.NopCloser(strings.NewReader(`{"reason":"device-token-sentinel"}`))}, nil
 	})
 	request := &model.LiveActivityRequest{
@@ -454,14 +454,16 @@ func TestPrivateLiveActivityAPNsChecksEveryAttempt(t *testing.T) {
 	}
 	admit := func(context.Context) error {
 		checks++
-		if checks > 1 {
-			return model.ErrProviderAdmission
-		}
 		return nil
 	}
+	before := time.Now()
 	err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit)
-	if err != model.ErrProviderAdmission || attempts != 1 || checks != 2 {
+	var hint *model.ProviderRetryAfter
+	if !errors.Is(err, model.ErrProviderTransientRefusal) || !errors.As(err, &hint) || attempts != 1 || checks != 1 {
 		t.Fatalf("private APNs send returned %v, attempts=%d, checks=%d", err, attempts, checks)
+	}
+	if hint.Time.Before(before.Add(30*time.Second)) || hint.Time.After(time.Now().Add(30*time.Second)) {
+		t.Fatalf("private APNs retry time = %v, want 30 seconds from response", hint.Time)
 	}
 	request.InputPushChannel = "public-channel"
 	if err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit); err != model.ErrProviderFailed || attempts != 1 {

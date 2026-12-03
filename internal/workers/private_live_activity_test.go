@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
@@ -71,6 +72,9 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 		reason    string
 		wantCalls int
 		cancel    bool
+		noRetries bool
+		wantRetry int
+		wantHint  bool
 	}{
 		{name: "persists after sender cancellation", want: model.DeliveryStatusSuccess, wantCalls: 1, cancel: true},
 		{name: "ownership changed", change: func(attempt storage.PrivateLAAttempt) (storage.PrivateLAAttempt, error) {
@@ -86,8 +90,24 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 		}, want: model.DeliveryStatusSkipped, reason: model.TenantPushReasonRecipientStale},
 		{name: "provider detail stays private", result: fmt.Errorf("token-secret and payload-secret"), want: model.DeliveryStatusFailed,
 			reason: model.TenantPushReasonProviderRejected, wantCalls: 1},
-		{name: "uncertain provider result", result: model.ErrProviderOutcomeUnknown, want: model.DeliveryStatusUnknown,
+		{name: "uncertain provider result", result: fmt.Errorf("%w: %w", model.ErrProviderOutcomeUnknown, context.DeadlineExceeded), want: model.DeliveryStatusUnknown,
 			reason: model.TenantPushReasonDeliveryUnknown, wantCalls: 1},
+		{name: "transient provider refusal", result: model.ErrProviderTransientRefusal, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3},
+		{name: "pre-submission failure", result: model.ErrProviderUnavailable, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3},
+		{name: "provider authorization failure", result: model.ErrProviderAuthorization, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
+		{name: "unclassified cancellation", result: context.Canceled, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
+		{name: "unclassified timeout", result: context.DeadlineExceeded, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1},
+		{name: "provider retry delay", result: &model.ProviderRetryAfter{Time: time.Now().Add(time.Minute)}, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, wantRetry: 3, wantHint: true},
+		{name: "invalid registration", result: model.ErrProviderInvalidToken, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonInvalidRegistration, wantCalls: 1},
+		{name: "disabled retries", result: model.ErrProviderTransientRefusal, want: model.DeliveryStatusFailed,
+			reason: model.TenantPushReasonProviderUnavailable, wantCalls: 1, noRetries: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &privateLATestStore{attempt: storage.PrivateLAAttempt{
@@ -126,7 +146,11 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 				Target:    model.SendTarget{ReceiptID: "receipt", Token: "untrusted"},
 				ChannelID: "untrusted-channel",
 			}
-			if err := DispatchPrivateLA(ctx, store, routes, task); err != nil {
+			maxRetries := 3
+			if tc.noRetries {
+				maxRetries = 0
+			}
+			if err := DispatchPrivateLA(ctx, store, routes, task, maxRetries); err != nil {
 				t.Fatal(err)
 			}
 			if len(store.receipts) != 1 {
@@ -134,7 +158,8 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			}
 			receipt := store.receipts[0]
 			if calls != tc.wantCalls || receipt.ID != "receipt" || receipt.JobID != "dispatch" || receipt.TenantID != tenantID ||
-				receipt.ClaimID == uuid.Nil || receipt.ClaimID != store.claim || receipt.Status != tc.want || receipt.StatusReason != tc.reason {
+				receipt.ClaimID == uuid.Nil || receipt.ClaimID != store.claim || receipt.Status != tc.want || receipt.StatusReason != tc.reason ||
+				receipt.RetryLimit != tc.wantRetry || (receipt.RetryAfter >= 45*time.Second) != tc.wantHint {
 				t.Fatalf("provider calls=%d, receipt=%+v", calls, receipt)
 			}
 		})

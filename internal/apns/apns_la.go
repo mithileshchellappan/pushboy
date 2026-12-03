@@ -54,7 +54,7 @@ func (c *Client) sendLiveActivity(ctx context.Context, token string, request *mo
 	}
 
 	url := fmt.Sprintf("%s/3/device/%s", c.endpoint, token)
-	return c.sendWithRetryAdmission(ctx, url, payloadBytes, jwtToken, headers, admit)
+	return c.sendWithRetryAdmission(ctx, url, payloadBytes, jwtToken, headers, admit, request.Private != nil && admit != nil)
 }
 
 func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options model.ParsedLiveActivityOptions) ([]byte, map[string]string, error) {

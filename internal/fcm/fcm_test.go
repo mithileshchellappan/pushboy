@@ -503,8 +503,9 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 	}
 }
 
-func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
+func TestPrivateLiveActivityFCMReturnsRetryableRefusalAfterOneSubmission(t *testing.T) {
 	attempts, checks := 0, 0
+	retryAt := time.Now().UTC().Truncate(time.Second).Add(30 * time.Second)
 	identity := model.PrivateLiveActivityIdentity{
 		InstanceID: uuid.New(), InstallationID: uuid.New(), OwnershipVersion: 12, DispatchVersion: 5,
 	}
@@ -525,7 +526,7 @@ func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
 				data["state"] != "new" || data["action"] != "update" {
 				t.Fatalf("unexpected private FCM data: %+v", data)
 			}
-			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Retry-After": []string{retryAt.Format(http.TimeFormat)}},
 				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"device-token-sentinel"}}`))}, nil
 		})}},
 		oauthGate: make(chan struct{}, 1),
@@ -541,12 +542,10 @@ func TestPrivateLiveActivityFCMChecksEveryAttempt(t *testing.T) {
 		Payload: []byte(`{"state":"new","instance_id":"forged","installation_id":"first","installation_id":"second","ownership_version":99,"dispatch_version":100,"activity_id":"bogus","action":"end"}`),
 	}, func(context.Context) error {
 		checks++
-		if checks > 1 {
-			return model.ErrProviderAdmission
-		}
 		return nil
 	})
-	if err != model.ErrProviderAdmission || checks != 2 || attempts != 1 {
+	var hint *model.ProviderRetryAfter
+	if !errors.Is(err, model.ErrProviderTransientRefusal) || !errors.As(err, &hint) || !hint.Time.Equal(retryAt) || checks != 1 || attempts != 1 {
 		t.Fatalf("private FCM send returned %v, attempts=%d checks=%d", err, attempts, checks)
 	}
 }

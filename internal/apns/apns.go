@@ -370,7 +370,7 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		headers["apns-expiration"] = strconv.FormatInt(expiration, 10)
 	}
 
-	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, jwtToken, headers, admit)
+	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, jwtToken, headers, admit, false)
 	return safeAdmittedError(err, admit)
 }
 
@@ -389,13 +389,17 @@ func safeAdmittedError(err error, admit model.ProviderAdmission) error {
 }
 
 func (c *Client) sendWithRetry(ctx context.Context, url string, payloadBytes []byte, jwtToken string, headers map[string]string) error {
-	return c.sendWithRetryAdmission(ctx, url, payloadBytes, jwtToken, headers, nil)
+	return c.sendWithRetryAdmission(ctx, url, payloadBytes, jwtToken, headers, nil, false)
 }
 
-func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, jwtToken string, headers map[string]string, admit model.ProviderAdmission) error {
+func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, jwtToken string, headers map[string]string, admit model.ProviderAdmission, private bool) error {
 	backoff := initialBackoff
+	maxRetries := c.maxRetries
+	if private {
+		maxRetries = 0
+	}
 
-	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(payloadBytes))
 		if err != nil {
 			return errors.New("invalid APNs request")
@@ -414,7 +418,7 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 		resp, retry, err := c.attempt(req, jwtToken, admit)
 		c.release()
 		if err != nil {
-			if attempt < c.maxRetries && retry && ctx.Err() == nil {
+			if attempt < maxRetries && retry && ctx.Err() == nil {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -438,8 +442,12 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 			return nil
 		}
 
+		if private && providerhttp.IsTransientRefusal(resp.StatusCode) {
+			return providerhttp.TransientRefusal(resp)
+		}
+
 		if resp.StatusCode == http.StatusTooManyRequests {
-			if attempt < c.maxRetries {
+			if attempt < maxRetries {
 				if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
 					if seconds, err := strconv.Atoi(retryAfter); err == nil {
 						backoff = time.Duration(seconds) * time.Second
@@ -459,7 +467,7 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 				continue
 			}
 			if admit == nil {
-				return fmt.Errorf("APNs rate limited after %d retries", c.maxRetries)
+				return fmt.Errorf("APNs rate limited after %d retries", maxRetries)
 			}
 		}
 		if admit != nil && providerhttp.IsTransientRefusal(resp.StatusCode) {

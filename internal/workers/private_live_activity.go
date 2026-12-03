@@ -53,7 +53,7 @@ type privateLARoutes interface {
 	SendPrivateLiveActivity(context.Context, model.ProviderRef, model.Platform, string, *model.LiveActivityRequest, dispatch.TenantAdmission) error
 }
 
-func DispatchPrivateLA(ctx context.Context, store privateLADispatchStore, routes privateLARoutes, task model.LASendTask) error {
+func DispatchPrivateLA(ctx context.Context, store privateLADispatchStore, routes privateLARoutes, task model.LASendTask, maxRetries int) error {
 	job := task.LAJob
 	id := task.Target.ReceiptID
 	claimID := uuid.New()
@@ -81,7 +81,7 @@ func DispatchPrivateLA(ctx context.Context, store privateLADispatchStore, routes
 		cancelSend()
 	}
 
-	receipt := privateLAReceipt(job, id, claimID, err)
+	receipt := privateLAReceipt(job, id, claimID, err, maxRetries)
 
 	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancelPersist()
@@ -124,7 +124,7 @@ func sendPrivateLA(ctx context.Context, store privateLADispatchStore, routes pri
 	return err
 }
 
-func privateLAReceipt(job *model.LAJobItem, id string, claimID uuid.UUID, err error) model.DeliveryReceipt {
+func privateLAReceipt(job *model.LAJobItem, id string, claimID uuid.UUID, err error, maxRetries int) model.DeliveryReceipt {
 	receipt := model.DeliveryReceipt{
 		ID: id, TenantID: job.TenantID, JobID: job.DispatchID, ClaimID: claimID,
 		DispatchedAt: time.Now().UTC(), Status: model.DeliveryStatusFailed,
@@ -145,10 +145,17 @@ func privateLAReceipt(job *model.LAJobItem, id string, claimID uuid.UUID, err er
 		if errors.As(err, &dated) {
 			receipt.TokenInvalidSince = &dated.Time
 		}
-	case errors.Is(err, model.ErrProviderRouteUnavailable), errors.Is(err, model.ErrProviderAuthorization),
-		errors.Is(err, model.ErrProviderAdmissionCheck), errors.Is(err, model.ErrProviderUnavailable),
-		errors.Is(err, model.ErrProviderTransientRefusal), errors.Is(err, context.Canceled),
-		errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, model.ErrProviderAuthorization):
+		receipt.StatusReason = model.TenantPushReasonProviderUnavailable
+	case errors.Is(err, model.ErrProviderRouteUnavailable), errors.Is(err, model.ErrProviderAdmissionCheck),
+		errors.Is(err, model.ErrProviderUnavailable), errors.Is(err, model.ErrProviderTransientRefusal):
+		receipt.StatusReason = model.TenantPushReasonProviderUnavailable
+		receipt.RetryLimit = maxRetries
+		var retryAfter *model.ProviderRetryAfter
+		if errors.As(err, &retryAfter) {
+			receipt.RetryAfter = time.Until(retryAfter.Time)
+		}
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		receipt.StatusReason = model.TenantPushReasonProviderUnavailable
 	default:
 		receipt.StatusReason = model.TenantPushReasonProviderRejected
