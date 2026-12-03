@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -68,9 +71,88 @@ func TestProcessScheduledJobsMarksFailedWhenSubmitFails(t *testing.T) {
 	}
 }
 
+func TestSchedulerStopWaitsForInFlightTick(t *testing.T) {
+	tid := uuid.New()
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var notifyFetch, releaseOnce sync.Once
+	var submitted atomic.Int32
+
+	store := &fakeSchedulerStore{
+		onFetch: func() ([]storage.PublishJob, error) {
+			notifyFetch.Do(func() { close(inFetch) })
+			<-releaseFetch
+			return []storage.PublishJob{{ID: "due-job", TenantID: tid}}, nil
+		},
+	}
+	pipe := &fakeJobPipeline{onSubmit: func() { submitted.Add(1) }}
+	s := New(store, pipe, 1)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseFetch) })
+		s.Stop()
+	})
+	s.Start(context.Background())
+
+	select {
+	case <-inFetch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduler tick did not start in time")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned while scheduled job tick was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseOnce.Do(func() { close(releaseFetch) })
+
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not return after in-flight tick completed")
+	}
+	if submitted.Load() != 1 {
+		t.Fatalf("submitted = %d, want 1 before Stop returned", submitted.Load())
+	}
+}
+
+func TestSchedulerClampsIntervalAndExitsOnContextCancel(t *testing.T) {
+	for _, interval := range []int{-5, 0} {
+		s := New(&fakeSchedulerStore{}, &fakeJobPipeline{}, interval)
+		if s.interval != 1 {
+			t.Fatalf("New(..., %d).interval = %d, want 1", interval, s.interval)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(&fakeSchedulerStore{}, &fakeJobPipeline{}, 0)
+	s.Start(ctx)
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scheduler goroutine did not exit when context was canceled")
+	}
+}
+
 type fakeSchedulerStore struct {
 	jobs            []storage.PublishJob
 	getScheduledErr error
+	onFetch         func() ([]storage.PublishJob, error)
 	statusUpdates   []statusUpdate
 	updateStatusErr error
 }
@@ -82,6 +164,9 @@ type statusUpdate struct {
 }
 
 func (f *fakeSchedulerStore) GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error) {
+	if f.onFetch != nil {
+		return f.onFetch()
+	}
 	return f.jobs, f.getScheduledErr
 }
 
@@ -93,9 +178,13 @@ func (f *fakeSchedulerStore) FailTenantJobDispatch(_ context.Context, tenant uui
 type fakeJobPipeline struct {
 	submitted []model.JobItem
 	submitErr error
+	onSubmit  func()
 }
 
 func (f *fakeJobPipeline) Submit(ctx context.Context, item model.JobItem) error {
+	if f.onSubmit != nil {
+		f.onSubmit()
+	}
 	if f.submitErr != nil {
 		return f.submitErr
 	}

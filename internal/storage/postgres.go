@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -184,7 +185,13 @@ func (s *PostgresStore) ApplyPushOutcomeBatch(ctx context.Context, receipts []mo
 		return fmt.Errorf("error bulk recording failure receipts: %w", err)
 	}
 
-	for jobID, delta := range deltas {
+	jobIDs := make([]string, 0, len(deltas))
+	for jobID := range deltas {
+		jobIDs = append(jobIDs, jobID)
+	}
+	slices.Sort(jobIDs)
+	for _, jobID := range jobIDs {
+		delta := deltas[jobID]
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE publish_jobs SET success_count = success_count + $1, failure_count = failure_count + $2 WHERE id = $3 AND tenant_id IS NULL`,
@@ -223,7 +230,7 @@ func filterLegacyPushOutcomes(ctx context.Context, tx *sql.Tx, receipts []model.
 		tokens = append(tokens, receipt.TokenID)
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, true FROM publish_jobs WHERE id = ANY($1) AND tenant_id IS NOT NULL
+		SELECT id, true FROM publish_jobs WHERE id = ANY($1) AND tenant_id IS NULL
 		UNION ALL
 		SELECT id, false FROM tokens WHERE id = ANY($2) AND tenant_id IS NOT NULL`, pq.Array(jobs), pq.Array(tokens))
 	if err != nil {
@@ -231,16 +238,16 @@ func filterLegacyPushOutcomes(ctx context.Context, tx *sql.Tx, receipts []model.
 	}
 	defer func() { _ = rows.Close() }()
 
-	scopedJobs := make(map[string]bool)
+	legacyJobs := make(map[string]bool)
 	scopedTokens := make(map[string]bool)
 	for rows.Next() {
 		var id string
-		var isJob bool
-		if err := rows.Scan(&id, &isJob); err != nil {
+		var isLegacyJob bool
+		if err := rows.Scan(&id, &isLegacyJob); err != nil {
 			return nil, err
 		}
-		if isJob {
-			scopedJobs[id] = true
+		if isLegacyJob {
+			legacyJobs[id] = true
 		} else {
 			scopedTokens[id] = true
 		}
@@ -250,7 +257,7 @@ func filterLegacyPushOutcomes(ctx context.Context, tx *sql.Tx, receipts []model.
 	}
 	legacy := receipts[:0]
 	for _, receipt := range receipts {
-		if !scopedJobs[receipt.JobID] && !scopedTokens[receipt.TokenID] {
+		if legacyJobs[receipt.JobID] && !scopedTokens[receipt.TokenID] {
 			legacy = append(legacy, receipt)
 		}
 	}
@@ -286,11 +293,19 @@ func (s *PostgresStore) bulkInsertReceiptsTx(ctx context.Context, tx *sql.Tx, re
 	return nil
 }
 
+const scheduledJobsBatchLimit = 500
+
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
-	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (SELECT id FROM publish_jobs WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW() FOR UPDATE SKIP LOCKED) RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload,
+	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
+		SELECT id FROM publish_jobs
+		WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW()
+		ORDER BY scheduled_at ASC, id ASC
+		LIMIT $1
+		FOR UPDATE SKIP LOCKED
+	) RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload,
 		    status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`
 
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.db.QueryContext(ctx, query, scheduledJobsBatchLimit)
 
 	if err != nil {
 		return nil, fmt.Errorf("error fetching pending jobs: %w", err)

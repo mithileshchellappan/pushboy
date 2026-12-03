@@ -103,7 +103,9 @@ func main() {
 			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
 			err := workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, emit)
 			if err != nil {
-				return errors.Join(err, store.RecordTenantPushFanoutFailure(ctx, job.TenantID, job.ID))
+				failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return errors.Join(err, store.RecordTenantPushFanoutFailure(failCtx, job.TenantID, job.ID))
 			}
 			return nil
 		})

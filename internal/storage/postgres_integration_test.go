@@ -185,6 +185,70 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	`).Scan(&receiptCount); err != nil || receiptCount != 2 {
 		t.Fatalf("receipt count after retry = %d, error = %v", receiptCount, err)
 	}
+
+	// Failure receipts referencing a deleted legacy job must be ignored instead of
+	// triggering a foreign-key violation that wedges the batch.
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
+		ID:           "deleted-job-receipt",
+		JobID:        "deleted-legacy-job",
+		TokenID:      "new-token",
+		Status:       model.DeliveryStatusFailed,
+		DispatchedAt: wantTime,
+	}}); err != nil {
+		t.Fatalf("apply receipt for deleted legacy job: %v", err)
+	}
+}
+
+func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+		t.Fatalf("migrate test schema: %v", err)
+	}
+	store := &PostgresStore{db: db}
+
+	ctx := t.Context()
+	var tenantID uuid.UUID
+	if err := store.BootstrapTenant(ctx, "sched-limit-"+uuid.NewString(), func(tenant Tenant, _ string) error {
+		tenantID = tenant.ID
+		return nil
+	}); err != nil {
+		t.Fatalf("bootstrap tenant: %v", err)
+	}
+
+	user, err := store.CreateTenantUser(ctx, tenantID, nil, nil)
+	if err != nil {
+		t.Fatalf("create tenant user: %v", err)
+	}
+
+	totalJobs := scheduledJobsBatchLimit + 2
+	past := time.Now().UTC().Add(-time.Minute)
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO publish_jobs (id, tenant_id, user_uid, payload, status, total_count, success_count, failure_count, created_at, scheduled_at)
+		SELECT 'sched-' || g::text, $1::uuid, $2::uuid, '{"title":"hi","body":"due"}'::jsonb, 'SCHEDULED', 0, 0, 0, $3::timestamptz, $3::timestamptz + (g * interval '1 millisecond')
+		FROM generate_series(1, $4) AS g
+	`, tenantID, user.UID, past, totalJobs); err != nil {
+		t.Fatalf("seed due scheduled jobs: %v", err)
+	}
+
+	first, err := store.GetScheduledJobs(ctx)
+	if err != nil {
+		t.Fatalf("first GetScheduledJobs: %v", err)
+	}
+	if len(first) != scheduledJobsBatchLimit {
+		t.Fatalf("first GetScheduledJobs len = %d, want %d", len(first), scheduledJobsBatchLimit)
+	}
+
+	second, err := store.GetScheduledJobs(ctx)
+	if err != nil {
+		t.Fatalf("second GetScheduledJobs: %v", err)
+	}
+	if len(second) != 2 {
+		t.Fatalf("second GetScheduledJobs len = %d, want 2", len(second))
+	}
+	gotSecond := map[string]bool{second[0].ID: true, second[1].ID: true}
+	if !gotSecond["sched-501"] || !gotSecond["sched-502"] {
+		t.Fatalf("second batch IDs = [%s %s], want sched-501 and sched-502 (oldest first)", second[0].ID, second[1].ID)
+	}
 }
 
 func TestPostgresRefusesUnversionedData(t *testing.T) {

@@ -23,9 +23,13 @@ type Scheduler struct {
 	stopChan    chan struct{}
 	interval    int
 	stopOnce    sync.Once
+	wg          sync.WaitGroup
 }
 
 func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], interval int) *Scheduler {
+	if interval < 1 {
+		interval = 1
+	}
 	return &Scheduler{
 		store:       store,
 		jobPipeline: jobPipeline,
@@ -35,14 +39,25 @@ func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], int
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		ticker := time.NewTicker(time.Duration(s.interval) * time.Second)
 		defer ticker.Stop()
 
 		for {
 			select {
 			case <-ticker.C:
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.stopChan:
+					return
+				default:
+				}
 				s.processScheduledJobs(ctx)
+			case <-ctx.Done():
+				return
 			case <-s.stopChan:
 				return
 			}
@@ -54,6 +69,7 @@ func (s *Scheduler) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.stopChan)
 	})
+	s.wg.Wait()
 }
 
 func (s *Scheduler) processScheduledJobs(ctx context.Context) {
@@ -64,7 +80,6 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 	}
 
 	for _, job := range jobs {
-
 		jobItem := model.JobItem{
 			ID:       job.ID,
 			TenantID: job.TenantID,
@@ -76,9 +91,8 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 
 		if err := s.jobPipeline.Submit(ctx, jobItem); err != nil {
 			statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer statusCancel()
-
 			updateErr := s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
+			statusCancel()
 			if updateErr != nil {
 				log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobItem.ID, updateErr)
 			}
