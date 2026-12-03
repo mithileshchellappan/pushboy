@@ -209,6 +209,27 @@ func TestLoadAllowsZeroProviderRetries(t *testing.T) {
 	}
 }
 
+func TestLoadNonPositiveWorkerAndNegativeQueueEnvFallsBack(t *testing.T) {
+	isolateEnv(t)
+	setEnv(t, map[string]string{
+		"WORKER_COUNT":   "0",
+		"SENDER_COUNT":   "-5",
+		"BATCH_SIZE":     "0",
+		"JOB_QUEUE_SIZE": "-1",
+	})
+
+	cfg := Load()
+	if cfg.WorkerCount != 10 || cfg.SenderCount != 2000 || cfg.BatchSize != 5000 || cfg.JobQueueSize != 1000 {
+		t.Fatalf("got worker=%d sender=%d batch=%d jobQueue=%d, want 10/2000/5000/1000",
+			cfg.WorkerCount, cfg.SenderCount, cfg.BatchSize, cfg.JobQueueSize)
+	}
+
+	setEnv(t, map[string]string{"JOB_QUEUE_SIZE": "0"})
+	if got := Load().JobQueueSize; got != 0 {
+		t.Fatalf("JobQueueSize = %d, want 0 for unbuffered queue", got)
+	}
+}
+
 func TestLAProviderCapacityFallsBackToPushLaneSettings(t *testing.T) {
 	isolateEnv(t)
 	setEnv(t, map[string]string{
