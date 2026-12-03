@@ -292,17 +292,27 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		if retries < maxRetries && transientRefusal {
 			delay := backoff
 			now := time.Now()
+			retryInline := true
 			if retryAt := providerhttp.RetryAfter(resp, now); !retryAt.IsZero() {
-				delay = min(max(0, retryAt.Sub(now)), maxBackoff)
+				delay = max(0, retryAt.Sub(now))
+				if delay > maxBackoff {
+					retryInline = false
+				}
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				// Without Retry-After, FCM guidance calls for a 60s cooldown on 429,
+				// which exceeds the inline retry budget.
+				retryInline = false
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
+			if retryInline {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
+				}
+				backoff = min(backoff*2, maxBackoff)
+				retries++
+				continue
 			}
-			backoff = min(backoff*2, maxBackoff)
-			retries++
-			continue
 		}
 		if admit != nil && transientRefusal {
 			if private {

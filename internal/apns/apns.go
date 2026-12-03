@@ -438,7 +438,10 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 				delay := backoff
 				now := time.Now()
 				if retryAt := providerhttp.RetryAfter(resp, now); !retryAt.IsZero() {
-					delay = min(max(0, retryAt.Sub(now)), maxBackoff)
+					delay = max(0, retryAt.Sub(now))
+					if delay > maxBackoff {
+						return model.ErrProviderTransientRefusal
+					}
 				}
 
 				select {

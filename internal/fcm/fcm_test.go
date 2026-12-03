@@ -655,13 +655,18 @@ func TestLiveActivityFCMCollapseKey(t *testing.T) {
 
 func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		retryAfter string
-		minElapsed time.Duration
-		maxElapsed time.Duration
+		name         string
+		status       int
+		retryAfter   string
+		wantErr      error
+		wantAttempts int
+		minElapsed   time.Duration
+		maxElapsed   time.Duration
 	}{
-		{"zero Retry-After retries without default backoff", "0", 0, 400 * time.Millisecond},
-		{"huge Retry-After is clamped to max backoff", "3600", 1500 * time.Millisecond, 3 * time.Second},
+		{"zero Retry-After retries without default backoff", http.StatusServiceUnavailable, "0", nil, 2, 0, 400 * time.Millisecond},
+		{"short Retry-After within inline cap waits and retries", http.StatusTooManyRequests, "1", nil, 2, 900 * time.Millisecond, 2 * time.Second},
+		{"long Retry-After stops inline retry immediately", http.StatusTooManyRequests, "60", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
+		{"429 without Retry-After stops inline retry immediately", http.StatusTooManyRequests, "", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts := 0
@@ -669,9 +674,13 @@ func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 				httpClients: []*http.Client{{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 					attempts++
 					if attempts == 1 {
+						header := http.Header{}
+						if tc.retryAfter != "" {
+							header.Set("Retry-After", tc.retryAfter)
+						}
 						return &http.Response{
-							StatusCode: http.StatusTooManyRequests,
-							Header:     http.Header{"Retry-After": []string{tc.retryAfter}},
+							StatusCode: tc.status,
+							Header:     header,
 							Body:       io.NopCloser(strings.NewReader("{}")),
 						}, nil
 					}
@@ -683,14 +692,15 @@ func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 				},
 				sem:        make(chan struct{}, 1),
 				projectID:  "project",
-				maxRetries: 1,
+				maxRetries: 2,
 			}
 			start := time.Now()
-			if err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil }); err != nil {
-				t.Fatalf("SendWithAdmission error = %v", err)
+			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("SendWithAdmission error = %v, want %v", err, tc.wantErr)
 			}
-			if attempts != 2 {
-				t.Fatalf("attempts = %d, want 2", attempts)
+			if attempts != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts, tc.wantAttempts)
 			}
 			elapsed := time.Since(start)
 			if elapsed < tc.minElapsed || elapsed > tc.maxElapsed {

@@ -534,7 +534,33 @@ func TestAPNsExpiredProviderTokenEvictsAndRetriesOnce(t *testing.T) {
 }
 
 func TestAPNsRetryAfterClampedAndRespectsContext(t *testing.T) {
-	t.Run("clamps large Retry-After to maxBackoff", func(t *testing.T) {
+	t.Run("stops inline retry when Retry-After exceeds maxBackoff", func(t *testing.T) {
+		client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 2)
+		client.cachedJWT = "synthetic"
+		client.jwtExpiry = time.Now().Add(time.Hour)
+
+		attempts := 0
+		client.httpClients[0].Transport = apnsTestRoundTripper(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Retry-After": []string{"3600"}},
+				Body:       io.NopCloser(strings.NewReader(`{"reason":"TooManyRequests"}`)),
+			}, nil
+		})
+
+		start := time.Now()
+		err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
+		elapsed := time.Since(start)
+		if !errors.Is(err, model.ErrProviderTransientRefusal) || attempts != 1 {
+			t.Fatalf("SendWithAdmission err=%v attempts=%d, want ErrProviderTransientRefusal after 1 attempt", err, attempts)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("elapsed = %v, expected immediate refusal without waiting past inline cap", elapsed)
+		}
+	})
+
+	t.Run("honors Retry-After within maxBackoff", func(t *testing.T) {
 		client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 1)
 		client.cachedJWT = "synthetic"
 		client.jwtExpiry = time.Now().Add(time.Hour)
@@ -545,7 +571,7 @@ func TestAPNsRetryAfterClampedAndRespectsContext(t *testing.T) {
 			if attempts == 1 {
 				return &http.Response{
 					StatusCode: http.StatusTooManyRequests,
-					Header:     http.Header{"Retry-After": []string{"3600"}},
+					Header:     http.Header{"Retry-After": []string{"1"}},
 					Body:       io.NopCloser(strings.NewReader(`{"reason":"TooManyRequests"}`)),
 				}, nil
 			}
@@ -558,8 +584,8 @@ func TestAPNsRetryAfterClampedAndRespectsContext(t *testing.T) {
 		if err != nil || attempts != 2 {
 			t.Fatalf("SendWithAdmission err=%v attempts=%d, want nil and 2 attempts", err, attempts)
 		}
-		if elapsed < 1500*time.Millisecond || elapsed > maxBackoff+time.Second {
-			t.Fatalf("elapsed = %v, expected Retry-After to be clamped to maxBackoff (%v)", elapsed, maxBackoff)
+		if elapsed < 900*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatalf("elapsed = %v, expected Retry-After wait around 1s", elapsed)
 		}
 	})
 
@@ -573,7 +599,7 @@ func TestAPNsRetryAfterClampedAndRespectsContext(t *testing.T) {
 			attempts++
 			return &http.Response{
 				StatusCode: http.StatusTooManyRequests,
-				Header:     http.Header{"Retry-After": []string{"3600"}},
+				Header:     http.Header{"Retry-After": []string{"1"}},
 				Body:       io.NopCloser(strings.NewReader(`{"reason":"TooManyRequests"}`)),
 			}, nil
 		})
