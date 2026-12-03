@@ -158,14 +158,20 @@ var (
 
 func TestCommentedWorkflowRun(t *testing.T) {
 	source := `name: CI
+steps:
+  - run: |
+      cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+      # run: |
+      #   ./example
+      EOF
   # - run: |
   #     ./first
   #     ./second
   # Separate operator note.
 `
 	live, disabled := markedCodeLines(source, "#", yamlCode)
-	if live != 1 || disabled != 3 {
-		t.Fatalf("got %d live and %d disabled lines, want 1 and 3", live, disabled)
+	if live != 7 || disabled != 3 {
+		t.Fatalf("got %d live and %d disabled lines, want 7 and 3", live, disabled)
 	}
 }
 
@@ -190,9 +196,21 @@ func sourceCommentPattern(path string) (string, *regexp.Regexp) {
 
 func markedCodeLines(source, prefix string, pattern *regexp.Regexp) (live, commented int) {
 	inBlock := false
-	runIndent := -1
+	disabledRunIndent, liveRunIndent := -1, -1
 	for raw := range strings.SplitSeq(source, "\n") {
 		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
+		if liveRunIndent >= 0 && indent > liveRunIndent {
+			live++
+			continue
+		}
+		liveRunIndent = -1
+		if pattern == yamlCode && isWorkflowRun.MatchString(line) {
+			liveRunIndent = indent + len(line) - len(strings.TrimPrefix(line, "- "))
+		}
 		if prefix == "--" && strings.HasPrefix(line, "/*") {
 			inBlock = true
 			line = strings.TrimPrefix(line, "/*")
@@ -211,23 +229,23 @@ func markedCodeLines(source, prefix string, pattern *regexp.Regexp) (live, comme
 				continue
 			}
 			if pattern == yamlCode {
-				indent := len(raw) - len(strings.TrimLeft(raw, " \t")) + len(body) - len(strings.TrimLeft(body, " \t"))
-				if runIndent >= 0 && indent > runIndent {
+				indent += len(body) - len(strings.TrimLeft(body, " \t"))
+				if disabledRunIndent >= 0 && indent > disabledRunIndent {
 					if !strings.HasPrefix(content, "#") {
 						commented++
 					}
 					continue
 				}
-				runIndent = -1
+				disabledRunIndent = -1
 				if isWorkflowRun.MatchString(content) {
-					runIndent = indent
+					disabledRunIndent = indent
 				}
 			}
 			if pattern.MatchString(content) {
 				commented++
 			}
 		} else if line != "" {
-			runIndent = -1
+			disabledRunIndent = -1
 			live++
 		}
 	}
