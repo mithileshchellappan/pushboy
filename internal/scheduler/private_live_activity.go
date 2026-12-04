@@ -163,6 +163,10 @@ func (s *PrivateLiveActivityScheduler) poll(ctx context.Context) {
 
 	for _, job := range jobs {
 		s.mu.Lock()
+		if _, exists := s.submitted[job.DispatchID]; exists {
+			s.mu.Unlock()
+			continue
+		}
 		s.submitted[job.DispatchID] = &privateLADispatchProgress{}
 		s.mu.Unlock()
 		if err := s.queue.SubmitWithID(pollCtx, job.DispatchID, job); err != nil {
