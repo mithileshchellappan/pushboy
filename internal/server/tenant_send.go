@@ -78,7 +78,7 @@ func (s *Server) actorRoute(scope string, handler func(http.ResponseWriter, *htt
 					handler(w, r, actor)
 					return
 				case !errors.Is(err, storage.ErrInvalidServerKey):
-					http.Error(w, "Key verification unavailable", http.StatusServiceUnavailable)
+					writeAPIError(w, r, "Key verification unavailable", http.StatusServiceUnavailable, err)
 					return
 				}
 			}
@@ -112,7 +112,7 @@ func (s *Server) handleJobReceipts(w http.ResponseWriter, r *http.Request, tid u
 		return
 	}
 	if err != nil {
-		http.Error(w, "Error reading receipts", http.StatusInternalServerError)
+		writeAPIError(w, r, "Error reading receipts", http.StatusInternalServerError, err)
 		return
 	}
 	result := listResponse[storage.TenantJobReceipt]{Items: items}

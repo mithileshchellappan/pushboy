@@ -638,6 +638,8 @@ curl -fsS http://localhost:8080/v1/topics \
 
 ## Common Issues
 
+When an API handler returns an unexpected error, look up the response's `X-Request-ID` in the server logs. The diagnostic includes the route template, operation, and a cause such as a PostgreSQL SQLSTATE. Successful key issuance and revocation also record the tenant, acting key ID, and target key ID.
+
 ### The server cannot connect to Postgres
 
 Check `DATABASE_URL`, confirm Postgres is running, and confirm the database exists. In Docker Compose, the app uses the internal host name `postgres`, not `localhost`.

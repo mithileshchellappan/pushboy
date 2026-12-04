@@ -42,13 +42,17 @@ func TestTenantServerKeyRequestLogging(t *testing.T) {
 			logs.Reset()
 			req := httptest.NewRequest(tt.method, tt.uri, nil)
 			req.RemoteAddr = "192.0.2.1:1234"
-			req.Header.Set(middleware.RequestIDHeader, "test-request")
+			requestID := uuid.NewString()
+			req.Header.Set(middleware.RequestIDHeader, requestID)
 			res := httptest.NewRecorder()
 			router.ServeHTTP(res, req)
 			if res.Code != tt.status {
 				t.Fatalf("status = %d, want %d", res.Code, tt.status)
 			}
-			want := fmt.Sprintf("[test-request] %q from %s - %d %dB in ",
+			if got := res.Header().Get(middleware.RequestIDHeader); got != requestID {
+				t.Fatalf("response request ID = %q, want %q", got, requestID)
+			}
+			want := fmt.Sprintf("[%s] %q from %s - %d %dB in ", requestID,
 				tt.method+" http://example.com"+tt.loggedURI+" HTTP/1.1", req.RemoteAddr, tt.status, res.Body.Len())
 			line := logs.String()
 			if !strings.HasPrefix(line, want) || strings.Count(line, "\n") != 1 || strings.Contains(line, "-secret") {

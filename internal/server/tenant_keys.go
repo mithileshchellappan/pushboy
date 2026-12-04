@@ -2,10 +2,12 @@ package server
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
@@ -29,14 +31,15 @@ func (s *Server) handleIssueServerKey(w http.ResponseWriter, r *http.Request, ac
 		"scopes":    &scopes,
 		"expiresAt": &expiresAt,
 	}) || scopes == nil {
-		writeKeyManagementError(w, storage.ErrInvalidKeyRequest)
+		writeKeyManagementError(w, r, storage.ErrInvalidKeyRequest)
 		return
 	}
 	id, key, err := s.store.IssueServerKey(r.Context(), actor, scopes, expiresAt)
 	if err != nil {
-		writeKeyManagementError(w, err)
+		writeKeyManagementError(w, r, err)
 		return
 	}
+	logServerKeyAudit(r, "issue_server_key", actor, id)
 	s.respond(w, r, struct {
 		ID  uuid.UUID `json:"id"`
 		Key string    `json:"key"`
@@ -47,17 +50,23 @@ func (s *Server) handleRevokeServerKey(w http.ResponseWriter, r *http.Request, a
 	rawID, err := decodedPathParam(r, "keyID")
 	id, ok := parseNonzeroUUID(rawID)
 	if err != nil || !ok {
-		writeKeyManagementError(w, storage.Errors.NotFound)
+		writeKeyManagementError(w, r, storage.Errors.NotFound)
 		return
 	}
 	if err := s.store.RevokeServerKey(r.Context(), actor, id); err != nil {
-		writeKeyManagementError(w, err)
+		writeKeyManagementError(w, r, err)
 		return
 	}
+	logServerKeyAudit(r, "revoke_server_key", actor, id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func writeKeyManagementError(w http.ResponseWriter, err error) {
+func logServerKeyAudit(r *http.Request, operation string, actor storage.ServerKeyAccess, target uuid.UUID) {
+	log.Printf("server key audit request_id=%s operation=%s tenant_id=%s actor_key_id=%s target_key_id=%s",
+		middleware.GetReqID(r.Context()), operation, actor.TenantID, actor.KeyID, target)
+}
+
+func writeKeyManagementError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidServerKey):
 		writeUnauthorizedServerKey(w)
@@ -68,6 +77,6 @@ func writeKeyManagementError(w http.ResponseWriter, err error) {
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "Key not found", http.StatusNotFound)
 	default:
-		http.Error(w, "Key management unavailable", http.StatusInternalServerError)
+		writeAPIError(w, r, "Key management unavailable", http.StatusInternalServerError, err)
 	}
 }

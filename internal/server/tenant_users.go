@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"time"
 
@@ -47,8 +46,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, tenant
 	case errors.Is(err, storage.Errors.AlreadyExists):
 		http.Error(w, "User already exists", http.StatusConflict)
 	case err != nil:
-		http.Error(w, "Error creating user", http.StatusInternalServerError)
-		log.Printf("Error creating tenant user: %v", err)
+		writeAPIError(w, r, "Error creating user", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, user, http.StatusCreated)
 	}
@@ -70,8 +68,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, tenantI
 
 	users, err := s.store.ListTenantUsers(r.Context(), tenantID, query)
 	if err != nil {
-		http.Error(w, "Error listing users", http.StatusInternalServerError)
-		log.Printf("Error listing tenant users: %v", err)
+		writeAPIError(w, r, "Error listing users", http.StatusInternalServerError, err)
 		return
 	}
 
@@ -101,8 +98,7 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request, tenantID 
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error getting user", http.StatusInternalServerError)
-		log.Printf("Error getting tenant user: %v", err)
+		writeAPIError(w, r, "Error getting user", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, user, http.StatusOK)
 	}
@@ -120,8 +116,7 @@ func (s *Server) handleGetUserProperties(w http.ResponseWriter, r *http.Request,
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error getting user properties", http.StatusInternalServerError)
-		log.Printf("Error getting tenant user properties: %v", err)
+		writeAPIError(w, r, "Error getting user properties", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, properties, http.StatusOK)
 	}
@@ -152,8 +147,7 @@ func (s *Server) handleUpdateUserProperties(w http.ResponseWriter, r *http.Reque
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error updating user properties", http.StatusInternalServerError)
-		log.Printf("Error updating tenant user properties: %v", err)
+		writeAPIError(w, r, "Error updating user properties", http.StatusInternalServerError, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -185,8 +179,7 @@ func (s *Server) handleLinkUserIdentity(w http.ResponseWriter, r *http.Request, 
 	case errors.Is(err, storage.Errors.Conflict):
 		http.Error(w, "Identity already belongs to another user or target user has no external identity", http.StatusConflict)
 	case err != nil:
-		http.Error(w, "Error linking user identity", http.StatusInternalServerError)
-		log.Printf("Error linking tenant user identity: %v", err)
+		writeAPIError(w, r, "Error linking user identity", http.StatusInternalServerError, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -204,8 +197,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, tenant
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error deleting user", http.StatusInternalServerError)
-		log.Printf("Error deleting tenant user: %v", err)
+		writeAPIError(w, r, "Error deleting user", http.StatusInternalServerError, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}

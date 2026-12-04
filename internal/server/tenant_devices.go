@@ -38,7 +38,7 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 		"notificationPermission": &observations.NotificationPermission,
 		"location":               &location,
 	}) {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	var owner *uuid.UUID
@@ -49,7 +49,7 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 		}
 		parsed, ok := parseNonzeroUUID(*uid)
 		if !ok {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		owner = &parsed
@@ -64,13 +64,13 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 			"observedAt": &observedAt,
 		}
 		if !decodeTenantObject(location, fields) || len(fields) != 0 {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		var err error
 		observation.ObservedAt, err = time.Parse(time.RFC3339, observedAt)
 		if err != nil {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		observations.Location = observation
@@ -78,7 +78,7 @@ func (s *Server) handleEnrollInstallation(w http.ResponseWriter, r *http.Request
 
 	device, created, err := s.store.EnrollInstallation(r.Context(), actor.TenantID, deviceID, observations, owner)
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	status := http.StatusOK
@@ -115,12 +115,12 @@ func (s *Server) handleInstallationOwnership(w http.ResponseWriter, r *http.Requ
 	}
 	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, fields) || change.ExpectedOwnershipVersion < 1 ||
 		identify && (uid == nil) == (identity == nil) {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.OperationID, ok = parseNonzeroUUID(operationID)
 	if !ok {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 
@@ -131,7 +131,7 @@ func (s *Server) handleInstallationOwnership(w http.ResponseWriter, r *http.Requ
 		if uid != nil {
 			parsed, ok := parseNonzeroUUID(*uid)
 			if !ok {
-				writeInstallationError(w, storage.ErrInvalidTenantResource)
+				writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 				return
 			}
 			target.UID = &parsed
@@ -143,7 +143,7 @@ func (s *Server) handleInstallationOwnership(w http.ResponseWriter, r *http.Requ
 			}
 			if !decodeTenantObject(identity, fields) || len(fields) != 0 ||
 				identityTarget.Namespace == "" || identityTarget.ExternalID == "" {
-				writeInstallationError(w, storage.ErrInvalidTenantResource)
+				writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 				return
 			}
 			target.Identity = identityTarget
@@ -153,7 +153,7 @@ func (s *Server) handleInstallationOwnership(w http.ResponseWriter, r *http.Requ
 		device, err = s.store.LogoutInstallation(r.Context(), tenantID, deviceID, change)
 	}
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	s.respond(w, r, device, http.StatusOK)
@@ -166,7 +166,7 @@ func (s *Server) handleGetPushRegistration(w http.ResponseWriter, r *http.Reques
 	}
 	registration, err := s.store.GetPushRegistration(r.Context(), tenantID, deviceID)
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	s.respond(w, r, registration, http.StatusOK)
@@ -198,20 +198,20 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 	if !decodeTenantObjectRequest(w, r, maxPushRegistrationRequestBytes, fields) ||
 		expectedVersion == nil || *expectedVersion < 0 || (expectedID == nil) != (*expectedVersion == 0) ||
 		len(change.Token) == 0 || len(change.Token) > storage.MaxPushRegistrationTokenBytes {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.OperationID, ok = parseNonzeroUUID(operationID)
 	providerID, providerOK := parseNonzeroUUID(providerConfigID)
 	if !ok || !providerOK {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	change.ProviderConfigID = providerID
 	if expectedID != nil {
 		id, ok := parseNonzeroUUID(*expectedID)
 		if !ok {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		change.ExpectedRegistrationID = &id
@@ -227,12 +227,12 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 			"registrationVersion": &claim.Source.RegistrationVersion,
 			"ownershipVersion":    &claim.Source.OwnershipVersion,
 		}) || claim.ExpectedOwnershipVersion < 1 || claim.Source.RegistrationVersion < 1 || claim.Source.OwnershipVersion < 1 {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		claim.Source.RegistrationID, ok = parseNonzeroUUID(sourceID)
 		if !ok {
-			writeInstallationError(w, storage.ErrInvalidTenantResource)
+			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		registration, err = s.store.ClaimPush(r.Context(), tenantID, deviceID, change, claim)
@@ -247,7 +247,7 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 		}
 	}
 	if err != nil {
-		writeInstallationError(w, err)
+		writeInstallationError(w, r, err)
 		return
 	}
 	s.respond(w, r, registration, http.StatusOK)
@@ -257,7 +257,7 @@ func installationID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	raw, err := decodedPathParam(r, "installationUUID")
 	id, ok := parseNonzeroUUID(raw)
 	if err != nil || !ok {
-		writeInstallationError(w, storage.ErrInvalidTenantResource)
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 		return uuid.Nil, false
 	}
 	return id, true
@@ -337,7 +337,7 @@ func validJSONUnicode(body []byte) bool {
 	return true
 }
 
-func writeInstallationError(w http.ResponseWriter, err error) {
+func writeInstallationError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		http.Error(w, "Invalid resource request", http.StatusBadRequest)
@@ -352,6 +352,6 @@ func writeInstallationError(w http.ResponseWriter, err error) {
 	case errors.Is(err, storage.ErrPushRegistrationConflict), errors.Is(err, storage.Errors.AlreadyExists):
 		http.Error(w, "Push registration conflict", http.StatusConflict)
 	default:
-		http.Error(w, "Installation operation failed", http.StatusInternalServerError)
+		writeAPIError(w, r, "Installation operation failed", http.StatusInternalServerError, err)
 	}
 }

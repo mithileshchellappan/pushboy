@@ -59,7 +59,7 @@ func (s *Server) mountPrivateLiveActivity(r chi.Router, store privateLAStore) {
 			}
 			job, err := store.GetPrivateLAJob(r.Context(), tenantID, id)
 			if err != nil {
-				writePrivateLAError(w, err)
+				writePrivateLAError(w, r, err)
 				return
 			}
 			s.respond(w, r, privateLAJobView(job), http.StatusOK)
@@ -71,12 +71,12 @@ func (s *Server) mountPrivateLiveActivity(r chi.Router, store privateLAStore) {
 			}
 			dispatchID, ok := parseNonzeroUUID(chi.URLParam(r, "dispatchID"))
 			if !ok {
-				writePrivateLAError(w, storage.Errors.NotFound)
+				writePrivateLAError(w, r, storage.Errors.NotFound)
 				return
 			}
 			dispatch, err := store.GetPrivateLADispatch(r.Context(), tenantID, id, dispatchID.String())
 			if err != nil {
-				writePrivateLAError(w, err)
+				writePrivateLAError(w, r, err)
 				return
 			}
 			s.respond(w, r, privateLADispatchView(dispatch), http.StatusOK)
@@ -120,14 +120,14 @@ func (s *Server) handlePrivateLADispatch(w http.ResponseWriter, r *http.Request,
 	}
 	if !decodeTenantObjectRequest(w, r, 16<<10, fields) || !validPrivateLAOptions(req.Options) ||
 		(!privateLAObject(req.Payload) && (action != model.LiveActivityActionEnd || len(req.Payload) != 0)) {
-		writePrivateLAError(w, storage.ErrInvalidTenantResource)
+		writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	if action == model.LiveActivityActionStart {
 		_, missingUser := fields["userId"]
 		_, missingTopic := fields["topicId"]
 		if missingUser == missingTopic || !privateLAText(req.ActivityType, 128) {
-			writePrivateLAError(w, storage.ErrInvalidTenantResource)
+			writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		if !missingUser {
@@ -136,14 +136,14 @@ func (s *Server) handlePrivateLADispatch(w http.ResponseWriter, r *http.Request,
 			ok = privateLAText(req.TopicID, 128)
 		}
 		if !ok {
-			writePrivateLAError(w, storage.ErrInvalidTenantResource)
+			writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 	}
 
 	job, dispatch, err := store.CreatePrivateLADispatch(r.Context(), req)
 	if err != nil {
-		writePrivateLAError(w, err)
+		writePrivateLAError(w, r, err)
 		return
 	}
 	result := struct {
@@ -171,28 +171,28 @@ func (s *Server) handlePrivateLAUpdateBinding(w http.ResponseWriter, r *http.Req
 	if !decodeTenantObjectRequest(w, r, 16<<10, fields) || req.OwnershipVersion < 1 ||
 		req.ExpectedBindingVersion < 0 || !privateLAText(req.LocalActivityID, 256) ||
 		(fields["token"] == nil) == (fields["registrationId"] == nil) {
-		writePrivateLAError(w, storage.ErrInvalidTenantResource)
+		writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	req.InstanceID, ok = parseNonzeroUUID(instanceID)
 	if !ok {
-		writePrivateLAError(w, storage.ErrInvalidTenantResource)
+		writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	if fields["registrationId"] == nil {
 		registration, ok := parseNonzeroUUID(req.RegistrationID)
 		if !ok {
-			writePrivateLAError(w, storage.ErrInvalidTenantResource)
+			writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
 		req.RegistrationID = registration.String()
 	} else if req.Token == "" {
-		writePrivateLAError(w, storage.ErrInvalidTenantResource)
+		writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	binding, err := store.BindPrivateLAUpdate(r.Context(), req)
 	if err != nil {
-		writePrivateLAError(w, err)
+		writePrivateLAError(w, r, err)
 		return
 	}
 	s.respond(w, r, struct {
@@ -205,7 +205,7 @@ func privateLAActivityID(w http.ResponseWriter, r *http.Request) (string, bool) 
 	id, err := decodedPathParam(r, "activityID")
 	if err != nil || len(id) > 64 || !privateLAText(id, 64) || id == "." || id == ".." ||
 		strings.ContainsAny(id, "/\\") || strings.IndexFunc(id, unicode.IsControl) != -1 {
-		writePrivateLAError(w, storage.ErrInvalidTenantResource)
+		writePrivateLAError(w, r, storage.ErrInvalidTenantResource)
 		return "", false
 	}
 	return id, true
@@ -266,7 +266,7 @@ func privateLADispatchView(dispatch *storage.LiveActivityDispatch) privateLADisp
 	}
 }
 
-func writePrivateLAError(w http.ResponseWriter, err error) {
+func writePrivateLAError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		http.Error(w, "Invalid private Live Activity request", http.StatusBadRequest)
@@ -275,6 +275,6 @@ func writePrivateLAError(w http.ResponseWriter, err error) {
 	case errors.Is(err, storage.Errors.Conflict), errors.Is(err, storage.ErrInstallationOwnershipConflict):
 		http.Error(w, "Private Live Activity state conflicts with the request", http.StatusConflict)
 	default:
-		http.Error(w, "Private Live Activity operation failed", http.StatusInternalServerError)
+		writeAPIError(w, r, "Private Live Activity operation failed", http.StatusInternalServerError, err)
 	}
 }

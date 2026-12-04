@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 
@@ -28,8 +27,7 @@ func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request, tenan
 	case errors.Is(err, storage.Errors.AlreadyExists):
 		http.Error(w, "Topic already exists", http.StatusConflict)
 	case err != nil:
-		http.Error(w, "Error creating topic", http.StatusInternalServerError)
-		log.Printf("Error creating tenant topic: %v", err)
+		writeAPIError(w, r, "Error creating topic", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, topic, http.StatusCreated)
 	}
@@ -38,8 +36,7 @@ func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request, tenan
 func (s *Server) handleListTopics(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	topics, err := s.store.ListTenantTopics(r.Context(), tenantID)
 	if err != nil {
-		http.Error(w, "Error listing topics", http.StatusInternalServerError)
-		log.Printf("Error listing tenant topics: %v", err)
+		writeAPIError(w, r, "Error listing topics", http.StatusInternalServerError, err)
 		return
 	}
 	s.respond(w, r, topics, http.StatusOK)
@@ -57,8 +54,7 @@ func (s *Server) handleGetTopicByID(w http.ResponseWriter, r *http.Request, tena
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "Topic not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error getting topic", http.StatusInternalServerError)
-		log.Printf("Error getting tenant topic: %v", err)
+		writeAPIError(w, r, "Error getting topic", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, topic, http.StatusOK)
 	}
@@ -78,8 +74,7 @@ func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request, tenan
 	case errors.Is(err, storage.Errors.Conflict):
 		http.Error(w, "Topic is still referenced", http.StatusConflict)
 	case err != nil:
-		http.Error(w, "Error deleting topic", http.StatusInternalServerError)
-		log.Printf("Error deleting tenant topic: %v", err)
+		writeAPIError(w, r, "Error deleting topic", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, nil, http.StatusNoContent)
 	}
@@ -97,8 +92,7 @@ func (s *Server) handleListUserTopics(w http.ResponseWriter, r *http.Request, te
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error listing user topics", http.StatusInternalServerError)
-		log.Printf("Error listing tenant user topics: %v", err)
+		writeAPIError(w, r, "Error listing user topics", http.StatusInternalServerError, err)
 	default:
 		s.respond(w, r, memberships, http.StatusOK)
 	}
@@ -134,8 +128,7 @@ func (s *Server) handleSetUserTopic(w http.ResponseWriter, r *http.Request, tena
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User or topic not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, "Error updating topic membership", http.StatusInternalServerError)
-		log.Printf("Error updating tenant topic membership: %v", err)
+		writeAPIError(w, r, "Error updating topic membership", http.StatusInternalServerError, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}

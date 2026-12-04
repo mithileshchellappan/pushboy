@@ -10,6 +10,8 @@ info:
     Use a tenant backend bearer key to manage installations, users, normal push and Live Activity
     registrations, provider routes, topics and public APNs channels. Deliver normal notifications
     and private Live Activities to users and topics. The liveness check is public.
+    Responses include X-Request-ID for log correlation. Supply a single
+    nonzero lowercase hyphenated UUID to use your own correlation ID.
 servers:
   - url: http://localhost:8080
     description: Local development

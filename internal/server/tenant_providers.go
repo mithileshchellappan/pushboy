@@ -20,13 +20,13 @@ func (s *Server) handleCreateTenantProvider(w http.ResponseWriter, r *http.Reque
 		"enabled":       &enabled,
 		"credentials":   &credentials,
 	}) {
-		writeProviderError(w, storage.ErrInvalidTenantResource)
+		writeProviderError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 
 	route, err := s.providers.Create(r.Context(), tenantID, namespace, enabled == nil || *enabled, credentials)
 	if err != nil {
-		writeProviderError(w, err)
+		writeProviderError(w, r, err)
 		return
 	}
 	w.Header().Set("Location", "/v1/providers/"+route.ID.String())
@@ -46,12 +46,12 @@ func (s *Server) handleUpdateTenantProvider(w http.ResponseWriter, r *http.Reque
 		"enabled":           &enabled,
 		"credentials":       &credentials,
 	}) || version < 1 {
-		writeProviderError(w, storage.ErrInvalidTenantResource)
+		writeProviderError(w, r, storage.ErrInvalidTenantResource)
 		return
 	}
 	route, err := s.providers.Update(r.Context(), tenantID, id, version, enabled, credentials)
 	if err != nil {
-		writeProviderError(w, err)
+		writeProviderError(w, r, err)
 		return
 	}
 	s.respond(w, r, route, http.StatusOK)
@@ -64,7 +64,7 @@ func (s *Server) handleGetTenantProvider(w http.ResponseWriter, r *http.Request,
 	}
 	route, err := s.providers.Get(r.Context(), tenantID, id)
 	if err != nil {
-		writeProviderError(w, err)
+		writeProviderError(w, r, err)
 		return
 	}
 	s.respond(w, r, route, http.StatusOK)
@@ -73,7 +73,7 @@ func (s *Server) handleGetTenantProvider(w http.ResponseWriter, r *http.Request,
 func (s *Server) handleListTenantProviders(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
 	routes, err := s.providers.List(r.Context(), tenantID)
 	if err != nil {
-		writeProviderError(w, err)
+		writeProviderError(w, r, err)
 		return
 	}
 	s.respond(w, r, routes, http.StatusOK)
@@ -83,13 +83,13 @@ func tenantProviderID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) 
 	value, err := decodedPathParam(r, "providerID")
 	id, ok := parseNonzeroUUID(value)
 	if err != nil || !ok {
-		writeProviderError(w, storage.Errors.NotFound)
+		writeProviderError(w, r, storage.Errors.NotFound)
 		return uuid.Nil, false
 	}
 	return id, true
 }
 
-func writeProviderError(w http.ResponseWriter, err error) {
+func writeProviderError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		http.Error(w, "Invalid provider configuration", http.StatusBadRequest)
@@ -100,8 +100,8 @@ func writeProviderError(w http.ResponseWriter, err error) {
 	case errors.Is(err, storage.ErrProviderVersionConflict):
 		http.Error(w, "Provider credential version changed", http.StatusConflict)
 	case errors.Is(err, storage.ErrProviderEncryptionUnavailable):
-		http.Error(w, "Provider encryption key unavailable", http.StatusServiceUnavailable)
+		writeAPIError(w, r, "Provider encryption key unavailable", http.StatusServiceUnavailable, err)
 	default:
-		http.Error(w, "Provider configuration unavailable", http.StatusInternalServerError)
+		writeAPIError(w, r, "Provider configuration unavailable", http.StatusInternalServerError, err)
 	}
 }

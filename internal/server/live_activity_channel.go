@@ -43,7 +43,7 @@ func (s *Server) handleProvisionLAChannel(w http.ResponseWriter, r *http.Request
 		ActivityID: activityID, TopicID: req.TopicID, ProviderConfigID: req.ProviderConfigID,
 	}, req.Public)
 	if err != nil {
-		writeLAChannelError(w, err)
+		writeLAChannelError(w, r, err)
 		return
 	}
 	status := http.StatusOK
@@ -67,7 +67,7 @@ func (s *Server) handleGetLAChannel(w http.ResponseWriter, r *http.Request, tena
 	}
 	ch, err := s.channels.Get(r.Context(), tenantID, activityID)
 	if err != nil {
-		writeLAChannelError(w, err)
+		writeLAChannelError(w, r, err)
 		return
 	}
 	if ch.State != storage.TenantLAChannelActive {
@@ -83,13 +83,13 @@ func (s *Server) handleDeleteLAChannel(w http.ResponseWriter, r *http.Request, t
 		return
 	}
 	if err := s.channels.Delete(r.Context(), tenantID, activityID); err != nil {
-		writeLAChannelError(w, err)
+		writeLAChannelError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func writeLAChannelError(w http.ResponseWriter, err error) {
+func writeLAChannelError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		http.Error(w, "Invalid channel request", http.StatusBadRequest)
@@ -98,10 +98,10 @@ func writeLAChannelError(w http.ResponseWriter, err error) {
 	case errors.Is(err, storage.Errors.Conflict):
 		http.Error(w, "Channel state conflicts with the request", http.StatusConflict)
 	case errors.Is(err, model.ErrProviderUnavailable), errors.Is(err, storage.ErrProviderRouteUnavailable):
-		http.Error(w, "Provider unavailable", http.StatusServiceUnavailable)
+		writeAPIError(w, r, "Provider unavailable", http.StatusServiceUnavailable, err)
 	case errors.Is(err, service.ErrLAChannelProviderFailed):
-		http.Error(w, "Provider operation failed", http.StatusBadGateway)
+		writeAPIError(w, r, "Provider operation failed", http.StatusBadGateway, err)
 	default:
-		http.Error(w, "Channel operation failed", http.StatusInternalServerError)
+		writeAPIError(w, r, "Channel operation failed", http.StatusInternalServerError, err)
 	}
 }
