@@ -4,8 +4,14 @@ import (
 	"context"
 	"errors"
 	"log"
+	"time"
 
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+)
+
+const (
+	deliveryAckTimeout  = 5 * time.Second
+	deliveryNackTimeout = 2 * time.Second
 )
 
 type FanoutFunc[J any, T any] func(
@@ -46,8 +52,21 @@ func (m *MasterWorker[J, T]) Start(ctx context.Context) {
 		}
 
 		if err := m.fanout(ctx, job, emit); err != nil {
-			log.Printf("Master Fanout error: %v", err)
+			log.Printf("Master Fanout error (delivery=%s attempt=%d): %v", delivery.ID(), delivery.Attempt(), err)
+			if ctx.Err() == nil && !errors.Is(err, pipeline.ErrClosed) {
+				nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
+				if nackErr := delivery.Nack(nackCtx); nackErr != nil && !errors.Is(nackErr, pipeline.ErrClosed) {
+					log.Printf("Master nack error (delivery=%s): %v", delivery.ID(), nackErr)
+				}
+				cancel()
+			}
+			continue
 		}
-		continue
+
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryAckTimeout)
+		if ackErr := delivery.Ack(ackCtx); ackErr != nil {
+			log.Printf("Master ack error (delivery=%s): %v", delivery.ID(), ackErr)
+		}
+		cancel()
 	}
 }

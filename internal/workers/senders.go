@@ -41,9 +41,21 @@ func (s *SenderWorker[T]) Start(ctx context.Context) {
 		task := delivery.Get()
 
 		if err := s.dispatch(ctx, task); err != nil {
-			log.Printf("Sender dispatch error: %v", err)
+			log.Printf("Sender dispatch error (delivery=%s attempt=%d): %v", delivery.ID(), delivery.Attempt(), err)
+			if ctx.Err() == nil && !errors.Is(err, pipeline.ErrClosed) {
+				nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
+				if nackErr := delivery.Nack(nackCtx); nackErr != nil && !errors.Is(nackErr, pipeline.ErrClosed) {
+					log.Printf("Sender nack error (delivery=%s): %v", delivery.ID(), nackErr)
+				}
+				cancel()
+			}
+			continue
 		}
-		continue
-	}
 
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryAckTimeout)
+		if ackErr := delivery.Ack(ackCtx); ackErr != nil {
+			log.Printf("Sender ack error (delivery=%s): %v", delivery.ID(), ackErr)
+		}
+		cancel()
+	}
 }
