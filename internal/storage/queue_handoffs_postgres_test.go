@@ -124,6 +124,17 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("remaining = (%d, %q), want (1, DEAD_LETTERED)", remaining, dlStatus)
 	}
 
+	// Dead-lettered handoff must be excluded from GetRecoverableTenantPushJobs.
+	recoverable, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10)
+	if err != nil {
+		t.Fatalf("GetRecoverableTenantPushJobs: %v", err)
+	}
+	for _, r := range recoverable {
+		if r.ID == schedJob.ID {
+			t.Fatalf("dead-lettered job %s was unexpectedly returned by GetRecoverableTenantPushJobs", schedJob.ID)
+		}
+	}
+
 	// 5. GetTenantPublishJobByID returns the persisted job cleanly and 404s for another tenant.
 	gotJob, err := store.GetTenantPublishJobByID(ctx, tenant, immJob.ID)
 	if err != nil || gotJob.ID != immJob.ID || gotJob.TenantID != tenant {

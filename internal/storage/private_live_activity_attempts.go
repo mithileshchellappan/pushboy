@@ -39,7 +39,11 @@ func (s *PostgresStore) GetPendingPrivateLADispatches(ctx context.Context, limit
 		    SELECT 1 FROM delivery_receipts r WHERE r.tenant_id = d.tenant_id
 		        AND r.la_dispatch_id = d.id AND r.status = 'PENDING'
 		        AND (r.la_retry_at IS NULL OR r.la_retry_at <= statement_timestamp())
-		)
+		  )
+		  AND NOT EXISTS (
+		    SELECT 1 FROM queue_handoffs q
+		    WHERE q.lane = 'live_activity' AND q.stage = 'job' AND q.dedupe_key = d.id AND q.status = 'DEAD_LETTERED'
+		  )
 		ORDER BY d.created_at, d.id LIMIT $1`, limit, pq.Array(excluded))
 	if err != nil {
 		return nil, err
