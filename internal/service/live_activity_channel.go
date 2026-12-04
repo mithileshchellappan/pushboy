@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -122,6 +124,78 @@ func (s *TenantLAChannels) uncertainProvision(ctx context.Context, tenantID uuid
 
 func (s *TenantLAChannels) Get(ctx context.Context, tenantID uuid.UUID, activityID string) (storage.TenantLAChannel, error) {
 	return s.store.GetTenantLAChannel(ctx, tenantID, activityID)
+}
+
+func (s *TenantLAChannels) Broadcast(ctx context.Context, tenantID uuid.UUID, activityID string, action model.LiveActivityAction, payload, options json.RawMessage) (storage.TenantLAChannel, error) {
+	if action != model.LiveActivityActionUpdate && action != model.LiveActivityActionEnd {
+		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+	}
+	trimmedPayload := strings.TrimSpace(string(payload))
+	var payloadObj map[string]json.RawMessage
+	if trimmedPayload == "" || trimmedPayload == "null" || json.Unmarshal([]byte(trimmedPayload), &payloadObj) != nil || payloadObj == nil {
+		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+	}
+	parsedOptions, err := model.ParseLiveActivityOptions(options)
+	if err != nil {
+		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+	}
+	if _, _, err := model.ParseLiveActivityTime(parsedOptions.Timestamp); err != nil {
+		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+	}
+	if _, _, err := model.ParseLiveActivityTime(parsedOptions.StaleDate); err != nil {
+		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+	}
+	if _, _, err := model.ParseLiveActivityTime(parsedOptions.DismissalDate); err != nil {
+		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+	}
+
+	channel, err := s.store.GetTenantLAChannel(ctx, tenantID, activityID)
+	if err != nil {
+		return storage.TenantLAChannel{}, err
+	}
+	if channel.State != storage.TenantLAChannelActive || channel.ChannelID == "" {
+		return storage.TenantLAChannel{}, storage.Errors.Conflict
+	}
+
+	ref := model.ProviderRef{TenantID: tenantID, RouteID: channel.ProviderConfigID}
+	request := &model.LiveActivityRequest{
+		Action:     action,
+		ActivityID: channel.ActivityID,
+		Payload:    payload,
+		Options:    options,
+		CreatedAt:  time.Now().UTC(),
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, tenantLAChannelRequestTimeout)
+	defer cancel()
+	err = s.routes.SendPublicLiveActivityBroadcast(sendCtx, ref, channel.ChannelID, request, func(admitCtx context.Context, _ model.ProviderRef, version int64) error {
+		admitErr := s.store.AdmitTenantLAChannelOperation(admitCtx, tenantID, channel, version)
+		if errors.Is(admitErr, storage.ErrProviderRouteUnavailable) {
+			return model.ErrProviderAdmission
+		}
+		if admitErr != nil {
+			return model.ErrProviderAdmissionCheck
+		}
+		return nil
+	})
+	if err == nil {
+		return channel, nil
+	}
+	switch {
+	case errors.Is(err, model.ErrProviderAdmission):
+		current, readErr := s.store.GetTenantLAChannel(ctx, tenantID, activityID)
+		if errors.Is(readErr, storage.Errors.NotFound) {
+			return storage.TenantLAChannel{}, storage.Errors.NotFound
+		}
+		if readErr == nil && (current.State != storage.TenantLAChannelActive || current.ChannelID != channel.ChannelID || current.ProvisioningID != channel.ProvisioningID) {
+			return storage.TenantLAChannel{}, storage.Errors.Conflict
+		}
+		return storage.TenantLAChannel{}, storage.ErrProviderRouteUnavailable
+	case errors.Is(err, storage.ErrProviderRouteUnavailable), errors.Is(err, model.ErrProviderUnavailable),
+		errors.Is(err, model.ErrProviderTransientRefusal), errors.Is(err, model.ErrProviderAdmissionCheck):
+		return storage.TenantLAChannel{}, storage.ErrProviderRouteUnavailable
+	default:
+		return storage.TenantLAChannel{}, tenantLAChannelProviderError(err)
+	}
 }
 
 func (s *TenantLAChannels) Delete(ctx context.Context, tenantID uuid.UUID, activityID string) error {

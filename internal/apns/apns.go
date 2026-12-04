@@ -43,6 +43,7 @@ type Client struct {
 	maxRetries  int
 
 	channelManagementEndpoint string
+	broadcastEndpoint         string
 
 	jwtMutex  sync.RWMutex
 	cachedJWT string
@@ -189,11 +190,14 @@ func NewClient(p8KeyBytes []byte, keyID string, teamID string, bundleID string, 
 	}
 
 	channelManagementEndpoint := productionChannelManagementEndpoint
+	broadcastEndpoint := productionBroadcastEndpoint
 	if useSandbox {
 		channelManagementEndpoint = developmentChannelManagementEndpoint
+		broadcastEndpoint = developmentBroadcastEndpoint
 	}
 	if endpointOverride != "" {
 		channelManagementEndpoint = endpointOverride
+		broadcastEndpoint = endpointOverride
 	}
 
 	return &Client{
@@ -207,6 +211,7 @@ func NewClient(p8KeyBytes []byte, keyID string, teamID string, bundleID string, 
 		maxRetries:  maxRetries,
 
 		channelManagementEndpoint: channelManagementEndpoint,
+		broadcastEndpoint:         broadcastEndpoint,
 	}
 }
 

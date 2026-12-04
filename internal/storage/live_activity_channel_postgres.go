@@ -157,6 +157,10 @@ func (s *PostgresStore) AdmitTenantLAChannelOperation(ctx context.Context, tenan
 			  AND ch.state = $5 AND ch.channel_id IS NOT DISTINCT FROM NULLIF($6, '')
 			  AND pc.credential_version = $4 AND pc.enabled
 			  AND NOT pc.authorization_failed AND t.disabled_at IS NULL
+			  AND NOT EXISTS (
+				SELECT 1 FROM live_activity_jobs j
+				WHERE j.tenant_id = ch.tenant_id AND j.activity_id = ch.activity_id
+			  )
 		)`, tenantID, ch.ActivityID, ch.ProvisioningID, version, ch.State, ch.ChannelID).Scan(&admitted)
 	if err == nil && !admitted {
 		return ErrProviderRouteUnavailable

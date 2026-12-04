@@ -1641,6 +1641,92 @@ paths:
         "503":
           $ref: "#/components/responses/TextError"
 
+  /v1/live-activity/channels/{activityID}/update:
+    parameters:
+      - $ref: "#/components/parameters/ActivityID"
+    post:
+      tags: [LiveActivity]
+      summary: Broadcast an update to a tenant's public APNs Live Activity channel
+      description: |
+        Requires send scope. Validates the tenant, active public channel, and
+        APNs provider route at admission before sending a single broadcast
+        request to APNs (/4/broadcasts/apps/{bundleId}). Public broadcast
+        updates apply to all subscribers of the channel and cannot enforce
+        per-device ownership changes.
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BroadcastLiveActivityChannelRequest"
+      responses:
+        "200":
+          description: Broadcast update accepted by APNs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BroadcastLiveActivityChannelResponse"
+        "400":
+          $ref: "#/components/responses/TextError"
+        "401":
+          $ref: "#/components/responses/TextError"
+        "403":
+          $ref: "#/components/responses/TextError"
+        "404":
+          $ref: "#/components/responses/TextError"
+        "409":
+          $ref: "#/components/responses/TextError"
+        "500":
+          $ref: "#/components/responses/TextError"
+        "502":
+          $ref: "#/components/responses/TextError"
+        "503":
+          $ref: "#/components/responses/TextError"
+
+  /v1/live-activity/channels/{activityID}/end:
+    parameters:
+      - $ref: "#/components/parameters/ActivityID"
+    post:
+      tags: [LiveActivity]
+      summary: Broadcast an end event to a tenant's public APNs Live Activity channel
+      description: |
+        Requires send scope. Validates the tenant, active public channel, and
+        APNs provider route at admission before sending a single broadcast end
+        event to APNs (/4/broadcasts/apps/{bundleId}).
+      security:
+        - TenantKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BroadcastLiveActivityChannelRequest"
+      responses:
+        "200":
+          description: Broadcast end accepted by APNs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BroadcastLiveActivityChannelResponse"
+        "400":
+          $ref: "#/components/responses/TextError"
+        "401":
+          $ref: "#/components/responses/TextError"
+        "403":
+          $ref: "#/components/responses/TextError"
+        "404":
+          $ref: "#/components/responses/TextError"
+        "409":
+          $ref: "#/components/responses/TextError"
+        "500":
+          $ref: "#/components/responses/TextError"
+        "502":
+          $ref: "#/components/responses/TextError"
+        "503":
+          $ref: "#/components/responses/TextError"
+
 components:
   securitySchemes:
     TenantKey:
@@ -2353,3 +2439,28 @@ components:
           type: string
           description: Opaque APNs channel ID. Present for an active mapping.
         createdAt: {type: string, format: date-time}
+
+    BroadcastLiveActivityChannelRequest:
+      type: object
+      additionalProperties: false
+      required: [payload]
+      properties:
+        payload:
+          type: object
+          description: JSON content-state object for the Live Activity broadcast.
+        options:
+          type: object
+          description: Optional Live Activity delivery options (timestamp, priority, staleDate, dismissalDate, alert, relevanceScore).
+
+    BroadcastLiveActivityChannelResponse:
+      type: object
+      required: [activityId, channelId, action, status]
+      properties:
+        activityId: {type: string, example: match-2026-final}
+        channelId: {type: string, example: Q2hhbm5lbDE=}
+        action:
+          type: string
+          enum: [update, end]
+        status:
+          type: string
+          enum: [sent]

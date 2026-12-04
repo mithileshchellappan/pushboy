@@ -616,3 +616,105 @@ func TestAPNsRetryAfterClampedAndRespectsContext(t *testing.T) {
 		}
 	})
 }
+
+func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p8 := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+
+	t.Run("sends update and end to broadcast endpoint with channel headers", func(t *testing.T) {
+		for _, action := range []model.LiveActivityAction{model.LiveActivityActionUpdate, model.LiveActivityActionEnd} {
+			t.Run(string(action), func(t *testing.T) {
+				var gotPath string
+				var gotHeaders http.Header
+				var gotRawBody string
+				var gotBody map[string]any
+				admitted := 0
+
+				client := NewClient(p8, "KID1234567", "TEAM123456", "com.example.live", true, "https://broadcast.test", 1, 1, 1)
+				client.httpClients[0].Transport = apnsTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+					gotPath = req.URL.Path
+					gotHeaders = req.Header.Clone()
+					raw, err := io.ReadAll(req.Body)
+					if err != nil {
+						t.Errorf("read body: %v", err)
+					}
+					gotRawBody = string(raw)
+					if err := json.Unmarshal(raw, &gotBody); err != nil {
+						t.Errorf("decode body: %v", err)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+				})
+
+				err := client.SendLiveActivityBroadcastWithAdmission(t.Context(), "Q2hhbm5lbDE=", &model.LiveActivityRequest{
+					Action:     action,
+					ActivityID: "match-1",
+					Payload:    json.RawMessage(`{"score":"2-1","eventId":9007199254740993}`),
+					CreatedAt:  time.Unix(1700000000, 0).UTC(),
+				}, func(context.Context) error {
+					admitted++
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("SendLiveActivityBroadcastWithAdmission(%s) error = %v", action, err)
+				}
+				if admitted != 1 {
+					t.Fatalf("admitted = %d, want 1", admitted)
+				}
+				if gotPath != "/4/broadcasts/apps/com.example.live" {
+					t.Fatalf("path = %q, want /4/broadcasts/apps/com.example.live", gotPath)
+				}
+				if gotHeaders.Get("apns-channel-id") != "Q2hhbm5lbDE=" ||
+					gotHeaders.Get("apns-push-type") != "liveactivity" ||
+					gotHeaders.Get("apns-expiration") != "0" ||
+					gotHeaders.Get("apns-topic") != "" ||
+					gotHeaders.Get("apns-collapse-id") != "" {
+					t.Fatalf("unexpected broadcast headers: %+v", gotHeaders)
+				}
+				aps, ok := gotBody["aps"].(map[string]any)
+				if !ok || aps["event"] != string(action) {
+					t.Fatalf("unexpected broadcast aps payload: %+v", gotBody)
+				}
+				if !strings.Contains(gotRawBody, `"eventId":9007199254740993`) {
+					t.Fatalf("broadcast JSON did not preserve 64-bit integer precision: %s", gotRawBody)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects invalid inputs and stops on admission refusal", func(t *testing.T) {
+		calls := 0
+		client := NewClient(p8, "KID1234567", "TEAM123456", "com.example.live", true, "https://broadcast.test", 1, 1, 1)
+		client.httpClients[0].Transport = apnsTestRoundTripper(func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+		})
+
+		if err := client.SendLiveActivityBroadcastWithAdmission(t.Context(), "chan", &model.LiveActivityRequest{Action: model.LiveActivityActionUpdate}, nil); !errors.Is(err, model.ErrProviderAdmissionCheck) {
+			t.Fatalf("nil admit err = %v, want ErrProviderAdmissionCheck", err)
+		}
+		if err := client.SendLiveActivityBroadcastWithAdmission(t.Context(), "chan", &model.LiveActivityRequest{Action: model.LiveActivityActionStart}, func(context.Context) error { return nil }); !errors.Is(err, model.ErrProviderFailed) {
+			t.Fatalf("start action err = %v, want ErrProviderFailed", err)
+		}
+		if err := client.SendLiveActivityBroadcastWithAdmission(t.Context(), "chan", &model.LiveActivityRequest{
+			Action:  model.LiveActivityActionUpdate,
+			Private: &model.PrivateLiveActivityIdentity{OwnershipVersion: 1},
+		}, func(context.Context) error { return nil }); !errors.Is(err, model.ErrProviderFailed) {
+			t.Fatalf("private identity err = %v, want ErrProviderFailed", err)
+		}
+		if err := client.SendLiveActivityBroadcastWithAdmission(t.Context(), "chan", &model.LiveActivityRequest{
+			Action: model.LiveActivityActionUpdate,
+		}, func(context.Context) error { return model.ErrProviderAdmission }); !errors.Is(err, model.ErrProviderAdmission) {
+			t.Fatalf("admission refusal err = %v, want ErrProviderAdmission", err)
+		}
+		if calls != 0 {
+			t.Fatalf("HTTP calls = %d, want 0", calls)
+		}
+	})
+}

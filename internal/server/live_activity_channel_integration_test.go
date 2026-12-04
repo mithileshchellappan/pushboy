@@ -79,7 +79,8 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	const appB = "com.example.RaceB"
 	a, b := bootstrap("Channel A", appA), bootstrap("Channel B", appB)
 
-	var calls, createsA atomic.Int32
+	var calls, createsA, broadcastsA atomic.Int32
+	var rejectNextBroadcast atomic.Bool
 	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch {
@@ -94,6 +95,17 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		case r.Method == http.MethodDelete && r.URL.Path == "/1/apps/"+appB+"/channels" &&
 			r.Header.Get("apns-channel-id") == "channel-b":
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/4/broadcasts/apps/"+appA &&
+			r.Header.Get("apns-channel-id") == "channel-a" &&
+			r.Header.Get("apns-push-type") == "liveactivity" &&
+			r.Header.Get("apns-topic") == "":
+			broadcastsA.Add(1)
+			if rejectNextBroadcast.Swap(false) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
 		default:
 			t.Errorf("unexpected local APNs request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
@@ -194,8 +206,40 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	request(http.MethodGet, path, b.key, "", http.StatusNotFound)
 	assertChannel(request(http.MethodGet, path, a.key, "", http.StatusOK),
 		activity, "channel-a", a.route, storage.TenantLAChannelActive)
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("APNs calls = %d, want three provisions and one deletion", got)
+
+	// Broadcast update and end on tenant A's active public channel; verify isolation, state, payload object validation, and auth failure handling.
+	request(http.MethodPost, path+"/update", b.key, `{"payload":{"lap":2}}`, http.StatusNotFound)
+	request(http.MethodPost, knownPath+"/update", a.key, `{"payload":{"lap":2}}`, http.StatusConflict)
+	for _, invalid := range []string{
+		`{}`,
+		`{"payload":null}`,
+		`{"payload":[]}`,
+		`{"payload":"not-an-object"}`,
+		`{"payload":{"lap":2},"options":{"timestamp":"not-a-time"}}`,
+	} {
+		request(http.MethodPost, path+"/update", a.key, invalid, http.StatusBadRequest)
+		request(http.MethodPost, path+"/end", a.key, invalid, http.StatusBadRequest)
+	}
+
+	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2}}`, http.StatusOK)
+	if !strings.Contains(updateResp, `"channelId":"channel-a"`) || !strings.Contains(updateResp, `"action":"update"`) || !strings.Contains(updateResp, `"status":"sent"`) {
+		t.Fatalf("unexpected broadcast update response: %s", updateResp)
+	}
+	endResp := request(http.MethodPost, path+"/end", a.key, `{"payload":{"lap":5}}`, http.StatusOK)
+	if !strings.Contains(endResp, `"channelId":"channel-a"`) || !strings.Contains(endResp, `"action":"end"`) || !strings.Contains(endResp, `"status":"sent"`) {
+		t.Fatalf("unexpected broadcast end response: %s", endResp)
+	}
+
+	// APNs auth failure marks route unready; subsequent broadcast fails closed (503) without contacting APNs.
+	rejectNextBroadcast.Store(true)
+	request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":6}}`, http.StatusBadGateway)
+	request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":7}}`, http.StatusServiceUnavailable)
+
+	if got := broadcastsA.Load(); got != 3 {
+		t.Fatalf("APNs broadcast calls = %d, want 3 (update, end, auth-rejected)", got)
+	}
+	if got := calls.Load(); got != 7 {
+		t.Fatalf("APNs calls = %d, want three provisions, one deletion, and three broadcasts", got)
 	}
 }
 

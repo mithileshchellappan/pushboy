@@ -89,6 +89,46 @@ func (s *Server) handleDeleteLAChannel(w http.ResponseWriter, r *http.Request, t
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleBroadcastLAChannelUpdate(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	s.handleBroadcastLAChannel(w, r, tenantID, model.LiveActivityActionUpdate)
+}
+
+func (s *Server) handleBroadcastLAChannelEnd(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+	s.handleBroadcastLAChannel(w, r, tenantID, model.LiveActivityActionEnd)
+}
+
+func (s *Server) handleBroadcastLAChannel(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID, action model.LiveActivityAction) {
+	activityID, err := decodedPathParam(r, "activityID")
+	if err != nil {
+		http.Error(w, "Invalid activityId", http.StatusBadRequest)
+		return
+	}
+	var payload, options json.RawMessage
+	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+		"payload": &payload,
+		"options": &options,
+	}) {
+		http.Error(w, "Invalid channel request", http.StatusBadRequest)
+		return
+	}
+	ch, err := s.channels.Broadcast(r.Context(), tenantID, activityID, action, payload, options)
+	if err != nil {
+		writeLAChannelError(w, r, err)
+		return
+	}
+	s.respond(w, r, struct {
+		ActivityID string                   `json:"activityId"`
+		ChannelID  string                   `json:"channelId"`
+		Action     model.LiveActivityAction `json:"action"`
+		Status     string                   `json:"status"`
+	}{
+		ActivityID: ch.ActivityID,
+		ChannelID:  ch.ChannelID,
+		Action:     action,
+		Status:     "sent",
+	}, http.StatusOK)
+}
+
 func writeLAChannelError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidTenantResource):

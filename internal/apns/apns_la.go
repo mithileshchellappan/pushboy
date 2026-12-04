@@ -59,17 +59,15 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 		}
 	}
 
-	contentState, err := decodeOptionalJSON(request.Payload)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid la payload: %w", err)
-	}
-
 	aps := map[string]any{
 		"timestamp": timestamp,
 		"event":     string(request.Action),
 	}
-	if contentState != nil {
-		aps["content-state"] = contentState
+	if trimmed := strings.TrimSpace(string(request.Payload)); trimmed != "" && trimmed != "null" {
+		if !json.Valid([]byte(trimmed)) {
+			return nil, nil, fmt.Errorf("invalid la payload")
+		}
+		aps["content-state"] = json.RawMessage(trimmed)
 	}
 
 	switch request.Action {
