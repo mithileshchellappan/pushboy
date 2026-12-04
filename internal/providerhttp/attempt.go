@@ -48,9 +48,9 @@ func Attempt(client *http.Client, req *http.Request, admit model.ProviderAdmissi
 }
 
 func ReadResponseBody(body io.ReadCloser) []byte {
-	defer body.Close()
 	const limit = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	_ = body.Close()
 	if err != nil || len(data) > limit {
 		return nil
 	}

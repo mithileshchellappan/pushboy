@@ -446,6 +446,7 @@ func (s *PostgresStore) ExpirePrivateLAClaims(ctx context.Context, limit int) er
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	type dispatchKey struct {
 		tenantID uuid.UUID
 		id       string
@@ -454,12 +455,10 @@ func (s *PostgresStore) ExpirePrivateLAClaims(ctx context.Context, limit int) er
 	for rows.Next() {
 		var key dispatchKey
 		if err := rows.Scan(&key.tenantID, &key.id); err != nil {
-			rows.Close()
 			return err
 		}
 		dispatches = append(dispatches, key)
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}

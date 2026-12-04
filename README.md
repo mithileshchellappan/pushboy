@@ -15,11 +15,11 @@ For the API that predates tenant authentication, use the [v0.1.0 release and its
 - [Project Status](#project-status) - current release scope
 - [Quick Start](#quick-start) - run the service locally
 - [Setup Guide](docs/setup.md) - detailed Docker, Postgres, APNS, and FCM setup
-- [Live Activity Broadcast Channels](docs/live-activity-broadcast-channels.md) - iOS channel and token integration
+- [Public APNs channel management](docs/setup.md#public-live-activity-channel-recovery) - provision, inspect, and delete channels
 - [Docker](#docker) - build and run the container
 - [Configuration](#configuration) - environment variables
 - [API Examples](#api-examples) - common curl flows
-- [Architecture](#architecture) - shared worker pool and storage boundaries
+- [Architecture](#architecture) - push and Live Activity delivery
 - [Comparison](#comparison) - Firebase, OneSignal, AWS SNS, and Gorush
 - [OpenAPI](#openapi) - machine-readable API spec
 - [Documentation](#documentation) - supporting project docs
@@ -31,16 +31,10 @@ APNS and FCM deliver to devices, but most apps still need a backend layer that o
 
 ## What It Does
 
-The features below describe the pre-tenant `v0.1.0` release.
-
-- Sends visible, silent, rich, and scheduled push notifications through APNS and FCM.
-- Tracks users, device tokens, topics, subscriptions, publish jobs, counters, and delivery receipts.
-- Supports user-scoped and topic-scoped fanout.
-- Supports APNS and FCM Live Activity flows through the same job pipeline.
-- Auto-subscribes new legacy users to a configurable broadcast topic.
-- Uses Postgres as the first-class storage backend today, with a `Store` interface for adding other databases.
-- Exposes a compact HTTP API with an OpenAPI 3.1 spec in [docs/openapi.yaml](docs/openapi.yaml).
-- Runs as a single binary or Docker container.
+- Manages users, installations, provider registrations, and topic memberships within each tenant.
+- Schedules user and topic push notifications and records their delivery receipts in PostgreSQL.
+- Dispatches installation-bound Live Activities and manages public APNs broadcast channels.
+- Runs as a single Go binary or Docker container. The [OpenAPI document](docs/openapi.yaml) describes the HTTP API.
 
 ## Project Status
 
@@ -128,40 +122,41 @@ The image runs as a non-root user, exposes port `8080`, copies Postgres migratio
 
 ## Configuration
 
-Use the [setup guide](docs/setup.md#configuration) for the tenant runtime. The global provider and Live Activity worker settings below describe the pre-tenant release.
+Copy [`.env.example`](.env.example) for a local process. Pushboy reads the process environment and fills missing values from `.env` in the working directory. Configure tenant APNs and FCM credentials through the [provider management API](docs/setup.md#tenant-provider-credentials).
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `SERVER_PORT` | `:8080` | HTTP bind address. Use a private network or gateway in production. |
-| `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | Postgres connection string. |
-| `WORKER_COUNT` | `10` | Master workers that fan out jobs into token batches. |
-| `SENDER_COUNT` | `2000` | Sender workers that call APNS/FCM. |
-| `JOB_QUEUE_SIZE` | `1000` | Buffer size for pending jobs. |
+| `SERVER_PORT` | `:8080` | HTTP bind address. |
+| `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by `migrate`, `bootstrap`, and `backfill-registrations`. Set it explicitly for backfill. |
+| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server, `migrate`, and `bootstrap`. |
+| `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
+| `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
+| `WORKER_COUNT` | `10` | Push workers that fan out jobs into token batches. |
+| `SENDER_COUNT` | `2000` | Push sender workers. |
+| `JOB_QUEUE_SIZE` | `1000` | Buffer for pending push jobs. |
 | `TASK_QUEUE_SIZE` | `10000` | Buffer between push fanout and senders. |
 | `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
-| `LA_JOB_QUEUE_SIZE` | `1000` | Buffer for pending Live Activity jobs. |
-| `LA_TASK_QUEUE_SIZE` | `5000` | Buffer between Live Activity fanout and senders. |
-| `LA_DLQ_QUEUE_SIZE` | `50000` | Buffer between Live Activity senders and outcome persistence. |
-| `BATCH_SIZE` | `5000` | Token batch size read from Postgres. |
-| `OUTCOME_BATCH_SIZE` | `1000` | Outcomes persisted per database flush. |
-| `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between outcome flushes. |
-| `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Maximum time to drain in-memory work during shutdown. |
-| `MAX_RETRY_NOTIFICATION` | `3` | Provider retries after the initial APNS or FCM attempt. |
-| `APNS_KEY_ID` | empty | Apple Developer key id. Enables APNS when present and readable. |
-| `APNS_TEAM_ID` | empty | Apple Developer team id. |
-| `APNS_BUNDLE_ID` | `APNS_TOPIC_ID` fallback | iOS bundle id. Live Activities use `<bundle>.push-type.liveactivity`. |
-| `APNS_KEY_PATH` | derived from key id | Path to the APNS `.p8` file. |
-| `APNS_USE_SANDBOX` | `false` | Set `true` for sandbox APNS. |
-| `APNS_CLIENT_POOL` | `8` | Push-lane APNs HTTP/2 client transports. |
-| `APNS_MAX_CONCURRENT` | `0` | Push-lane APNs in-flight cap; `0` derives from its pool. |
-| `LA_APNS_CLIENT_POOL` | `APNS_CLIENT_POOL` | Live Activity APNs HTTP/2 client transports. |
-| `LA_APNS_MAX_CONCURRENT` | `APNS_MAX_CONCURRENT` | Live Activity APNs in-flight cap. |
-| `FCM_KEY_PATH` | `keys/service-account.json` | Firebase service-account JSON. `project_id` is read from this file. |
-| `FCM_CLIENT_POOL` | `4` | Push-lane FCM HTTP client transports. |
-| `FCM_MAX_CONCURRENT` | `360` | Push-lane FCM in-flight cap; `0` derives from its pool. |
-| `LA_FCM_CLIENT_POOL` | `FCM_CLIENT_POOL` | Live Activity FCM HTTP client transports. |
-| `LA_FCM_MAX_CONCURRENT` | `FCM_MAX_CONCURRENT` | Live Activity FCM in-flight cap. |
-| `BROADCAST_TOPIC_NAME` | `broadcast` | New legacy users are subscribed to this topic when configured. |
+| `BATCH_SIZE` | `5000` | Token batch size read from PostgreSQL. |
+| `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
+| `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
+| `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |
+| `LA_WORKER_COUNT` | `5` | Private Live Activity fanout workers. |
+| `LA_SENDER_COUNT` | `300` | Private Live Activity sender workers. |
+| `LA_JOB_QUEUE_SIZE` | `1000` | Buffer for pending private Live Activity jobs. |
+| `LA_TASK_QUEUE_SIZE` | `5000` | Buffer between private Live Activity fanout and senders. |
+| `LA_QUEUE_SIZE` | unset | Compatibility fallback for either private Live Activity queue when its dedicated setting is omitted. |
+| `MAX_RETRY_NOTIFICATION` | `3` | Provider retries after the initial APNs or FCM attempt. |
+| `APNS_CLIENT_POOL` | `8` | Push-lane APNs HTTP/2 transports per provider route. |
+| `APNS_MAX_CONCURRENT` | `0` | Push-lane APNs in-flight cap. A value of `0` derives it from the pool size. |
+| `LA_APNS_CLIENT_POOL` | `APNS_CLIENT_POOL` | APNs transports for private Live Activities and channel management. |
+| `LA_APNS_MAX_CONCURRENT` | `APNS_MAX_CONCURRENT` | APNs Live Activity in-flight cap. |
+| `FCM_CLIENT_POOL` | `4` | Push-lane FCM HTTP transports per provider route. |
+| `FCM_MAX_CONCURRENT` | `360` | Push-lane FCM in-flight cap. A value of `0` derives it from the pool size. |
+| `LA_FCM_CLIENT_POOL` | `FCM_CLIENT_POOL` | FCM transports per private Live Activity provider route. |
+| `LA_FCM_MAX_CONCURRENT` | `FCM_MAX_CONCURRENT` | FCM Live Activity in-flight cap. |
+| `APNS_ENDPOINT` | empty | Test-only APNs endpoint override. Leave unset for normal operation. |
+
+The installer reads `PUSHBOY_VERSION` when choosing a checkout. It writes `PUSHBOY_IMAGE` and `PUSHBOY_COMPOSE_SERVICE` for Docker Compose when installing a release. The bundled Compose stack sets its own database URL and worker defaults. Use a Compose override to pass additional runtime settings into that container.
 
 ## API Examples
 
@@ -313,25 +308,16 @@ curl -X POST http://localhost:8080/v1/live-activity/jobs \
 
 ```mermaid
 flowchart LR
-    Client["App backend or trusted API caller"] --> API["Pushboy HTTP API"]
-    API --> Service["Service layer"]
-    Service --> Store["Store interface (Postgres)"]
-    Service --> JobPool["shared job pool"]
-    Scheduler["Scheduled job sweeper"] --> JobPool
-    JobPool --> Masters["master workers"]
-    Masters --> Store
-    Masters --> TaskPool["shared task pool"]
-    TaskPool --> Senders["sender workers"]
-    Senders --> APNS["APNS"]
-    Senders --> FCM["FCM HTTP v1"]
-    Senders --> OutcomePool["shared outcome pool"]
-    OutcomePool --> Outcomes["outcome worker"]
-    Outcomes --> Store
+    API["Tenant HTTP API"] --> DB[(PostgreSQL)]
+    DB --> Push["Push scheduler and workers"]
+    DB --> Activities["Live Activity scheduler and workers"]
+    Push --> Providers["Tenant APNs and FCM routes"]
+    Activities --> Providers
+    Push --> Outcomes["Push outcome worker"] --> DB
+    Activities -->|settle attempts| DB
 ```
 
-The shared pool is the important design choice. Push jobs and Live Activity dispatches enter the same job pipeline, then branch by `JobType`. Master workers page tokens from Postgres, sender workers call the platform transport, and the outcome worker writes receipts and counters back to Postgres.
-
-The `Pipeline[T]` and `Store` boundaries are intentionally small. Postgres has first-class support today, and another database can be added by implementing the `Store` interface. The in-process channel pipeline is the default queue today; Redis, Kafka, and other queue backends can be added behind the same pipeline boundary.
+PostgreSQL stores jobs, recipients, and receipts. One Pushboy process runs separate queues and worker pools for normal push and private Live Activities. Each send rechecks its provider route and recipient before calling APNs or FCM. The public channel management routes provision and delete APNs channels directly.
 
 ## Comparison
 
@@ -362,7 +348,7 @@ The API spec lives at [docs/openapi.yaml](docs/openapi.yaml).
 ## Documentation
 
 - [Setup guide](docs/setup.md)
-- [Live Activity broadcast channels](docs/live-activity-broadcast-channels.md)
+- [Public APNs channel management and recovery](docs/setup.md#public-live-activity-channel-recovery)
 - [OpenAPI spec](docs/openapi.yaml)
 - [Postman collection](pushboy.postman_collection.json)
 - [Security policy](SECURITY.md)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -22,23 +23,49 @@ type Server struct {
 	channels    *service.TenantLAChannels
 	providers   *storage.TenantProviderStore
 	jobPipeline pipeline.Pipeline[model.JobItem]
-	httpServer  *http.Server
+
+	mu         sync.Mutex
+	httpServer *http.Server
+	closed     bool
 }
 
-const immediateEnqueueTimeout = 2 * time.Second
+const (
+	immediateEnqueueTimeout = 2 * time.Second
+
+	httpReadHeaderTimeout = 10 * time.Second
+	httpReadTimeout       = 30 * time.Second
+	httpWriteTimeout      = 60 * time.Second
+	httpIdleTimeout       = 120 * time.Second
+)
 
 func New(store tenantStore, jobs pipeline.Pipeline[model.JobItem], channels *service.TenantLAChannels, providers *storage.TenantProviderStore) *Server {
 	return &Server{store: store, jobPipeline: jobs, channels: channels, providers: providers}
 }
 
+func (s *Server) newHTTPServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           s.setupRouter(),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+	}
+}
+
 func (s *Server) Start(addr string) error {
 	log.Printf("Starting server on %s", addr)
-	s.httpServer = &http.Server{
-		Addr:    addr,
-		Handler: s.setupRouter(),
-	}
+	srv := s.newHTTPServer(addr)
 
-	return s.httpServer.ListenAndServe()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return http.ErrServerClosed
+	}
+	s.httpServer = srv
+	s.mu.Unlock()
+
+	return srv.ListenAndServe()
 }
 
 func (s *Server) setupRouter() chi.Router {
@@ -116,7 +143,15 @@ func (s *Server) setupRouter() chi.Router {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	s.mu.Lock()
+	s.closed = true
+	srv := s.httpServer
+	s.mu.Unlock()
+
+	if srv == nil {
+		return nil
+	}
+	return srv.Shutdown(ctx)
 }
 
 func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) error {
@@ -145,7 +180,7 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) err
 
 // Health check
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
-	w.Write([]byte("pong"))
+	_, _ = w.Write([]byte("pong"))
 }
 
 func (s *Server) handleListUserNotifications(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {

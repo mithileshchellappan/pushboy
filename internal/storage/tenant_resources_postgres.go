@@ -202,7 +202,7 @@ func (s *PostgresStore) GetTenantUserProperties(ctx context.Context, tenantID, u
 }
 
 func validTenantUserPropertyNumberExpansion(document json.RawMessage) bool {
-	if bytes.IndexAny(document, "eE") < 0 {
+	if !bytes.ContainsAny(document, "eE") {
 		return true
 	}
 
@@ -212,7 +212,7 @@ func validTenantUserPropertyNumberExpansion(document json.RawMessage) bool {
 	for {
 		token, err := decoder.Token()
 		if err != nil {
-			return err == io.EOF
+			return errors.Is(err, io.EOF)
 		}
 		number, ok := token.(json.Number)
 		if !ok {

@@ -56,7 +56,11 @@ func main() {
 		log.Fatal(err)
 	}
 	if upgrade || bootstrap {
-		defer store.Close()
+		defer func() {
+			if err := store.Close(); err != nil {
+				log.Print("error closing database")
+			}
+		}()
 		if upgrade {
 			return
 		}
@@ -87,8 +91,9 @@ func main() {
 	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](cfg.TaskQueueSize)
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
-	scheduler := scheduler.New(store, jobPipeline, 10)
-	scheduler.Start(workerCtx)
+	pushScheduler := scheduler.New(store, jobPipeline, 10)
+	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
+	pushScheduler.Start(workerCtx)
 
 	var masterWg sync.WaitGroup
 	var senderWg sync.WaitGroup
@@ -97,9 +102,23 @@ func main() {
 		masterWg.Add(1)
 		master := workers.NewMaster[model.JobItem, model.SendTask](jobPipeline, taskPipeline, func(ctx context.Context,
 			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-			err := workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, emit)
+			pushScheduler.FanoutStarted(job.ID)
+			defer pushScheduler.FanoutComplete(job.ID)
+			err := workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, func(ctx context.Context, task model.SendTask) error {
+				pushScheduler.TaskQueued(job.ID)
+				if err := emit(ctx, task); err != nil {
+					pushScheduler.TaskComplete(job.ID)
+					return err
+				}
+				return nil
+			})
 			if err != nil {
-				return errors.Join(err, store.RecordTenantPushFanoutFailure(ctx, job.TenantID, job.ID))
+				if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+					return err
+				}
+				failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return errors.Join(err, store.RecordTenantPushFanoutFailure(failCtx, job.TenantID, job.ID))
 			}
 			return nil
 		})
@@ -111,10 +130,13 @@ func main() {
 
 	for range cfg.SenderCount {
 		senderWg.Add(1)
-		sender := workers.NewSender[model.SendTask, model.SendOutcome](taskPipeline, dlqPipeline, func(ctx context.Context, task model.SendTask) error {
+		sender := workers.NewSender(taskPipeline, func(ctx context.Context, task model.SendTask) error {
+			if task.Job != nil {
+				defer pushScheduler.TaskComplete(task.Job.ID)
+			}
 			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, dlqPipeline)
 		})
-		go func(m workers.SenderWorker[model.SendTask, model.SendOutcome]) {
+		go func(m workers.SenderWorker[model.SendTask]) {
 			defer senderWg.Done()
 			m.Start(workerCtx)
 		}(sender)
@@ -129,10 +151,10 @@ func main() {
 	}(outcomeWorker)
 
 	laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
-	httpServer := server.New(store, jobPipeline, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
+	httpServer := server.New(store, pushScheduler.WrapJobPipeline(jobPipeline), service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {
-		if err := httpServer.Start(cfg.ServerPort); err != nil && err != http.ErrServerClosed {
+		if err := httpServer.Start(cfg.ServerPort); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Could not start server: %v", err)
 		}
 	}()
@@ -148,30 +170,21 @@ func main() {
 	}
 	httpShutdownCancel()
 
-	scheduler.Stop()
-	stopLAScheduler()
-	shutdownCtx, cancel := newShutdownPhaseContext(shutdownTimeout)
-	defer cancel()
-	gracefulDone := make(chan struct{})
-
-	go func() {
-		drainChain(shutdownCtx, append([]drainStage{
+	if shutdownWorkers(
+		shutdownTimeout,
+		workerStop,
+		func() {
+			pushScheduler.Stop()
+			stopLAScheduler()
+		},
+		append([]drainStage{
 			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
 			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
 			{name: "outcome pipeline", pipe: dlqPipeline, workers: &outcomeWg},
-		}, laStages...))
-		if err := store.Close(); err != nil {
-			log.Printf("Error closing database: %v", err)
-		}
-		close(gracefulDone)
-	}()
-
-	select {
-	case <-gracefulDone:
+		}, laStages...),
+		store.Close,
+	) {
 		log.Printf("Gracefully Shutdown all workers.")
-	case <-shutdownCtx.Done():
-		log.Printf("Timed out waiting for outcome worker shutdown: %v", shutdownCtx.Err())
-		workerStop()
 	}
 
 	log.Println("Pushboy exiting. See ya!")

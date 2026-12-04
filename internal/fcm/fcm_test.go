@@ -52,7 +52,7 @@ func TestParseFCMError(t *testing.T) {
 }
 
 func TestSendMessageUsesConfiguredRetryLimit(t *testing.T) {
-	var attempts atomic.Int32
+	var attempts, admissions atomic.Int32
 	client := &Client{
 		httpClients: []*http.Client{{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -68,14 +68,24 @@ func TestSendMessageUsesConfiguredRetryLimit(t *testing.T) {
 		sem:        make(chan struct{}, 1),
 		projectID:  "project",
 		maxRetries: 1,
+		oauthGate:  make(chan struct{}, 1),
+		loadToken: func(context.Context) (*oauth2.Token, error) {
+			return &oauth2.Token{AccessToken: "fixture"}, nil
+		},
 	}
 
-	err := client.sendMessage(context.Background(), FcmMessage{Token: "token"})
-	if err == nil {
-		t.Fatal("sendMessage error = nil, want retry exhaustion")
+	err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error {
+		admissions.Add(1)
+		return nil
+	})
+	if !errors.Is(err, model.ErrProviderTransientRefusal) {
+		t.Fatalf("SendWithAdmission error = %v, want transient refusal after retry exhaustion", err)
 	}
 	if got := attempts.Load(); got != 2 {
 		t.Fatalf("attempts = %d, want initial attempt plus one retry", got)
+	}
+	if got := admissions.Load(); got != 2 {
+		t.Fatalf("admissions = %d, want one check per attempt", got)
 	}
 }
 
@@ -121,7 +131,7 @@ func TestSendWithAdmissionRunsAfterCapacityAndCredentialsAndBeforeRetry(t *testi
 		}
 		return nil
 	})
-	if err != model.ErrProviderAdmissionCheck || checks != 2 || attempts != 1 || len(sem) != 0 {
+	if !errors.Is(err, model.ErrProviderAdmissionCheck) || checks != 2 || attempts != 1 || len(sem) != 0 {
 		t.Fatalf("dispatch returned %v, checks=%d attempts=%d capacity=%d", err, checks, attempts, len(sem))
 	}
 }
@@ -167,7 +177,7 @@ func TestFCMTenantPushClassifiesFinalProviderRefusal(t *testing.T) {
 				checks++
 				return nil
 			})
-			if err != test.want || attempts != 2 || checks != 2 {
+			if !errors.Is(err, test.want) || attempts != 2 || checks != 2 {
 				t.Fatalf("send returned %v with %d attempts and %d admission checks, want %v and 2 each",
 					err, attempts, checks, test.want)
 			}
@@ -193,7 +203,7 @@ func TestFCMRejectedBearerRefresh(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts, checks, exchanges := 0, 0, 0
-			client := newClient("target-project", 1, 1, 0, nil)
+			client := newClient("target-project", 1, 1, 0)
 			client.oauthGate = make(chan struct{}, 1)
 			client.loadToken = func(context.Context) (*oauth2.Token, error) {
 				exchanges++
@@ -227,7 +237,7 @@ func TestFCMRejectedBearerRefresh(t *testing.T) {
 				}
 				return nil
 			})
-			if err != tc.want || attempts != tc.attempts || checks != tc.checks || exchanges != tc.exchanges {
+			if !errors.Is(err, tc.want) || attempts != tc.attempts || checks != tc.checks || exchanges != tc.exchanges {
 				t.Fatalf("send returned %v, attempts=%d checks=%d exchanges=%d", err, attempts, checks, exchanges)
 			}
 			if tc.repeat && client.oauthToken.Load() != nil {
@@ -251,7 +261,7 @@ func TestFCMTransportAndOAuthErrorsRedactRawText(t *testing.T) {
 		sem:       make(chan struct{}, 1),
 		projectID: "configured-project",
 	}
-	if err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit); err != model.ErrProviderOutcomeUnknown {
+	if err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit); !errors.Is(err, model.ErrProviderOutcomeUnknown) || err.Error() != model.ErrProviderOutcomeUnknown.Error() {
 		t.Fatalf("transport error = %v, want safe unknown outcome", err)
 	}
 	client.oauthToken.Store(nil)
@@ -262,7 +272,7 @@ func TestFCMTransportAndOAuthErrorsRedactRawText(t *testing.T) {
 			ErrorCode: "invalid_grant",
 		}
 	}
-	if err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit); err != model.ErrProviderUnavailable {
+	if err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit); !errors.Is(err, model.ErrProviderUnavailable) || err.Error() != model.ErrProviderUnavailable.Error() {
 		t.Fatalf("OAuth error = %v, want provider unavailable", err)
 	}
 	client.loadToken = func(context.Context) (*oauth2.Token, error) {
@@ -272,7 +282,7 @@ func TestFCMTransportAndOAuthErrorsRedactRawText(t *testing.T) {
 		t.Fatal("admission ran after OAuth timeout")
 		return nil
 	}
-	if err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit); err != model.ErrProviderUnavailable {
+	if err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit); !errors.Is(err, model.ErrProviderUnavailable) || err.Error() != model.ErrProviderUnavailable.Error() {
 		t.Fatalf("OAuth timeout = %v, want provider unavailable", err)
 	}
 }
@@ -301,7 +311,7 @@ func TestFCMLostReplyDoesNotRetryOrLoseUncertainty(t *testing.T) {
 		}
 		return nil
 	})
-	if err != model.ErrProviderOutcomeUnknown || attempts != 1 || checks != 1 || len(client.sem) != 0 {
+	if !errors.Is(err, model.ErrProviderOutcomeUnknown) || attempts != 1 || checks != 1 || len(client.sem) != 0 {
 		t.Fatalf("lost reply returned %v, attempts=%d checks=%d capacity=%d", err, attempts, checks, len(client.sem))
 	}
 }
@@ -369,7 +379,7 @@ func TestFCMOAuthCredentialRejection(t *testing.T) {
 				t.Fatal("admission ran after OAuth exchange failed")
 				return nil
 			})
-			if err != tc.want {
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("OAuth exchange returned %v, want %v", err, tc.want)
 			}
 		})
@@ -638,6 +648,63 @@ func TestLiveActivityFCMCollapseKey(t *testing.T) {
 			}
 			if err := client.SendLiveActivityWithAdmission(t.Context(), "synthetic-token", request, admit); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		retryAfter   string
+		wantErr      error
+		wantAttempts int
+		minElapsed   time.Duration
+		maxElapsed   time.Duration
+	}{
+		{"zero Retry-After retries without default backoff", http.StatusServiceUnavailable, "0", nil, 2, 0, 400 * time.Millisecond},
+		{"short Retry-After within inline cap waits and retries", http.StatusTooManyRequests, "1", nil, 2, 900 * time.Millisecond, 2 * time.Second},
+		{"long Retry-After stops inline retry immediately", http.StatusTooManyRequests, "60", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
+		{"429 without Retry-After stops inline retry immediately", http.StatusTooManyRequests, "", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			client := &Client{
+				httpClients: []*http.Client{{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					attempts++
+					if attempts == 1 {
+						header := http.Header{}
+						if tc.retryAfter != "" {
+							header.Set("Retry-After", tc.retryAfter)
+						}
+						return &http.Response{
+							StatusCode: tc.status,
+							Header:     header,
+							Body:       io.NopCloser(strings.NewReader("{}")),
+						}, nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})}},
+				oauthGate: make(chan struct{}, 1),
+				loadToken: func(context.Context) (*oauth2.Token, error) {
+					return &oauth2.Token{AccessToken: "synthetic"}, nil
+				},
+				sem:        make(chan struct{}, 1),
+				projectID:  "project",
+				maxRetries: 2,
+			}
+			start := time.Now()
+			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("SendWithAdmission error = %v, want %v", err, tc.wantErr)
+			}
+			if attempts != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts, tc.wantAttempts)
+			}
+			elapsed := time.Since(start)
+			if elapsed < tc.minElapsed || elapsed > tc.maxElapsed {
+				t.Fatalf("elapsed = %v, want between %v and %v", elapsed, tc.minElapsed, tc.maxElapsed)
 			}
 		})
 	}

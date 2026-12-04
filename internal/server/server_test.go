@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -128,5 +129,53 @@ func TestNotificationRequestJSON(t *testing.T) {
 				t.Fatalf("got %d %q and job %+v, want a scheduled job with custom data", res.Code, res.Body.String(), job)
 			}
 		})
+	}
+}
+
+func TestNewHTTPServerConfiguresTimeouts(t *testing.T) {
+	srv := New(nil, nil, nil, nil).newHTTPServer("127.0.0.1:8080")
+
+	if srv.Addr != "127.0.0.1:8080" || srv.Handler == nil {
+		t.Fatalf("unexpected server config: addr=%q handler=%v", srv.Addr, srv.Handler)
+	}
+	if srv.ReadHeaderTimeout != httpReadHeaderTimeout ||
+		srv.ReadTimeout != httpReadTimeout ||
+		srv.WriteTimeout != httpWriteTimeout ||
+		srv.IdleTimeout != httpIdleTimeout {
+		t.Fatalf("unexpected HTTP timeouts: readHeader=%v read=%v write=%v idle=%v",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout)
+	}
+}
+
+func TestServerShutdownBeforeStart(t *testing.T) {
+	srv := New(nil, nil, nil, nil)
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown before Start returned %v, want nil", err)
+	}
+	if err := srv.Start("127.0.0.1:0"); !errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("Start after Shutdown returned %v, want %v", err, http.ErrServerClosed)
+	}
+}
+
+func TestServerStartAndShutdownConcurrently(t *testing.T) {
+	srv := New(nil, nil, nil, nil)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Start("127.0.0.1:0")
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown returned %v, want nil", err)
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("Start returned %v, want %v", err, http.ErrServerClosed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after Shutdown")
 	}
 }

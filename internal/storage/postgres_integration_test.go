@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,7 +108,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	}
 
 	if store, err := OpenPostgresStore(dsn.String(), false, 50); err == nil {
-		store.Close()
+		_ = store.Close()
 		t.Fatal("starting the server upgraded an existing schema")
 	}
 	store, err := OpenPostgresStore(dsn.String(), true, 50)
@@ -115,7 +117,13 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	job, err := store.GetJobStatus(ctx, "legacy-job")
+	readJob := func() (*PublishJob, error) {
+		return scanPublishJob(store.db.QueryRowContext(ctx, `
+			SELECT id, topic_id, COALESCE(user_id, ''), payload, status, total_count, success_count,
+			    failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+			FROM publish_jobs WHERE id = 'legacy-job' AND tenant_id IS NULL`))
+	}
+	job, err := readJob()
 	if err != nil {
 		t.Fatalf("read migrated job: %v", err)
 	}
@@ -143,7 +151,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("apply batch with completion blocked: %v", err)
 	}
 
-	job, err = store.GetJobStatus(ctx, job.ID)
+	job, err = readJob()
 	if err != nil {
 		t.Fatalf("read job after rollback: %v", err)
 	}
@@ -163,7 +171,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	if err := store.ApplyPushOutcomeBatch(ctx, receipts); err != nil {
 		t.Fatalf("retry batch: %v", err)
 	}
-	job, err = store.GetJobStatus(ctx, job.ID)
+	job, err = readJob()
 	if err != nil {
 		t.Fatalf("read job after retry: %v", err)
 	}
@@ -176,6 +184,70 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		SELECT count(*) FROM delivery_receipts WHERE job_id = 'legacy-job'
 	`).Scan(&receiptCount); err != nil || receiptCount != 2 {
 		t.Fatalf("receipt count after retry = %d, error = %v", receiptCount, err)
+	}
+
+	// Failure receipts referencing a deleted legacy job must be ignored instead of
+	// triggering a foreign-key violation that wedges the batch.
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
+		ID:           "deleted-job-receipt",
+		JobID:        "deleted-legacy-job",
+		TokenID:      "new-token",
+		Status:       model.DeliveryStatusFailed,
+		DispatchedAt: wantTime,
+	}}); err != nil {
+		t.Fatalf("apply receipt for deleted legacy job: %v", err)
+	}
+}
+
+func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+		t.Fatalf("migrate test schema: %v", err)
+	}
+	store := &PostgresStore{db: db}
+
+	ctx := t.Context()
+	var tenantID uuid.UUID
+	if err := store.BootstrapTenant(ctx, "sched-limit-"+uuid.NewString(), func(tenant Tenant, _ string) error {
+		tenantID = tenant.ID
+		return nil
+	}); err != nil {
+		t.Fatalf("bootstrap tenant: %v", err)
+	}
+
+	user, err := store.CreateTenantUser(ctx, tenantID, nil, nil)
+	if err != nil {
+		t.Fatalf("create tenant user: %v", err)
+	}
+
+	totalJobs := ScheduledJobsBatchLimit + 2
+	past := time.Now().UTC().Add(-time.Minute)
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO publish_jobs (id, tenant_id, user_uid, payload, status, total_count, success_count, failure_count, created_at, scheduled_at)
+		SELECT 'sched-' || g::text, $1::uuid, $2::uuid, '{"title":"hi","body":"due"}'::jsonb, 'SCHEDULED', 0, 0, 0, $3::timestamptz, $3::timestamptz + (g * interval '1 millisecond')
+		FROM generate_series(1, $4) AS g
+	`, tenantID, user.UID, past, totalJobs); err != nil {
+		t.Fatalf("seed due scheduled jobs: %v", err)
+	}
+
+	first, err := store.GetScheduledJobs(ctx)
+	if err != nil {
+		t.Fatalf("first GetScheduledJobs: %v", err)
+	}
+	if len(first) != ScheduledJobsBatchLimit {
+		t.Fatalf("first GetScheduledJobs len = %d, want %d", len(first), ScheduledJobsBatchLimit)
+	}
+
+	second, err := store.GetScheduledJobs(ctx)
+	if err != nil {
+		t.Fatalf("second GetScheduledJobs: %v", err)
+	}
+	if len(second) != 2 {
+		t.Fatalf("second GetScheduledJobs len = %d, want 2", len(second))
+	}
+	gotSecond := map[string]bool{second[0].ID: true, second[1].ID: true}
+	if !gotSecond["sched-501"] || !gotSecond["sched-502"] {
+		t.Fatalf("second batch IDs = [%s %s], want sched-501 and sched-502 (oldest first)", second[0].ID, second[1].ID)
 	}
 }
 
@@ -194,4 +266,38 @@ func TestPostgresRefusesUnversionedData(t *testing.T) {
 	if err := db.QueryRow("SELECT id = 'retained' AND to_regclass('topics') IS NULL FROM users").Scan(&intact); err != nil || !intact {
 		t.Fatalf("unversioned data preserved = %t, err = %v", intact, err)
 	}
+}
+
+func runConcurrently(count int, run func(int)) {
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for i := 0; i < count; i++ {
+		group.Add(1)
+		go func(i int) {
+			defer group.Done()
+			<-start
+			run(i)
+		}(i)
+	}
+	close(start)
+	group.Wait()
+}
+
+func openPostgresTestStore(t testing.TB, databaseURL string) *PostgresStore {
+	t.Helper()
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("get working directory: %v", err)
+	}
+	if err := os.Chdir(filepath.Clean(filepath.Join(workingDirectory, "..", ".."))); err != nil {
+		t.Fatalf("change to repository root: %v", err)
+	}
+	store, storeErr := OpenPostgresStore(databaseURL, false, 50)
+	if err := os.Chdir(workingDirectory); err != nil {
+		t.Fatalf("restore working directory: %v", err)
+	}
+	if storeErr != nil {
+		t.Fatalf("create store: %v", storeErr)
+	}
+	return store
 }

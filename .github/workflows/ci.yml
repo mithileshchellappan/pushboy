@@ -46,63 +46,42 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Check formatting
-        run: |
-          unformatted="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
-          if [ -n "$unformatted" ]; then
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: Check module tidiness
-        run: go mod tidy -diff
-
-      - name: Migrate the shared test database
-        run: DATABASE_URL="$PUSHBOY_TEST_DATABASE_URL" go run ./cmd/pushboy migrate
-
-      - name: Test and race test including required PostgreSQL integration
-        shell: bash
-        run: |
-          run_go_tests() {
-            local results="$RUNNER_TEMP/go-test.json"
-            go test -json -count=1 "$@" ./... | tee "$results" | jq -j '.Output // empty'
-            if ! jq -es '. as $events |
-                all([
-                  ["storage", "TestPostgresLegacyPublishJob"],
-                  ["storage", "TestPostgresLegacyUpgradeToLatest/empty"],
-                  ["storage", "TestPostgresLegacyUpgradeToLatest/populated"],
-                  ["storage", "TestPostgresResourceConsolidation/from-16"],
-                  ["storage", "TestPostgresResourceConsolidation/from-25"],
-                  ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
-                  ["storage", "TestPostgresTenantTopicPublishMigration"],
-                  ["storage", "TestPostgresTenantLiveActivityRegistrationMigration"],
-                  ["storage", "TestPostgresPrivateLAMigrationPreservesLegacyAssociation"],
-                  ["storage", "TestPostgresPrivateLAOwnershipAndLateOutcomes"],
-                  ["storage", "TestPostgresPrivateLAAPNSBindingAndAdmission"],
-                  ["storage", "TestPostgresPrivateLAFCMTopicMembershipAndEndpointReuse"],
-                  ["server", "TestTenantUserSendIsolation"],
-                  ["server", "TestTenantTopicPublish"],
-                  ["server", "TestTenantTopicCRUD"],
-                  ["server", "TestTenantServerKeyManagement"],
-                  ["server", "TestTenantLiveActivityChannelHTTP"],
-                  ["server", "TestTenantLiveActivityRegistrationHTTP"]
-                ][]; . as [$package, $test] |
-                  any($events[]; .Action == "pass" and
-                    .Package == ("github.com/mithileshchellappan/pushboy/internal/" + $package) and
-                    .Test == $test))' "$results" > /dev/null; then
-              echo "::error::Required PostgreSQL integration test did not pass"
-              return 1
-            fi
-          }
-
-          run_go_tests
-          run_go_tests -race
-
-      - name: Vet
-        run: go vet ./...
+      - name: Run tests and race tests against PostgreSQL
+        run: make test
 
       - name: Build binary
         run: go build -trimpath -o /tmp/pushboy ./cmd/pushboy
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install golangci-lint
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo lint.tar.gz https://github.com/golangci/golangci-lint/releases/download/v2.11.4/golangci-lint-2.11.4-linux-amd64.tar.gz
+          echo '200c5b7503f67b59a6743ccf32133026c174e272b930ee79aa2aa6f37aca7ef1  lint.tar.gz' | sha256sum --check
+          tar -xzf lint.tar.gz --strip-components=1 golangci-lint-2.11.4-linux-amd64/golangci-lint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: make lint
+
+  deadcode:
+    name: Deadcode
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+      - run: make deadcode
+        env:
+          DEADCODE_BASE: ${{ github.event.pull_request.base.sha }}
 
   openapi:
     name: OpenAPI

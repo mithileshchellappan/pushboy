@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
@@ -93,7 +94,7 @@ func TestPostgresUserPushRegistrationInvalidationWaitsForOwnership(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer transfer.Rollback()
+	defer func() { _ = transfer.Rollback() }()
 	var blocker int
 	err = transfer.QueryRowContext(ctx, `
 		UPDATE tenant_devices SET user_uid = $3, ownership_version = ownership_version + 1
@@ -281,7 +282,7 @@ func TestPostgresConcurrentPushRegistrationScopes(t *testing.T) {
 	}
 	registrations := make([]TenantPushRegistration, 2)
 	errs := make([]error, 2)
-	runLAChannelConcurrent(2, func(i int) {
+	runConcurrently(2, func(i int) {
 		registrations[i], errs[i] = store.RegisterPush(ctx, tenant, ids[i], changes[i])
 	})
 	winner, loser := 0, 1
@@ -313,7 +314,7 @@ func TestPostgresConcurrentPushRegistrationScopes(t *testing.T) {
 	if err != nil || onOtherRoute.ID == registrations[winner].ID {
 		t.Fatalf("same endpoint on another provider route: %+v, %v", onOtherRoute, err)
 	}
-	runLAChannelConcurrent(2, func(i int) {
+	runConcurrently(2, func(i int) {
 		registrations[i], errs[i] = store.RegisterPush(ctx, tenant, ids[loser], changes[loser])
 	})
 	for i, retry := range registrations {
@@ -323,35 +324,24 @@ func TestPostgresConcurrentPushRegistrationScopes(t *testing.T) {
 	}
 }
 
-func TestPostgresPushRegistrationPreservesLegacyFanoutAndOutcomes(t *testing.T) {
+func TestPostgresPushRegistrationPreservesLegacyToken(t *testing.T) {
 	ctx := t.Context()
 	store := tenantKeyManagementStore(t)
 	tenant := pushRegistrationTestTenant(t, store)
 	device := enrollPushRegistrationTestDevice(t, store, tenant)
 	provider := pushRegistrationTestProvider(t, store, tenant, model.APNS, "sandbox", "com.example.app")
-	userID, topicID := device.UID.String(), uuid.NewString()
-	if _, err := store.CreateUser(ctx, &User{ID: userID}); err != nil {
+	userID := device.UID.String()
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO users (id) VALUES ($1)`, userID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := store.DeleteUser(context.Background(), userID); err != nil {
+		if _, err := store.db.Exec(`DELETE FROM users WHERE tenant_id IS NULL AND id = $1`, userID); err != nil {
 			t.Error(err)
 		}
 	})
-	if err := store.CreateTopic(ctx, &Topic{ID: topicID, Name: topicID}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := store.DeleteTopic(context.Background(), topicID); err != nil {
-			t.Error(err)
-		}
-	})
-	if _, err := store.SubscribeUserToTopic(ctx, &UserTopicSubscription{ID: uuid.NewString(), UserID: userID, TopicID: topicID}); err != nil {
-		t.Fatal(err)
-	}
 	token := strings.ReplaceAll(uuid.NewString(), "-", "") + strings.Repeat("ac", 16)
-	legacy := Token{ID: uuid.NewString(), UserID: userID, Platform: model.APNS, Token: token}
-	if _, err := store.CreateToken(ctx, &legacy); err != nil {
+	legacyID := uuid.NewString()
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO tokens (id, user_id, platform, token, created_at) VALUES ($1, $2, 'apns', $3, now())`, legacyID, userID, token); err != nil {
 		t.Fatal(err)
 	}
 	registered, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
@@ -360,67 +350,16 @@ func TestPostgresPushRegistrationPreservesLegacyFanoutAndOutcomes(t *testing.T) 
 	if err != nil {
 		t.Fatalf("tenant registration with same value as unscoped token: %v", err)
 	}
-	if _, err := store.CreateToken(ctx, &Token{ID: uuid.NewString(), UserID: userID, Platform: model.FCM, Token: token}); !errors.Is(err, Errors.AlreadyExists) {
+	var pgErr *pq.Error
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO tokens (id, user_id, platform, token, created_at) VALUES ($1, $2, 'fcm', $3, now())`, uuid.NewString(), userID, token); !errors.As(err, &pgErr) || pgErr.Code != "23505" {
 		t.Fatalf("legacy global uniqueness changed: %v", err)
 	}
-	for _, page := range []struct {
-		scope string
-		read  func(context.Context, string, string, int) (*TokenBatch, error)
-		count func(context.Context, string) (int, error)
-	}{
-		{userID, store.GetTokenBatchForUser, store.GetTokenCountForUser},
-		{topicID, store.GetTokenBatchForTopic, store.GetTokenCountForTopic},
-	} {
-		if count, err := page.count(ctx, page.scope); err != nil || count != 1 {
-			t.Fatalf("legacy audience count: %d, %v", count, err)
-		}
-		batch, err := page.read(ctx, page.scope, "", 1)
-		if err != nil || len(batch.Tokens) != 1 || batch.HasMore || batch.Tokens[0].ID != legacy.ID {
-			t.Fatalf("legacy fanout recipients changed: %+v, %v", batch, err)
-		}
-	}
-	if rows, err := store.GetTokensByUserID(ctx, userID); err != nil || len(rows) != 1 || rows[0].ID != legacy.ID {
-		t.Fatalf("legacy token list leaked: %+v, %v", rows, err)
-	}
-	if err := store.DeleteToken(ctx, registered.ID.String()); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("legacy delete by public ID reached tenant registration: %v", err)
+	var legacyToken string
+	if err := store.db.QueryRowContext(ctx, `SELECT token FROM tokens WHERE tenant_id IS NULL AND id = $1`, legacyID).Scan(&legacyToken); err != nil || legacyToken != token {
+		t.Fatalf("legacy token changed after registration: %v", err)
 	}
 	var internalID string
-	if err := store.db.QueryRowContext(ctx, `SELECT id FROM tokens WHERE registration_id = $1`, registered.ID).Scan(&internalID); err != nil || internalID == registered.ID.String() {
+	if err := store.db.QueryRowContext(ctx, `SELECT id FROM tokens WHERE tenant_id = $1 AND registration_id = $2`, tenant, registered.ID).Scan(&internalID); err != nil || internalID == registered.ID.String() || internalID == legacyID {
 		t.Fatalf("tenant registration shares public and internal IDs: %v", err)
-	}
-	if err := store.DeleteToken(ctx, internalID); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("legacy delete by internal ID reached tenant registration: %v", err)
-	}
-	if err := store.SoftDeleteToken(ctx, internalID); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("legacy provider invalidation reached tenant registration: %v", err)
-	}
-	if err := store.BulkSoftDeleteToken(ctx, []string{internalID, legacy.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current != registered {
-		t.Fatalf("legacy invalidation changed tenant registration: %+v, %v", current, err)
-	}
-	if count, err := store.GetTokenCountForTopic(ctx, topicID); err != nil || count != 0 {
-		t.Fatalf("legacy invalidation lost effect: %d, %v", count, err)
-	}
-	job, err := store.CreatePublishJob(ctx, &PublishJob{ID: uuid.NewString(), TopicID: topicID, Status: model.NotificationJobStatusQueued})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.FinalizeJobDispatch(ctx, job.ID, 1); err != nil {
-		t.Fatal(err)
-	}
-	receipt := model.DeliveryReceipt{ID: uuid.NewString(), JobID: job.ID, TokenID: legacy.ID, Status: model.DeliveryStatusFailed}
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{receipt}); err != nil {
-		t.Fatal(err)
-	}
-	finished, err := store.GetJobStatus(ctx, job.ID)
-	if err != nil || finished.Status != model.NotificationJobStatusCompleted || finished.FailureCount != 1 {
-		t.Fatalf("legacy job outcome changed: %+v, %v", finished, err)
-	}
-	var receiptToken string
-	if err := store.db.QueryRowContext(ctx, `SELECT token_id FROM delivery_receipts WHERE id = $1`, receipt.ID).Scan(&receiptToken); err != nil || receiptToken != legacy.ID {
-		t.Fatalf("legacy receipt changed: %v", err)
 	}
 }

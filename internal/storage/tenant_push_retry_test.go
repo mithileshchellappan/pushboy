@@ -115,7 +115,7 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer lock.Rollback()
+		defer func() { _ = lock.Rollback() }()
 		if _, err := lock.ExecContext(ctx, `SELECT id FROM publish_jobs WHERE id = $1 FOR UPDATE`, job.ID); err != nil {
 			t.Fatal(err)
 		}

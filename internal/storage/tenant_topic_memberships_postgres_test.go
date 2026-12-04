@@ -78,7 +78,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 	for _, subscribed := range []bool{true, false} {
 		lanes := []string{TopicMembershipLaneNormal, TopicMembershipLaneLiveActivity}
 		results := make([]error, len(lanes))
-		runLAChannelConcurrent(len(lanes), func(i int) {
+		runConcurrently(len(lanes), func(i int) {
 			results[i] = store.SetTenantTopicMembership(ctx, tenantID, user.UID, "alerts", lanes[i], subscribed)
 		})
 		for _, err := range results {
@@ -103,7 +103,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	var deleteErr, subscribeErr error
-	runLAChannelConcurrent(2, func(i int) {
+	runConcurrently(2, func(i int) {
 		if i == 0 {
 			deleteErr = store.DeleteTenantUser(ctx, tenantID, user.UID)
 		} else {

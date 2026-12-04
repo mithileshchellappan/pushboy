@@ -3,106 +3,166 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/mithileshchellappan/pushboy/internal/apns"
+	"github.com/mithileshchellappan/pushboy/internal/dispatch"
+	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
-var (
-	ErrLAChannelUnavailable    = errors.New("live activity channel provider is unavailable")
-	ErrLAChannelConflict       = errors.New("live activity channel conflicts with the existing activity scope or state")
-	ErrLAChannelLookupFailed   = errors.New("live activity channel lookup failed")
-	ErrLAChannelProviderFailed = errors.New("live activity channel provider failed")
+var ErrLAChannelProviderFailed = errors.New("live activity channel provider failed")
+
+type TenantLAChannels struct {
+	store  *storage.PostgresStore
+	routes *dispatch.TenantChannelRouter
+}
+
+const (
+	tenantLAChannelRequestTimeout     = 30 * time.Second
+	tenantLAChannelSaveTimeout        = 2 * time.Second
+	tenantLAChannelActivationAttempts = 2
+	tenantLAChannelProvisioningGrace  = tenantLAChannelRequestTimeout + (tenantLAChannelActivationAttempts+1)*tenantLAChannelSaveTimeout
 )
 
-type LAChannelClient interface {
-	CreateLiveActivityChannel(ctx context.Context) (string, error)
-	DeleteLiveActivityChannel(ctx context.Context, channelID string) error
+func NewTenantLAChannels(store *storage.PostgresStore, routes *dispatch.TenantChannelRouter) *TenantLAChannels {
+	return &TenantLAChannels{store: store, routes: routes}
 }
 
-// Channel deletion is one locked remote-and-local operation. A detached timeout
-// lets it finish after the HTTP caller disconnects and bounds APNs semaphore
-// waiting plus its 10-second HTTP timeout. Remote success immediately before
-// this deadline still has the unavoidable risk of a failed database commit.
-const laChannelDeleteTimeout = 30 * time.Second
-
-func laChannelDeleteContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), laChannelDeleteTimeout)
-}
-
-func (s *PushboyService) createLAChannel(ctx context.Context) (string, error) {
-	if s.laChannelClient == nil {
-		return "", ErrLAChannelUnavailable
+func (s *TenantLAChannels) Provision(ctx context.Context, tenantID uuid.UUID, requested storage.TenantLAChannel, public bool) (storage.TenantLAChannel, bool, error) {
+	if !public {
+		return storage.TenantLAChannel{}, false, storage.ErrInvalidTenantResource
 	}
-	channelID, err := s.laChannelClient.CreateLiveActivityChannel(ctx)
+	existing, err := s.store.MatchTenantLAChannel(ctx, tenantID, requested)
+	if !errors.Is(err, storage.Errors.NotFound) {
+		return existing, false, err
+	}
+	ref := model.ProviderRef{TenantID: tenantID, RouteID: requested.ProviderConfigID}
+	client, err := s.routes.Resolve(ctx, ref)
 	if err != nil {
-		return "", fmt.Errorf("%w: create APNs live activity channel: %w", ErrLAChannelProviderFailed, err)
-	}
-	if channelID == "" {
-		return "", fmt.Errorf("%w: APNs returned an empty channel ID", ErrLAChannelProviderFailed)
-	}
-	return channelID, nil
-}
-
-func (s *PushboyService) ProvisionLAChannel(
-	ctx context.Context,
-	activityID string,
-	topicID string,
-) (*storage.LiveActivityChannel, bool, error) {
-	if activityID == "" {
-		return nil, false, errors.New("activityId is required")
-	}
-	if topicID == "" {
-		return nil, false, errors.New("topicId is required")
-	}
-
-	channel, created, err := s.store.EnsureLAChannel(
-		ctx,
-		activityID,
-		topicID,
-		s.createLAChannel,
-	)
-	if err != nil {
-		if errors.Is(err, storage.Errors.Conflict) {
-			return nil, false, ErrLAChannelConflict
+		if targetErr := s.store.CheckTenantLAChannelTarget(ctx, tenantID, requested); targetErr != nil {
+			return storage.TenantLAChannel{}, false, targetErr
 		}
-		return nil, false, err
+		return storage.TenantLAChannel{}, false, err
 	}
-	if channel.TopicID != topicID {
-		return nil, false, ErrLAChannelConflict
-	}
-	return channel, created, nil
-}
-
-func (s *PushboyService) GetLAChannel(
-	ctx context.Context,
-	activityID string,
-) (*storage.LiveActivityChannel, error) {
-	if activityID == "" {
-		return nil, errors.New("activityId is required")
-	}
-	return s.store.GetLAChannelByActivityID(ctx, activityID)
-}
-
-func (s *PushboyService) DeleteLAChannel(ctx context.Context, activityID string) error {
-	if s.laChannelClient == nil {
-		return ErrLAChannelUnavailable
-	}
-	if activityID == "" {
-		return errors.New("activityId is required")
+	createDeadline := time.Now().Add(tenantLAChannelRequestTimeout)
+	channel, reserved, err := s.store.ReserveTenantLAChannel(ctx, tenantID, requested, client.CredentialVersion())
+	if err != nil || !reserved {
+		return channel, false, err
 	}
 
-	deleteCtx, cancel := laChannelDeleteContext(ctx)
+	createCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), createDeadline)
 	defer cancel()
-	return s.store.DeleteLAChannel(
-		deleteCtx,
-		activityID,
-		func(ctx context.Context, channelID string) error {
-			if err := s.laChannelClient.DeleteLiveActivityChannel(ctx, channelID); err != nil {
-				return fmt.Errorf("%w: delete APNs live activity channel: %w", ErrLAChannelProviderFailed, err)
-			}
-			return nil
-		},
-	)
+	err = s.store.AdmitTenantLAChannelOperation(createCtx, tenantID, channel, client.CredentialVersion())
+	if !time.Now().Before(createDeadline) {
+		err = storage.ErrProviderRouteUnavailable
+	}
+	if err != nil {
+		return s.releaseProvision(ctx, tenantID, channel, err)
+	}
+	channelID, err := client.CreateLiveActivityChannel(createCtx)
+
+	if errors.Is(err, apns.ErrChannelRequestRejected) {
+		providerErr := s.routes.ObserveResult(createCtx, ref, client.CredentialVersion(), err)
+		return s.releaseProvision(ctx, tenantID, channel, tenantLAChannelProviderError(providerErr))
+	}
+
+	if err != nil {
+		return s.uncertainProvision(ctx, tenantID, channel, channelID)
+	}
+
+	for range tenantLAChannelActivationAttempts {
+		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
+		active, err := s.store.RecordTenantLAChannel(saveCtx, tenantID, channel, channelID, storage.TenantLAChannelActive)
+		saveCancel()
+		if err == nil {
+			return active, true, nil
+		}
+	}
+	return s.uncertainProvision(ctx, tenantID, channel, channelID)
+}
+
+func (s *TenantLAChannels) releaseProvision(ctx context.Context, tenantID uuid.UUID, channel storage.TenantLAChannel, result error) (storage.TenantLAChannel, bool, error) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
+	defer cancel()
+	if err := s.store.ReleaseTenantLAChannel(saveCtx, tenantID, channel); err != nil {
+		return s.uncertainProvision(ctx, tenantID, channel, "")
+	}
+	return storage.TenantLAChannel{}, false, result
+}
+
+func (s *TenantLAChannels) uncertainProvision(ctx context.Context, tenantID uuid.UUID, channel storage.TenantLAChannel, channelID string) (storage.TenantLAChannel, bool, error) {
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
+	recorded, err := s.store.RecordTenantLAChannel(saveCtx, tenantID, channel, channelID, storage.TenantLAChannelAmbiguous)
+	saveCancel()
+	if err == nil {
+		return recorded, false, nil
+	}
+
+	readCtx, readCancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelSaveTimeout)
+	defer readCancel()
+	current, err := s.store.GetTenantLAChannel(readCtx, tenantID, channel.ActivityID)
+	if err == nil && current.ProvisioningID == channel.ProvisioningID && current.ChannelID == channelID {
+		return current, current.State == storage.TenantLAChannelActive, nil
+	}
+	if channelID != "" {
+		log.Printf("Could not record public APNs channel %q for tenant %s, route %s, activity %q, provisioning %s",
+			channelID, tenantID, channel.ProviderConfigID, channel.ActivityID, channel.ProvisioningID)
+	}
+	if errors.Is(err, storage.Errors.NotFound) || (err == nil && current.ProvisioningID != channel.ProvisioningID) {
+		return storage.TenantLAChannel{}, false, storage.Errors.Conflict
+	}
+	if err == nil {
+		return current, false, nil
+	}
+	return storage.TenantLAChannel{}, false, err
+}
+
+func (s *TenantLAChannels) Get(ctx context.Context, tenantID uuid.UUID, activityID string) (storage.TenantLAChannel, error) {
+	return s.store.GetTenantLAChannel(ctx, tenantID, activityID)
+}
+
+func (s *TenantLAChannels) Delete(ctx context.Context, tenantID uuid.UUID, activityID string) error {
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenantLAChannelRequestTimeout)
+	defer cancel()
+
+	channel, err := s.store.GetTenantLAChannel(deleteCtx, tenantID, activityID)
+	if err != nil {
+		return err
+	}
+	if channel.ChannelID == "" {
+		return s.store.RetireUnresolvedTenantLAChannel(deleteCtx, tenantID, channel, tenantLAChannelProvisioningGrace)
+	}
+	ref := model.ProviderRef{TenantID: tenantID, RouteID: channel.ProviderConfigID}
+	client, err := s.routes.Resolve(deleteCtx, ref)
+	if err != nil {
+		return err
+	}
+	deleting, err := s.store.BeginTenantLAChannelDeletion(deleteCtx, tenantID, channel, client.CredentialVersion())
+	if err != nil {
+		return err
+	}
+	providerErr := client.DeleteLiveActivityChannel(deleteCtx, deleting.ChannelID)
+	rejected := errors.Is(providerErr, apns.ErrChannelRequestRejected)
+	providerErr = s.routes.ObserveResult(deleteCtx, ref, client.CredentialVersion(), providerErr)
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(deleteCtx), tenantLAChannelSaveTimeout)
+	defer saveCancel()
+	if providerErr == nil {
+		return s.store.RemoveTenantLAChannel(saveCtx, tenantID, deleting)
+	}
+	if channel.State == storage.TenantLAChannelActive && rejected {
+		if err := s.store.RestoreTenantLAChannel(saveCtx, tenantID, deleting); err != nil {
+			return err
+		}
+	}
+	return tenantLAChannelProviderError(providerErr)
+}
+
+func tenantLAChannelProviderError(err error) error {
+	if errors.Is(err, model.ErrProviderAuthorization) {
+		return errors.Join(ErrLAChannelProviderFailed, err)
+	}
+	return ErrLAChannelProviderFailed
 }

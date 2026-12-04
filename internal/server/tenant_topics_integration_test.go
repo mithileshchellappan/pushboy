@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,7 +19,8 @@ import (
 
 func TestTenantTopicCRUD(t *testing.T) {
 	ctx := t.Context()
-	store := openTenantUserSendTestStore(t, ctx)
+	dsn := tenantUserSendTestDSN(t, ctx)
+	store := openServerTestStore(t, dsn)
 	router := New(store, nil, nil, nil).setupRouter()
 	var keys []string
 	for _, name := range []string{"Topic A", "Topic B"} {
@@ -53,7 +56,12 @@ func TestTenantTopicCRUD(t *testing.T) {
 	}
 
 	legacy := storage.Topic{ID: uuid.NewString(), Name: "Legacy topic"}
-	if err := store.CreateTopic(ctx, &legacy); err != nil {
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(ctx, `INSERT INTO topics (id, name) VALUES ($1, $2)`, legacy.ID, legacy.Name); err != nil {
 		t.Fatal(err)
 	}
 	const (
@@ -191,7 +199,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	if err := jobs.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if item, err := jobs.Receive(ctx); err != pipeline.ErrClosed {
+	if item, err := jobs.Receive(ctx); !errors.Is(err, pipeline.ErrClosed) {
 		t.Fatalf("scheduled job entered the immediate queue: %v, %v", item, err)
 	}
 }

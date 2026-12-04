@@ -133,7 +133,7 @@ func TestTenantUserPropertiesMigration(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, 'identified')`, tenantID, uid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateUser(ctx, &User{ID: "legacy-user"}); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO users (id) VALUES ('legacy-user')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Migrate(27); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -13,48 +14,32 @@ import (
 
 const laTopicSuffix = ".push-type.liveactivity"
 
-func (c *Client) SendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest) error {
-	return c.SendLiveActivityWithAdmission(ctx, token, request, nil)
-}
-
 func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
-	if admit != nil {
-		if request == nil || request.InputPushChannel != "" {
-			return model.ErrProviderFailed
-		}
-		return safeAdmittedError(c.sendLiveActivity(ctx, token, request, admit), admit)
+	if admit == nil {
+		return model.ErrProviderAdmissionCheck
 	}
-	return c.sendLiveActivity(ctx, token, request, nil)
-}
-
-func (c *Client) sendLiveActivity(ctx context.Context, token string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
-	if token == "" {
-		return fmt.Errorf("apns live activity token is required")
-	}
-	if request == nil {
-		return fmt.Errorf("live activity request is required")
-	}
-	if request.Private != nil && (!request.Private.Valid() || request.InputPushChannel != "") {
+	if token == "" || request == nil || request.InputPushChannel != "" {
 		return model.ErrProviderFailed
 	}
-
-	jwtToken, err := c.getJWT()
-	if err != nil {
-		return fmt.Errorf("failed to get JWT: %w", err)
+	if request.Private != nil && !request.Private.Valid() {
+		return model.ErrProviderFailed
+	}
+	if _, err := c.getJWT(); err != nil {
+		return model.ErrProviderFailed
 	}
 
 	options, err := model.ParseLiveActivityOptions(request.Options)
 	if err != nil {
-		return err
+		return model.SafeProviderError(err)
 	}
 
 	payloadBytes, headers, err := c.buildLAMessage(request, options)
 	if err != nil {
-		return err
+		return model.SafeProviderError(err)
 	}
 
-	url := fmt.Sprintf("%s/3/device/%s", c.endpoint, token)
-	return c.sendWithRetryAdmission(ctx, url, payloadBytes, jwtToken, headers, admit, request.Private != nil && admit != nil)
+	endpoint := fmt.Sprintf("%s/3/device/%s", c.endpoint, url.PathEscape(token))
+	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, request.Private != nil))
 }
 
 func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options model.ParsedLiveActivityOptions) ([]byte, map[string]string, error) {
@@ -92,9 +77,6 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 		if request.Private != nil && !options.ValidAPNsStart() {
 			return nil, nil, fmt.Errorf("private APNs start requires an alert, attributes type, and attributes object")
 		}
-		if request.InputPushChannel != "" && request.RequestUpdateToken {
-			return nil, nil, fmt.Errorf("apns live activity start cannot include both input-push-channel and input-push-token")
-		}
 		if options.Alert == nil {
 			return nil, nil, fmt.Errorf("apns live activity start requires options.alert")
 		}
@@ -120,9 +102,7 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 		}
 		aps["attributes-type"] = options.AttributesType
 		aps["attributes"] = attributes
-		if request.InputPushChannel != "" {
-			aps["input-push-channel"] = request.InputPushChannel
-		} else if request.RequestUpdateToken {
+		if request.RequestUpdateToken {
 			aps["input-push-token"] = 1
 		}
 	case model.LiveActivityActionUpdate, model.LiveActivityActionEnd:

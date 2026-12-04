@@ -13,16 +13,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
-
-	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 const (
 	developmentChannelManagementEndpoint = "https://api-manage-broadcast.sandbox.push.apple.com:2195"
 	productionChannelManagementEndpoint  = "https://api-manage-broadcast.push.apple.com:2196"
-	// Apple's broadcast request examples use a separate host from device pushes.
-	developmentBroadcastEndpoint = "https://api-broadcast.sandbox.push.apple.com"
-	productionBroadcastEndpoint  = "https://api-broadcast.push.apple.com"
 )
 
 var ErrChannelRequestRejected = errors.New("APNs channel request was rejected or not sent")
@@ -57,47 +52,6 @@ func (c *Client) DeleteLiveActivityChannel(ctx context.Context, channelID string
 	return err
 }
 
-func (c *Client) SendLiveActivityBroadcast(
-	ctx context.Context,
-	channelID string,
-	request *model.LiveActivityRequest,
-) error {
-	if channelID == "" {
-		return errors.New("live activity channel id is required")
-	}
-	if request == nil {
-		return errors.New("live activity request is required")
-	}
-	if request.Action != model.LiveActivityActionUpdate &&
-		request.Action != model.LiveActivityActionEnd {
-		return fmt.Errorf("unsupported live activity broadcast action: %s", request.Action)
-	}
-
-	options, err := model.ParseLiveActivityOptions(request.Options)
-	if err != nil {
-		return err
-	}
-	body, headers, err := c.buildLAMessage(request, options)
-	if err != nil {
-		return err
-	}
-	delete(headers, "apns-topic")
-	delete(headers, "apns-collapse-id")
-	headers["apns-channel-id"] = channelID
-	headers["apns-expiration"] = "0"
-
-	jwtToken, err := c.getJWT()
-	if err != nil {
-		return fmt.Errorf("failed to get JWT: %w", err)
-	}
-	endpoint := fmt.Sprintf(
-		"%s/4/broadcasts/apps/%s",
-		c.broadcastEndpoint,
-		url.PathEscape(c.bundleID),
-	)
-	return c.sendWithRetry(ctx, endpoint, body, jwtToken, headers)
-}
-
 func (c *Client) channelManagementRequest(
 	ctx context.Context,
 	method string,
@@ -114,11 +68,7 @@ func (c *Client) channelManagementRequest(
 		if !errors.As(err, &providerErr) || providerErr.reason != "ExpiredProviderToken" || providerErr.status != http.StatusForbidden {
 			return headers, err
 		}
-		c.jwtMutex.Lock()
-		if c.cachedJWT == jwtToken {
-			c.cachedJWT = ""
-		}
-		c.jwtMutex.Unlock()
+		c.evictJWT(jwtToken)
 		if attempt == 1 {
 			return nil, err
 		}
@@ -163,8 +113,9 @@ func (c *Client) doChannelManagementRequest(ctx context.Context, method string, 
 	resp, err := client.Do(req)
 	c.release()
 	if err != nil {
-		if requestErr, ok := err.(*url.Error); ok && !gotConnection.Load() {
-			if dialErr, ok := requestErr.Err.(*net.OpError); ok && dialErr.Op == "dial" &&
+		if !gotConnection.Load() {
+			dialErr, ok := errors.Unwrap(err).(*net.OpError) //nolint:errorlint // Only a direct dial failure proves the request was never sent.
+			if ok && dialErr.Op == "dial" &&
 				strings.HasPrefix(dialErr.Net, "tcp") && errors.Is(dialErr, syscall.ECONNREFUSED) {
 				return nil, fmt.Errorf("%w: APNs TCP connection refused", ErrChannelRequestRejected)
 			}
@@ -175,7 +126,7 @@ func (c *Client) doChannelManagementRequest(ctx context.Context, method string, 
 		return nil, errors.New("APNs channel request failed")
 	}
 	responseBody, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	expectedStatus := http.StatusCreated
 	if method == http.MethodDelete {

@@ -15,7 +15,7 @@ import (
 	"github.com/lib/pq"
 )
 
-const legacyRegistrationBackfillSchemaVersion = 38
+const legacyRegistrationBackfillSchemaVersion = 39
 
 func BackfillLegacyRegistrations(ctx context.Context, db *sql.DB, tenantID uuid.UUID, records *csv.Reader) (int64, int64, error) {
 	if db == nil || tenantID == uuid.Nil || records == nil {
@@ -181,7 +181,7 @@ func loadLegacyRegistrationManifest(ctx context.Context, tx *sql.Tx, tenantID uu
 	if err != nil {
 		return 0, legacyRegistrationBackfillError("prepare manifest upload", err)
 	}
-	defer copyRows.Close()
+	defer func() { _ = copyRows.Close() }()
 
 	var count int64
 	for {

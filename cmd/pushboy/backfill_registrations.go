@@ -26,7 +26,7 @@ func runRegistrationBackfill(tenantArg, mappingPath string) error {
 	if err != nil {
 		return errors.New("could not open mapping file")
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	const header = "lane,legacy_registration_id,legacy_user_id,user_uid,provider_config_id"
 	reader := csv.NewReader(file)
@@ -44,7 +44,7 @@ func runRegistrationBackfill(tenantArg, mappingPath string) error {
 	if err != nil {
 		return errors.New("could not open database; check DATABASE_URL")
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
