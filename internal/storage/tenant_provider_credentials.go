@@ -117,28 +117,34 @@ func parseProviderEncryptionKeys(activeID, keysJSON string) (providerEncryptionK
 		keys.active = ""
 		diagnostic = errors.New("invalid tenant provider active encryption key ID")
 	}
-	if keysJSON == "" {
-		return keys, diagnostic
-	}
-	var encoded map[string]json.RawMessage
-	if json.Unmarshal([]byte(keysJSON), &encoded) != nil || encoded == nil {
-		return keys, errors.Join(diagnostic, errors.New("invalid tenant provider encryption key map"))
-	}
-	badEntries := 0
-	for id, raw := range encoded {
-		if !encodingKeyIDPattern.MatchString(id) {
-			badEntries++
-			continue
+	if keysJSON != "" {
+		var encoded map[string]json.RawMessage
+		if json.Unmarshal([]byte(keysJSON), &encoded) != nil || encoded == nil {
+			diagnostic = errors.Join(diagnostic, errors.New("invalid tenant provider encryption key map"))
+		} else {
+			badEntries := 0
+			for id, raw := range encoded {
+				if !encodingKeyIDPattern.MatchString(id) {
+					badEntries++
+					continue
+				}
+				key, err := parseProviderEncryptionKey(raw)
+				if err != nil {
+					badEntries++
+					continue
+				}
+				keys.keys[id] = key
+			}
+			if badEntries != 0 {
+				diagnostic = errors.Join(diagnostic, fmt.Errorf("ignored %d invalid tenant provider encryption key entries", badEntries))
+			}
 		}
-		key, err := parseProviderEncryptionKey(raw)
-		if err != nil {
-			badEntries++
-			continue
-		}
-		keys.keys[id] = key
 	}
-	if badEntries != 0 {
-		diagnostic = errors.Join(diagnostic, fmt.Errorf("ignored %d invalid tenant provider encryption key entries", badEntries))
+	if keys.active != "" && keys.keys[keys.active] == nil {
+		diagnostic = errors.Join(diagnostic, errors.New("tenant provider active encryption key ID is not present in PROVIDER_ENCRYPTION_KEYS"))
+	}
+	if activeID == "" && keysJSON != "" {
+		diagnostic = errors.Join(diagnostic, errors.New("PROVIDER_ENCRYPTION_ACTIVE_KEY_ID must be set when PROVIDER_ENCRYPTION_KEYS is configured"))
 	}
 	return keys, diagnostic
 }

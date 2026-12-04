@@ -10,12 +10,54 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 )
 
 const testProviderKeys = `{"old":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","new":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}`
+
+func TestParseProviderEncryptionKeysDiagnostics(t *testing.T) {
+	const rawSecret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	validMap := `{"k1":"` + rawSecret + `"}`
+
+	for _, tc := range []struct {
+		name      string
+		activeID  string
+		keysJSON  string
+		wantErr   string
+		wantCount int
+	}{
+		{"both unset allowed", "", "", "", 0},
+		{"valid active and map", "k1", validMap, "", 1},
+		{"active missing from map", "k2", validMap, "not present in PROVIDER_ENCRYPTION_KEYS", 1},
+		{"active set with empty map", "k2", "", "not present in PROVIDER_ENCRYPTION_KEYS", 0},
+		{"map set without active ID", "", validMap, "PROVIDER_ENCRYPTION_ACTIVE_KEY_ID must be set", 1},
+		{"invalid active ID format", "bad id!", validMap, "invalid tenant provider active encryption key ID", 1},
+		{"invalid key map JSON", "k1", "not-json", "invalid tenant provider encryption key map", 0},
+		{"invalid key entry in map", "k1", `{"k1":"short"}`, "ignored 1 invalid tenant provider encryption key entries", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := parseProviderEncryptionKeys(tc.activeID, tc.keysJSON)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), rawSecret) {
+					t.Fatalf("diagnostic leaked raw key material: %v", err)
+				}
+			}
+			if len(parsed.keys) != tc.wantCount {
+				t.Fatalf("parsed key count = %d, want %d", len(parsed.keys), tc.wantCount)
+			}
+		})
+	}
+}
 
 func testAPNsCredentials(t *testing.T, curve elliptic.Curve) json.RawMessage {
 	t.Helper()
