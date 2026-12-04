@@ -132,6 +132,27 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 	if _, err := store.GetTenantPublishJobByID(ctx, uuid.New(), immJob.ID); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("cross-tenant GetTenantPublishJobByID err = %v, want NotFound", err)
 	}
+
+	// 6. AbortPendingQueueHandoff returns true for unleased PENDING rows and false once leased.
+	abortableJob, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, nil)
+	if err != nil {
+		t.Fatalf("CreateTenantUserJob (abortable): %v", err)
+	}
+	aborted, err := store.AbortPendingQueueHandoff(ctx, QueueLanePush, QueueStageJob, abortableJob.ID)
+	if err != nil || !aborted {
+		t.Fatalf("AbortPendingQueueHandoff (unleased) = (%v, %v), want (true, nil)", aborted, err)
+	}
+	leasedJob, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, nil)
+	if err != nil {
+		t.Fatalf("CreateTenantUserJob (leased): %v", err)
+	}
+	if _, err := store.ClaimPendingQueueHandoffs(ctx, QueueLanePush, QueueStageJob, "relay-1", 30*time.Second, 10); err != nil {
+		t.Fatalf("claim leasedJob: %v", err)
+	}
+	aborted, err = store.AbortPendingQueueHandoff(ctx, QueueLanePush, QueueStageJob, leasedJob.ID)
+	if err != nil || aborted {
+		t.Fatalf("AbortPendingQueueHandoff (leased) = (%v, %v), want (false, nil)", aborted, err)
+	}
 }
 
 func TestPostgresQueueHandoffMigrationDownUp(t *testing.T) {

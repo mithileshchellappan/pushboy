@@ -179,6 +179,54 @@ func (s *PostgresStore) MarkQueueHandoffPublishedByDedupeKey(ctx context.Context
 	return nil
 }
 
+// AbortPendingQueueHandoff atomically claims and closes an unleased PENDING handoff
+// when a fast-path publisher is about to fail the job. It returns aborted=false if a
+// relay has already leased or published the handoff, in which case the caller must
+// treat the durably committed job as accepted rather than failing it.
+func (s *PostgresStore) AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error) {
+	if lane == "" || stage == "" || dedupeKey == "" {
+		return false, ErrInvalidTenantResource
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE queue_handoffs
+		SET status = 'PUBLISHED',
+			published_at = clock_timestamp(),
+			last_error = 'aborted_before_publish',
+			updated_at = clock_timestamp()
+		WHERE lane = $1 AND stage = $2 AND dedupe_key = $3
+			AND status = 'PENDING' AND lease_owner IS NULL`,
+		lane, stage, dedupeKey)
+	if err != nil {
+		return false, fmt.Errorf("abort pending queue handoff: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
+func (s *PostgresStore) HasPendingPrivateLADispatch(ctx context.Context, tenantID uuid.UUID, dispatchID string) (bool, error) {
+	if tenantID == uuid.Nil || dispatchID == "" {
+		return false, ErrInvalidTenantResource
+	}
+	var pending bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM live_activity_dispatches d
+			WHERE d.tenant_id = $1 AND d.id = $2 AND d.status = 'DISPATCHED'
+				AND EXISTS (
+					SELECT 1 FROM delivery_receipts r
+					WHERE r.tenant_id = d.tenant_id AND r.la_dispatch_id = d.id AND r.status = 'PENDING'
+				)
+		)`, tenantID, dispatchID).Scan(&pending)
+	if err != nil {
+		return false, fmt.Errorf("check pending private LA dispatch: %w", err)
+	}
+	return pending, nil
+}
+
 func (s *PostgresStore) RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error) {
 	if id == uuid.Nil || strings.TrimSpace(leaseOwner) == "" {
 		return "", ErrInvalidTenantResource

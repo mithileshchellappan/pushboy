@@ -96,9 +96,6 @@ func main() {
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
 	pushScheduler.Start(workerCtx)
 
-	handoffRelay := scheduler.NewHandoffRelay(store, pushScheduler.WrapJobPipeline(jobPipeline))
-	handoffRelay.Start(workerCtx)
-
 	var masterWg sync.WaitGroup
 	var senderWg sync.WaitGroup
 
@@ -160,7 +157,9 @@ func main() {
 		o.Start(workerCtx)
 	}(outcomeWorker)
 
-	laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
+	laJobPipeline, laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
+	handoffRelay := scheduler.NewHandoffRelay(store, pushScheduler.WrapJobPipeline(jobPipeline), laJobPipeline)
+	handoffRelay.Start(workerCtx)
 	httpServer := server.New(store, pushScheduler.WrapJobPipeline(jobPipeline), service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {

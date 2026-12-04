@@ -292,6 +292,16 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 				if s.stopping(ctx) {
 					return
 				}
+				if aborter, ok := s.store.(interface {
+					AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error)
+				}); ok {
+					abortCtx, abortCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					aborted, abortErr := aborter.AbortPendingQueueHandoff(abortCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
+					abortCancel()
+					if abortErr == nil && !aborted {
+						continue
+					}
+				}
 				statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				updateErr := s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
 				statusCancel()

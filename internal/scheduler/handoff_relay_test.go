@@ -14,14 +14,21 @@ import (
 
 type fakeHandoffStore struct {
 	handoffs     []storage.QueueHandoff
+	laHandoffs   []storage.QueueHandoff
 	jobs         map[string]*storage.PublishJob
+	laPending    map[string]bool
 	publishedIDs []uuid.UUID
 	failedIDs    []uuid.UUID
 	failStatus   string
 	prunedCalls  int
 }
 
-func (f *fakeHandoffStore) ClaimPendingQueueHandoffs(_ context.Context, _, _, _ string, _ time.Duration, _ int) ([]storage.QueueHandoff, error) {
+func (f *fakeHandoffStore) ClaimPendingQueueHandoffs(_ context.Context, lane, _, _ string, _ time.Duration, _ int) ([]storage.QueueHandoff, error) {
+	if lane == storage.QueueLaneLiveActivity {
+		out := append([]storage.QueueHandoff(nil), f.laHandoffs...)
+		f.laHandoffs = nil
+		return out, nil
+	}
 	out := append([]storage.QueueHandoff(nil), f.handoffs...)
 	f.handoffs = nil
 	return out, nil
@@ -48,6 +55,10 @@ func (f *fakeHandoffStore) GetTenantPublishJobByID(_ context.Context, _ uuid.UUI
 		return nil, storage.Errors.NotFound
 	}
 	return job, nil
+}
+
+func (f *fakeHandoffStore) HasPendingPrivateLADispatch(_ context.Context, _ uuid.UUID, dispatchID string) (bool, error) {
+	return f.laPending[dispatchID], nil
 }
 
 func TestHandoffRelayRecoversPendingAndSkipsTerminalJobs(t *testing.T) {
@@ -77,7 +88,15 @@ func TestHandoffRelayRecoversPendingAndSkipsTerminalJobs(t *testing.T) {
 	}
 
 	pipe := pipeline.NewMemoryPipeline[model.JobItem](4)
-	relay := NewHandoffRelay(store, pipe)
+	laPipe := pipeline.NewMemoryPipeline[model.LAJobItem](4)
+	hLAPending := uuid.New()
+	hLADone := uuid.New()
+	store.laHandoffs = []storage.QueueHandoff{
+		{ID: hLAPending, TenantID: tenantID, Lane: storage.QueueLaneLiveActivity, Stage: storage.QueueStageJob, DedupeKey: "la-pending"},
+		{ID: hLADone, TenantID: tenantID, Lane: storage.QueueLaneLiveActivity, Stage: storage.QueueStageJob, DedupeKey: "la-done"},
+	}
+	store.laPending = map[string]bool{"la-pending": true, "la-done": false}
+	relay := NewHandoffRelay(store, pipe, laPipe)
 
 	relay.RelayOnce(context.Background())
 
@@ -88,8 +107,15 @@ func TestHandoffRelayRecoversPendingAndSkipsTerminalJobs(t *testing.T) {
 	if d.ID() != hQueued.String() || d.Get().ID != "job-queued" {
 		t.Fatalf("delivered (%q, %q), want (%q, job-queued)", d.ID(), d.Get().ID, hQueued.String())
 	}
-	if len(store.publishedIDs) != 2 {
-		t.Fatalf("publishedIDs = %v, want 2 (queued published + completed converged)", store.publishedIDs)
+	laD, err := laPipe.Receive(context.Background())
+	if err != nil {
+		t.Fatalf("LA Receive: %v", err)
+	}
+	if laD.ID() != hLAPending.String() || laD.Get().DispatchID != "la-pending" {
+		t.Fatalf("LA delivered (%q, %q), want (%q, la-pending)", laD.ID(), laD.Get().DispatchID, hLAPending.String())
+	}
+	if len(store.publishedIDs) != 4 {
+		t.Fatalf("publishedIDs = %v, want 4 (2 push + 2 LA converged)", store.publishedIDs)
 	}
 	if len(store.failedIDs) != 0 {
 		t.Fatalf("failedIDs = %v, want empty", store.failedIDs)
@@ -120,7 +146,7 @@ func TestHandoffRelayRecordsFailureWhenPublishFails(t *testing.T) {
 	}
 
 	pipe := &fakeJobPipeline{submitErr: errors.New("queue down")}
-	relay := NewHandoffRelay(store, pipe)
+	relay := NewHandoffRelay(store, pipe, nil)
 	relay.RelayOnce(context.Background())
 
 	if len(store.failedIDs) != 1 || store.failedIDs[0] != hID {

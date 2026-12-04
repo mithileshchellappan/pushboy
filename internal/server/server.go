@@ -161,6 +161,18 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) err
 	defer cancel()
 
 	if err := s.jobPipeline.SubmitWithID(enqueueCtx, jobItem.ID, jobItem); err != nil {
+		if aborter, ok := s.store.(interface {
+			AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error)
+		}); ok {
+			abortCtx, abortCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
+			aborted, abortErr := aborter.AbortPendingQueueHandoff(abortCtx, storage.QueueLanePush, storage.QueueStageJob, jobItem.ID)
+			abortCancel()
+			if abortErr == nil && !aborted {
+				// HandoffRelay already leased or published this durably committed job.
+				return nil
+			}
+		}
+
 		statusCtx, statusCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 		defer statusCancel()
 

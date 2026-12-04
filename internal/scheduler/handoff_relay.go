@@ -29,14 +29,16 @@ type handoffRelayStore interface {
 	RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error)
 	PrunePublishedQueueHandoffs(ctx context.Context, olderThan time.Duration, limit int) (int64, error)
 	GetTenantPublishJobByID(ctx context.Context, tenantID uuid.UUID, jobID string) (*storage.PublishJob, error)
+	HasPendingPrivateLADispatch(ctx context.Context, tenantID uuid.UUID, dispatchID string) (bool, error)
 }
 
 // HandoffRelay publishes pending transactional queue_handoffs rows onto the
-// configured push job pipeline, with lease-based claiming, bounded exponential
-// retries, dead-lettering, and periodic retention pruning of published rows.
+// configured push and Live Activity job pipelines, with lease-based claiming,
+// bounded exponential retries, dead-lettering, and periodic retention pruning.
 type HandoffRelay struct {
 	store         handoffRelayStore
 	jobPipeline   pipeline.Pipeline[model.JobItem]
+	laJobPipeline pipeline.Pipeline[model.LAJobItem]
 	leaseOwner    string
 	pollInterval  time.Duration
 	leaseTTL      time.Duration
@@ -49,10 +51,11 @@ type HandoffRelay struct {
 	wg       sync.WaitGroup
 }
 
-func NewHandoffRelay(store handoffRelayStore, jobPipeline pipeline.Pipeline[model.JobItem]) *HandoffRelay {
+func NewHandoffRelay(store handoffRelayStore, jobPipeline pipeline.Pipeline[model.JobItem], laJobPipeline pipeline.Pipeline[model.LAJobItem]) *HandoffRelay {
 	return &HandoffRelay{
 		store:         store,
 		jobPipeline:   jobPipeline,
+		laJobPipeline: laJobPipeline,
 		leaseOwner:    "relay-" + uuid.NewString(),
 		pollInterval:  defaultHandoffPollInterval,
 		leaseTTL:      defaultHandoffLeaseTTL,
@@ -121,6 +124,57 @@ func (r *HandoffRelay) RelayOnce(ctx context.Context) {
 			return
 		}
 		r.relayOne(ctx, handoff)
+	}
+
+	r.relayLiveActivityOnce(ctx)
+}
+
+func (r *HandoffRelay) relayLiveActivityOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	handoffs, err := r.store.ClaimPendingQueueHandoffs(
+		claimCtx, storage.QueueLaneLiveActivity, storage.QueueStageJob, r.leaseOwner, r.leaseTTL, r.batchLimit,
+	)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("Handoff relay LA claim error: %v", err)
+		}
+		return
+	}
+
+	for _, handoff := range handoffs {
+		if ctx.Err() != nil {
+			return
+		}
+		pending, err := r.store.HasPendingPrivateLADispatch(ctx, handoff.TenantID, handoff.DedupeKey)
+		if err != nil {
+			r.recordFailure(ctx, handoff, err)
+			continue
+		}
+		if !pending {
+			r.markPublished(ctx, handoff.ID)
+			continue
+		}
+		if r.laJobPipeline == nil {
+			continue
+		}
+		submitCtx, cancelSubmit := context.WithTimeout(ctx, 2*time.Second)
+		err = r.laJobPipeline.SubmitWithID(submitCtx, handoff.ID.String(), model.LAJobItem{
+			TenantID:   handoff.TenantID,
+			DispatchID: handoff.DedupeKey,
+		})
+		cancelSubmit()
+		if err != nil {
+			if errors.Is(err, pipeline.ErrClosed) || ctx.Err() != nil {
+				return
+			}
+			r.recordFailure(ctx, handoff, err)
+			continue
+		}
+		r.markPublished(ctx, handoff.ID)
 	}
 }
 
