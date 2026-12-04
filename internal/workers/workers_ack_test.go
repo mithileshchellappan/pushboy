@@ -180,3 +180,103 @@ func TestOutcomeWorkerAcksSucceededAndNacksPoisonItems(t *testing.T) {
 		t.Fatalf("poison delivery acked=%d nacked=%d, want 0/1", ackedPoison, nackedPoison)
 	}
 }
+
+func TestWorkersCallOnStartAndOnSettledOnceAcrossRetries(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		masterStarts   = make(map[string]int)
+		masterSettled  = make(map[string]int)
+		senderSettled  = make(map[string]int)
+		masterAttempts = make(map[string]int)
+		senderAttempts = make(map[string]int)
+	)
+
+	jobs := pipeline.NewMemoryPipelineWithOptions[string](1, pipeline.MemoryOptions[string]{MaxAttempts: 2})
+	tasks := pipeline.NewMemoryPipelineWithOptions[string](1, pipeline.MemoryOptions[string]{MaxAttempts: 2})
+
+	master := NewMaster(jobs, tasks, func(ctx context.Context, job string, emit func(context.Context, string) error) error {
+		mu.Lock()
+		masterAttempts[job]++
+		a := masterAttempts[job]
+		settledSoFar := masterSettled[job]
+		mu.Unlock()
+		if settledSoFar != 0 {
+			t.Errorf("master job %s settled prematurely before attempt %d", job, a)
+		}
+		if a == 1 {
+			return errors.New("transient fanout error")
+		}
+		if job == "dead" {
+			return errors.New("permanent fanout error")
+		}
+		return emit(ctx, "task-"+job)
+	})
+	master.SetOnStart(func(job string) {
+		mu.Lock()
+		masterStarts[job]++
+		mu.Unlock()
+	})
+	master.SetOnSettled(func(job string) {
+		mu.Lock()
+		masterSettled[job]++
+		mu.Unlock()
+	})
+
+	sender := NewSender(tasks, func(_ context.Context, task string) error {
+		mu.Lock()
+		senderAttempts[task]++
+		a := senderAttempts[task]
+		settledSoFar := senderSettled[task]
+		mu.Unlock()
+		if settledSoFar != 0 {
+			t.Errorf("sender task %s settled prematurely before attempt %d", task, a)
+		}
+		if a == 1 {
+			return errors.New("transient dispatch error")
+		}
+		return nil
+	})
+	sender.SetOnSettled(func(task string) {
+		mu.Lock()
+		senderSettled[task]++
+		mu.Unlock()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); master.Start(ctx) }()
+	go func() { defer wg.Done(); sender.Start(ctx) }()
+
+	if err := jobs.SubmitWithID(context.Background(), "j-ok", "ok"); err != nil {
+		t.Fatalf("submit ok: %v", err)
+	}
+	if err := jobs.SubmitWithID(context.Background(), "j-dead", "dead"); err != nil {
+		t.Fatalf("submit dead: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		done := masterSettled["ok"] == 1 && masterSettled["dead"] == 1 && senderSettled["task-ok"] == 1
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if masterStarts["ok"] != 1 || masterStarts["dead"] != 1 {
+		t.Fatalf("masterStarts = %v, want ok=1 dead=1", masterStarts)
+	}
+	if masterSettled["ok"] != 1 || masterSettled["dead"] != 1 {
+		t.Fatalf("masterSettled = %v, want ok=1 dead=1", masterSettled)
+	}
+	if senderAttempts["task-ok"] != 2 || senderSettled["task-ok"] != 1 {
+		t.Fatalf("sender task-ok attempts=%d settled=%d, want 2/1", senderAttempts["task-ok"], senderSettled["task-ok"])
+	}
+}

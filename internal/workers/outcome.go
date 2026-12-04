@@ -205,7 +205,7 @@ func nackPendingOutcome[O any](ctx context.Context, item pendingOutcome[O]) {
 	}
 	nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
 	defer cancel()
-	if err := item.delivery.Nack(nackCtx); err != nil && !errors.Is(err, pipeline.ErrClosed) {
+	if _, err := item.delivery.Nack(nackCtx); err != nil && !errors.Is(err, pipeline.ErrClosed) {
 		log.Printf("Outcome nack error (delivery=%s): %v", item.delivery.ID(), err)
 	}
 }

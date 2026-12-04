@@ -59,14 +59,23 @@ func (s *PrivateLiveActivityScheduler) Run(ctx context.Context) {
 func (s *PrivateLiveActivityScheduler) TaskQueued(dispatchID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.submitted[dispatchID].tasks++
+	progress := s.submitted[dispatchID]
+	if progress == nil {
+		return
+	}
+	progress.tasks++
 }
 
 func (s *PrivateLiveActivityScheduler) TaskComplete(dispatchID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	progress := s.submitted[dispatchID]
-	progress.tasks--
+	if progress == nil {
+		return
+	}
+	if progress.tasks > 0 {
+		progress.tasks--
+	}
 	if progress.fanoutDone && progress.tasks == 0 {
 		progress.retryAfter = time.Now().Add(time.Second)
 	}
@@ -76,6 +85,9 @@ func (s *PrivateLiveActivityScheduler) FanoutComplete(dispatchID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	progress := s.submitted[dispatchID]
+	if progress == nil {
+		return
+	}
 	progress.fanoutDone = true
 	if progress.tasks == 0 {
 		progress.retryAfter = time.Now().Add(time.Second)

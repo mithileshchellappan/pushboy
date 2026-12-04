@@ -315,11 +315,11 @@ func (f fakeOutcomeDelivery[T]) Ack(context.Context) error {
 	return nil
 }
 
-func (f fakeOutcomeDelivery[T]) Nack(context.Context) error {
+func (f fakeOutcomeDelivery[T]) Nack(context.Context) (bool, error) {
 	if f.nacked != nil {
 		*f.nacked++
 	}
-	return nil
+	return false, nil
 }
 
 func sendOutcome(jobID string) model.SendOutcome {

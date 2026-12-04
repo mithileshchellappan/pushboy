@@ -103,8 +103,6 @@ func main() {
 		masterWg.Add(1)
 		master := workers.NewMaster[model.JobItem, model.SendTask](jobPipeline, taskPipeline, func(ctx context.Context,
 			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-			pushScheduler.FanoutStarted(job.ID)
-			defer pushScheduler.FanoutComplete(job.ID)
 			err := workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, func(ctx context.Context, task model.SendTask) error {
 				pushScheduler.TaskQueued(job.ID)
 				if err := emit(ctx, task); err != nil {
@@ -123,6 +121,12 @@ func main() {
 			}
 			return nil
 		})
+		master.SetOnStart(func(job model.JobItem) {
+			pushScheduler.FanoutStarted(job.ID)
+		})
+		master.SetOnSettled(func(job model.JobItem) {
+			pushScheduler.FanoutComplete(job.ID)
+		})
 		go func(m workers.MasterWorker[model.JobItem, model.SendTask]) {
 			defer masterWg.Done()
 			m.Start(workerCtx)
@@ -132,10 +136,12 @@ func main() {
 	for range cfg.SenderCount {
 		senderWg.Add(1)
 		sender := workers.NewSender(taskPipeline, func(ctx context.Context, task model.SendTask) error {
-			if task.Job != nil {
-				defer pushScheduler.TaskComplete(task.Job.ID)
-			}
 			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, dlqPipeline)
+		})
+		sender.SetOnSettled(func(task model.SendTask) {
+			if task.Job != nil {
+				pushScheduler.TaskComplete(task.Job.ID)
+			}
 		})
 		go func(m workers.SenderWorker[model.SendTask]) {
 			defer senderWg.Done()
