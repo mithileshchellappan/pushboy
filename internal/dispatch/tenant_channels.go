@@ -146,6 +146,25 @@ func (r *TenantChannelRouter) SendPrivateLiveActivity(ctx context.Context, ref m
 	return r.ObserveResult(ctx, ref, client.version, err)
 }
 
+func (r *TenantChannelRouter) SendPublicLiveActivityBroadcast(ctx context.Context, ref model.ProviderRef, channelID string, request *model.LiveActivityRequest, admit TenantAdmission) error {
+	if admit == nil {
+		return model.ErrProviderAdmissionCheck
+	}
+	if channelID == "" || request == nil || request.Private != nil ||
+		(request.Action != model.LiveActivityActionUpdate && request.Action != model.LiveActivityActionEnd) {
+		return model.ErrProviderFailed
+	}
+	client, err := r.Resolve(ctx, ref)
+	if err != nil {
+		return err
+	}
+	version := client.CredentialVersion()
+	err = client.SendLiveActivityBroadcastWithAdmission(ctx, channelID, request, func(ctx context.Context) error {
+		return admit(ctx, ref, version)
+	})
+	return r.ObserveResult(ctx, ref, version, err)
+}
+
 func (r *TenantChannelRouter) resolveDelivery(ctx context.Context, ref model.ProviderRef, platform model.Platform, liveActivity bool) (tenantDeliveryClient, error) {
 	if r == nil || r.providers == nil || r.config == nil || ref.TenantID == uuid.Nil || ref.RouteID == uuid.Nil ||
 		(platform != model.APNS && platform != model.FCM) {

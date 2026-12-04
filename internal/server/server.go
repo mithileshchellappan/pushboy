@@ -136,6 +136,8 @@ func (s *Server) setupRouter() chi.Router {
 			r.Put("/", s.tenantRoute("providers:manage", s.handleProvisionLAChannel))
 			r.Get("/", s.tenantRoute("read", s.handleGetLAChannel))
 			r.Delete("/", s.tenantRoute("providers:manage", s.handleDeleteLAChannel))
+			r.Post("/update", s.tenantRoute("send", s.handleBroadcastLAChannelUpdate))
+			r.Post("/end", s.tenantRoute("send", s.handleBroadcastLAChannelEnd))
 		})
 	})
 

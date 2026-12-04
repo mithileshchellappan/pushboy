@@ -13,11 +13,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+
+	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 const (
 	developmentChannelManagementEndpoint = "https://api-manage-broadcast.sandbox.push.apple.com:2195"
 	productionChannelManagementEndpoint  = "https://api-manage-broadcast.push.apple.com:2196"
+	developmentBroadcastEndpoint         = "https://api-broadcast.sandbox.push.apple.com"
+	productionBroadcastEndpoint          = "https://api-broadcast.push.apple.com"
 )
 
 var ErrChannelRequestRejected = errors.New("APNs channel request was rejected or not sent")
@@ -50,6 +54,38 @@ func (c *Client) DeleteLiveActivityChannel(ctx context.Context, channelID string
 		}
 	}
 	return err
+}
+
+func (c *Client) SendLiveActivityBroadcastWithAdmission(ctx context.Context, channelID string, request *model.LiveActivityRequest, admit model.ProviderAdmission) error {
+	if admit == nil {
+		return model.ErrProviderAdmissionCheck
+	}
+	if channelID == "" || request == nil || request.Private != nil ||
+		(request.Action != model.LiveActivityActionUpdate && request.Action != model.LiveActivityActionEnd) {
+		return model.ErrProviderFailed
+	}
+	if c.bundleID == "" || c.broadcastEndpoint == "" {
+		return model.ErrProviderFailed
+	}
+	if _, err := c.getJWT(); err != nil {
+		return model.ErrProviderFailed
+	}
+
+	options, err := model.ParseLiveActivityOptions(request.Options)
+	if err != nil {
+		return model.SafeProviderError(err)
+	}
+	body, headers, err := c.buildLAMessage(request, options)
+	if err != nil {
+		return model.SafeProviderError(err)
+	}
+	delete(headers, "apns-topic")
+	delete(headers, "apns-collapse-id")
+	headers["apns-channel-id"] = channelID
+	headers["apns-expiration"] = "0"
+
+	endpoint := fmt.Sprintf("%s/4/broadcasts/apps/%s", c.broadcastEndpoint, url.PathEscape(c.bundleID))
+	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, body, headers, admit, false))
 }
 
 func (c *Client) channelManagementRequest(
