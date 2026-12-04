@@ -131,7 +131,8 @@ func (s *TenantLAChannels) Broadcast(ctx context.Context, tenantID uuid.UUID, ac
 		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
 	}
 	trimmedPayload := strings.TrimSpace(string(payload))
-	if trimmedPayload != "" && !json.Valid([]byte(trimmedPayload)) {
+	var payloadObj map[string]json.RawMessage
+	if trimmedPayload == "" || trimmedPayload == "null" || json.Unmarshal([]byte(trimmedPayload), &payloadObj) != nil || payloadObj == nil {
 		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
 	}
 	parsedOptions, err := model.ParseLiveActivityOptions(options)

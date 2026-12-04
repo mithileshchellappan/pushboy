@@ -2443,9 +2443,11 @@ components:
     BroadcastLiveActivityChannelRequest:
       type: object
       additionalProperties: false
+      required: [payload]
       properties:
         payload:
-          description: JSON content-state payload for the Live Activity broadcast.
+          type: object
+          description: JSON content-state object for the Live Activity broadcast.
         options:
           type: object
           description: Optional Live Activity delivery options (timestamp, priority, staleDate, dismissalDate, alert, relevanceScore).

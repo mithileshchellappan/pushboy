@@ -207,10 +207,19 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	assertChannel(request(http.MethodGet, path, a.key, "", http.StatusOK),
 		activity, "channel-a", a.route, storage.TenantLAChannelActive)
 
-	// Broadcast update and end on tenant A's active public channel; verify isolation, state, and auth failure handling.
+	// Broadcast update and end on tenant A's active public channel; verify isolation, state, payload object validation, and auth failure handling.
 	request(http.MethodPost, path+"/update", b.key, `{"payload":{"lap":2}}`, http.StatusNotFound)
 	request(http.MethodPost, knownPath+"/update", a.key, `{"payload":{"lap":2}}`, http.StatusConflict)
-	request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"timestamp":"not-a-time"}}`, http.StatusBadRequest)
+	for _, invalid := range []string{
+		`{}`,
+		`{"payload":null}`,
+		`{"payload":[]}`,
+		`{"payload":"not-an-object"}`,
+		`{"payload":{"lap":2},"options":{"timestamp":"not-a-time"}}`,
+	} {
+		request(http.MethodPost, path+"/update", a.key, invalid, http.StatusBadRequest)
+		request(http.MethodPost, path+"/end", a.key, invalid, http.StatusBadRequest)
+	}
 
 	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2}}`, http.StatusOK)
 	if !strings.Contains(updateResp, `"channelId":"channel-a"`) || !strings.Contains(updateResp, `"action":"update"`) || !strings.Contains(updateResp, `"status":"sent"`) {

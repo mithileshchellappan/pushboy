@@ -633,6 +633,7 @@ func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
 			t.Run(string(action), func(t *testing.T) {
 				var gotPath string
 				var gotHeaders http.Header
+				var gotRawBody string
 				var gotBody map[string]any
 				admitted := 0
 
@@ -640,7 +641,12 @@ func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
 				client.httpClients[0].Transport = apnsTestRoundTripper(func(req *http.Request) (*http.Response, error) {
 					gotPath = req.URL.Path
 					gotHeaders = req.Header.Clone()
-					if err := json.NewDecoder(req.Body).Decode(&gotBody); err != nil {
+					raw, err := io.ReadAll(req.Body)
+					if err != nil {
+						t.Errorf("read body: %v", err)
+					}
+					gotRawBody = string(raw)
+					if err := json.Unmarshal(raw, &gotBody); err != nil {
 						t.Errorf("decode body: %v", err)
 					}
 					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
@@ -649,7 +655,7 @@ func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
 				err := client.SendLiveActivityBroadcastWithAdmission(t.Context(), "Q2hhbm5lbDE=", &model.LiveActivityRequest{
 					Action:     action,
 					ActivityID: "match-1",
-					Payload:    json.RawMessage(`{"score":"2-1"}`),
+					Payload:    json.RawMessage(`{"score":"2-1","eventId":9007199254740993}`),
 					CreatedAt:  time.Unix(1700000000, 0).UTC(),
 				}, func(context.Context) error {
 					admitted++
@@ -674,6 +680,9 @@ func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
 				aps, ok := gotBody["aps"].(map[string]any)
 				if !ok || aps["event"] != string(action) {
 					t.Fatalf("unexpected broadcast aps payload: %+v", gotBody)
+				}
+				if !strings.Contains(gotRawBody, `"eventId":9007199254740993`) {
+					t.Fatalf("broadcast JSON did not preserve 64-bit integer precision: %s", gotRawBody)
 				}
 			})
 		}
