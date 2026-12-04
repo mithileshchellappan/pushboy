@@ -81,9 +81,10 @@ func main() {
 	workerCtx, workerStop := context.WithCancel(context.Background())
 	defer workerStop()
 
-	tenantProviders, err := storage.NewTenantProviderStore(store, cfg.ProviderEncryptionActiveKeyID, cfg.ProviderEncryptionKeys)
+	tenantProviders, err := initTenantProviderStore(store, cfg)
 	if err != nil {
-		log.Printf("Tenant provider keys unavailable: %v", err)
+		_ = store.Close()
+		log.Fatalf("Invalid tenant provider encryption configuration: %v", err)
 	}
 	tenantRoutes := dispatch.NewTenantChannelRouter(tenantProviders, cfg)
 
@@ -188,4 +189,12 @@ func main() {
 	}
 
 	log.Println("Pushboy exiting. See ya!")
+}
+
+func initTenantProviderStore(store *storage.PostgresStore, cfg *config.Config) (*storage.TenantProviderStore, error) {
+	providers, err := storage.NewTenantProviderStore(store, cfg.ProviderEncryptionActiveKeyID, cfg.ProviderEncryptionKeys)
+	if err != nil && (cfg.ProviderEncryptionActiveKeyID != "" || cfg.ProviderEncryptionKeys != "") {
+		return nil, err
+	}
+	return providers, nil
 }
