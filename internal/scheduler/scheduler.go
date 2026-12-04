@@ -356,11 +356,18 @@ func (s *Scheduler) recoverTenantPushJobs(ctx context.Context, minAge time.Durat
 		}
 		s.markSubmitted(job.ID)
 		submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
-		err := s.jobPipeline.Submit(submitCtx, jobItem)
+		err := s.jobPipeline.SubmitWithID(submitCtx, job.ID, jobItem)
 		cancel()
 		if err != nil {
 			s.unmarkSubmitted(job.ID)
 			return
+		}
+		if pub, ok := s.store.(interface {
+			MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
+		}); ok {
+			pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
+			pubCancel()
 		}
 	}
 }
