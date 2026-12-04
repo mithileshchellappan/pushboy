@@ -13,7 +13,7 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
-func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *storage.PostgresStore, routes *dispatch.TenantChannelRouter) ([]drainStage, func()) {
+func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *storage.PostgresStore, routes *dispatch.TenantChannelRouter) (pipeline.Pipeline[model.LAJobItem], []drainStage, func()) {
 	jobs := pipeline.NewMemoryPipeline[model.LAJobItem](cfg.LAJobQueueSize)
 	tasks := pipeline.NewMemoryPipeline[model.LASendTask](cfg.LATaskQueueSize)
 	pending := scheduler.NewPrivateLiveActivity(store, jobs)
@@ -60,7 +60,7 @@ func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *st
 		defer polling.Done()
 		pending.Run(pollCtx)
 	}()
-	return []drainStage{
+	return pending.WrapJobPipeline(jobs), []drainStage{
 			{name: "Live Activity job pipeline", pipe: jobs, workers: &masters},
 			{name: "Live Activity task pipeline", pipe: tasks, workers: &senders},
 		}, func() {

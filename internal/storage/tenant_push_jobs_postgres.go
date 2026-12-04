@@ -130,6 +130,18 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 	if err != nil {
 		return nil, fmt.Errorf("snapshot tenant push recipients: %w", err)
 	}
+	if job.Status == model.NotificationJobStatusQueued {
+		handoffPayload, err := json.Marshal(queueHandoffJobRef{
+			JobID:    job.ID,
+			TenantID: tenantID.String(),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("marshal tenant push handoff: %w", err)
+		}
+		if err := insertQueueHandoffTx(ctx, tx, tenantID, QueueLanePush, QueueStageJob, job.ID, handoffPayload, DefaultQueueHandoffMaxAttempts); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit tenant push job: %w", err)
 	}
@@ -485,6 +497,10 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 			AND EXISTS (
 				SELECT 1 FROM delivery_receipts r
 				WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM queue_handoffs q
+				WHERE q.lane = 'push' AND q.stage = 'job' AND q.dedupe_key = j.id AND q.status = 'DEAD_LETTERED'
 			)
 		ORDER BY COALESCE(j.scheduled_at, j.created_at) ASC, j.id ASC
 		LIMIT $1`, limit, minAge.Seconds(), pq.Array(excluded))

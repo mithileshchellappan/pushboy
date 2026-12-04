@@ -157,7 +157,9 @@ func main() {
 		o.Start(workerCtx)
 	}(outcomeWorker)
 
-	laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
+	laJobPipeline, laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
+	handoffRelay := scheduler.NewHandoffRelay(store, pushScheduler.WrapJobPipeline(jobPipeline), laJobPipeline)
+	handoffRelay.Start(workerCtx)
 	httpServer := server.New(store, pushScheduler.WrapJobPipeline(jobPipeline), service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {
@@ -181,6 +183,7 @@ func main() {
 		shutdownTimeout,
 		workerStop,
 		func() {
+			handoffRelay.Stop()
 			pushScheduler.Stop()
 			stopLAScheduler()
 		},

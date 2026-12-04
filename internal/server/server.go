@@ -160,7 +160,19 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) err
 	enqueueCtx, cancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 	defer cancel()
 
-	if err := s.jobPipeline.Submit(enqueueCtx, jobItem); err != nil {
+	if err := s.jobPipeline.SubmitWithID(enqueueCtx, jobItem.ID, jobItem); err != nil {
+		if aborter, ok := s.store.(interface {
+			AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error)
+		}); ok {
+			abortCtx, abortCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
+			aborted, abortErr := aborter.AbortPendingQueueHandoff(abortCtx, storage.QueueLanePush, storage.QueueStageJob, jobItem.ID)
+			abortCancel()
+			if abortErr == nil && !aborted {
+				// HandoffRelay already leased or published this durably committed job.
+				return nil
+			}
+		}
+
 		statusCtx, statusCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 		defer statusCancel()
 
@@ -175,6 +187,14 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) err
 		}
 		logAPIError(r, "Enqueue notification job", cause, jobID)
 		return err
+	}
+
+	if pub, ok := s.store.(interface {
+		MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
+	}); ok {
+		pubCtx, pubCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
+		_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, jobItem.ID)
+		pubCancel()
 	}
 
 	return nil

@@ -286,11 +286,21 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 			}
 
 			s.markSubmitted(job.ID)
-			if err := s.jobPipeline.Submit(ctx, jobItem); err != nil {
+			if err := s.jobPipeline.SubmitWithID(ctx, job.ID, jobItem); err != nil {
 				s.unmarkSubmitted(job.ID)
 				submitFailed = true
 				if s.stopping(ctx) {
 					return
+				}
+				if aborter, ok := s.store.(interface {
+					AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error)
+				}); ok {
+					abortCtx, abortCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					aborted, abortErr := aborter.AbortPendingQueueHandoff(abortCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
+					abortCancel()
+					if abortErr == nil && !aborted {
+						continue
+					}
 				}
 				statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				updateErr := s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
@@ -298,6 +308,12 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 				if updateErr != nil {
 					log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobItem.ID, updateErr)
 				}
+			} else if pub, ok := s.store.(interface {
+				MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
+			}); ok {
+				pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
+				pubCancel()
 			}
 		}
 		if submitFailed || len(jobs) < storage.ScheduledJobsBatchLimit {
@@ -340,11 +356,18 @@ func (s *Scheduler) recoverTenantPushJobs(ctx context.Context, minAge time.Durat
 		}
 		s.markSubmitted(job.ID)
 		submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
-		err := s.jobPipeline.Submit(submitCtx, jobItem)
+		err := s.jobPipeline.SubmitWithID(submitCtx, job.ID, jobItem)
 		cancel()
 		if err != nil {
 			s.unmarkSubmitted(job.ID)
 			return
+		}
+		if pub, ok := s.store.(interface {
+			MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
+		}); ok {
+			pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
+			pubCancel()
 		}
 	}
 }

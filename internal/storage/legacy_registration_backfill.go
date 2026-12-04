@@ -15,7 +15,7 @@ import (
 	"github.com/lib/pq"
 )
 
-const legacyRegistrationBackfillSchemaVersion = 39
+const legacyRegistrationBackfillSchemaVersion = 40
 
 func BackfillLegacyRegistrations(ctx context.Context, db *sql.DB, tenantID uuid.UUID, records *csv.Reader) (int64, int64, error) {
 	if db == nil || tenantID == uuid.Nil || records == nil {
