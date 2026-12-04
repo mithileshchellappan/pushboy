@@ -208,6 +208,17 @@ func (s *PostgresStore) CreatePrivateLADispatch(ctx context.Context, req Private
 				return nil, nil, err
 			}
 		}
+	} else {
+		handoffPayload, err := json.Marshal(queueHandoffJobRef{
+			DispatchID: dispatch.ID,
+			TenantID:   req.TenantID.String(),
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("marshal private LA handoff: %w", err)
+		}
+		if err := insertQueueHandoffTx(ctx, tx, req.TenantID, QueueLaneLiveActivity, QueueStageJob, dispatch.ID, handoffPayload, DefaultQueueHandoffMaxAttempts); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err

@@ -160,7 +160,7 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) err
 	enqueueCtx, cancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 	defer cancel()
 
-	if err := s.jobPipeline.Submit(enqueueCtx, jobItem); err != nil {
+	if err := s.jobPipeline.SubmitWithID(enqueueCtx, jobItem.ID, jobItem); err != nil {
 		statusCtx, statusCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
 		defer statusCancel()
 
@@ -175,6 +175,14 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) err
 		}
 		logAPIError(r, "Enqueue notification job", cause, jobID)
 		return err
+	}
+
+	if pub, ok := s.store.(interface {
+		MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
+	}); ok {
+		pubCtx, pubCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
+		_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, jobItem.ID)
+		pubCancel()
 	}
 
 	return nil

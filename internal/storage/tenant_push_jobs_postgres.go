@@ -130,6 +130,18 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 	if err != nil {
 		return nil, fmt.Errorf("snapshot tenant push recipients: %w", err)
 	}
+	if job.Status == model.NotificationJobStatusQueued {
+		handoffPayload, err := json.Marshal(queueHandoffJobRef{
+			JobID:    job.ID,
+			TenantID: tenantID.String(),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("marshal tenant push handoff: %w", err)
+		}
+		if err := insertQueueHandoffTx(ctx, tx, tenantID, QueueLanePush, QueueStageJob, job.ID, handoffPayload, DefaultQueueHandoffMaxAttempts); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit tenant push job: %w", err)
 	}

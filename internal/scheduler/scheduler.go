@@ -286,7 +286,7 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 			}
 
 			s.markSubmitted(job.ID)
-			if err := s.jobPipeline.Submit(ctx, jobItem); err != nil {
+			if err := s.jobPipeline.SubmitWithID(ctx, job.ID, jobItem); err != nil {
 				s.unmarkSubmitted(job.ID)
 				submitFailed = true
 				if s.stopping(ctx) {
@@ -298,6 +298,12 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 				if updateErr != nil {
 					log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobItem.ID, updateErr)
 				}
+			} else if pub, ok := s.store.(interface {
+				MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
+			}); ok {
+				pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
+				pubCancel()
 			}
 		}
 		if submitFailed || len(jobs) < storage.ScheduledJobsBatchLimit {

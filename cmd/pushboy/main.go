@@ -96,6 +96,9 @@ func main() {
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
 	pushScheduler.Start(workerCtx)
 
+	handoffRelay := scheduler.NewHandoffRelay(store, pushScheduler.WrapJobPipeline(jobPipeline))
+	handoffRelay.Start(workerCtx)
+
 	var masterWg sync.WaitGroup
 	var senderWg sync.WaitGroup
 
@@ -181,6 +184,7 @@ func main() {
 		shutdownTimeout,
 		workerStop,
 		func() {
+			handoffRelay.Stop()
 			pushScheduler.Stop()
 			stopLAScheduler()
 		},

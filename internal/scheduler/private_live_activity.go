@@ -8,6 +8,7 @@ import (
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
 type privateLAScheduleStore interface {
@@ -122,11 +123,18 @@ func (s *PrivateLiveActivityScheduler) poll(ctx context.Context) {
 		s.mu.Lock()
 		s.submitted[job.DispatchID] = &privateLADispatchProgress{}
 		s.mu.Unlock()
-		if err := s.queue.Submit(pollCtx, job); err != nil {
+		if err := s.queue.SubmitWithID(pollCtx, job.DispatchID, job); err != nil {
 			s.mu.Lock()
 			delete(s.submitted, job.DispatchID)
 			s.mu.Unlock()
 			return
+		}
+		if pub, ok := s.store.(interface {
+			MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
+		}); ok {
+			pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLaneLiveActivity, storage.QueueStageJob, job.DispatchID)
+			pubCancel()
 		}
 	}
 }

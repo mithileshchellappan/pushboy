@@ -296,16 +296,29 @@ func (s *PostgresStore) bulkInsertReceiptsTx(ctx context.Context, tx *sql.Tx, re
 const ScheduledJobsBatchLimit = 500
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
-	query := `UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
-		SELECT id FROM publish_jobs
-		WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW()
-		ORDER BY scheduled_at ASC, id ASC
-		LIMIT $1
-		FOR UPDATE SKIP LOCKED
-	) RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload,
-		    status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`
+	query := `
+		WITH promoted AS (
+			UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
+				SELECT id FROM publish_jobs
+				WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW()
+				ORDER BY scheduled_at ASC, id ASC
+				LIMIT $1
+				FOR UPDATE SKIP LOCKED
+			) RETURNING id, COALESCE(tenant_topic_id, '') AS tenant_topic_id, COALESCE(user_uid::text, '') AS user_uid_text, payload,
+				status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+		), handoffs AS (
+			INSERT INTO queue_handoffs (id, tenant_id, lane, stage, dedupe_key, payload, status, attempt_count, max_attempts, next_attempt_at)
+			SELECT gen_random_uuid(), p.tenant_id, 'push', 'job', p.id,
+				jsonb_build_object('jobId', p.id, 'tenantId', p.tenant_id::text),
+				'PENDING', 0, $2, clock_timestamp()
+			FROM promoted p
+			ON CONFLICT (lane, stage, dedupe_key) DO NOTHING
+		)
+		SELECT id, tenant_topic_id, user_uid_text, payload,
+			status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+		FROM promoted`
 
-	rows, err := s.db.QueryContext(ctx, query, ScheduledJobsBatchLimit)
+	rows, err := s.db.QueryContext(ctx, query, ScheduledJobsBatchLimit, DefaultQueueHandoffMaxAttempts)
 
 	if err != nil {
 		return nil, fmt.Errorf("error fetching pending jobs: %w", err)
