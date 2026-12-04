@@ -60,7 +60,7 @@ func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *st
 		defer polling.Done()
 		pending.Run(pollCtx)
 	}()
-	return jobs, []drainStage{
+	return pending.WrapJobPipeline(jobs), []drainStage{
 			{name: "Live Activity job pipeline", pipe: jobs, workers: &masters},
 			{name: "Live Activity task pipeline", pipe: tasks, workers: &senders},
 		}, func() {

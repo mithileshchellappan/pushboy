@@ -156,3 +156,53 @@ func TestHandoffRelayRecordsFailureWhenPublishFails(t *testing.T) {
 		t.Fatalf("publishedIDs = %v, want empty", store.publishedIDs)
 	}
 }
+
+func TestTrackedLAJobPipelinePreventsDuplicateRelayAndPollerEnqueue(t *testing.T) {
+	queue := pipeline.NewMemoryPipeline[model.LAJobItem](4)
+	sched := NewPrivateLiveActivity(nil, queue)
+	wrapped := sched.WrapJobPipeline(queue)
+
+	item := model.LAJobItem{TenantID: uuid.New(), DispatchID: "disp-1"}
+	if err := wrapped.SubmitWithID(context.Background(), "handoff-1", item); err != nil {
+		t.Fatalf("first SubmitWithID: %v", err)
+	}
+	// Second submission for the same in-flight dispatch must be a no-op.
+	if err := wrapped.SubmitWithID(context.Background(), "handoff-1", item); err != nil {
+		t.Fatalf("second SubmitWithID: %v", err)
+	}
+
+	d, err := queue.Receive(context.Background())
+	if err != nil || d.Get().DispatchID != "disp-1" {
+		t.Fatalf("Receive = (%+v, %v), want disp-1", d, err)
+	}
+	_ = queue.Close(context.Background())
+	if _, err := queue.Receive(context.Background()); !errors.Is(err, pipeline.ErrClosed) {
+		t.Fatalf("expected queue to have only 1 delivery, got err=%v", err)
+	}
+}
+
+func TestHandoffRelayPruneOnceDrainsMultipleFullBatches(t *testing.T) {
+	batches := []int64{defaultHandoffPruneLimit, defaultHandoffPruneLimit, 12}
+	idx := 0
+	store := &fakeHandoffPruneStore{
+		pruneFn: func() int64 {
+			n := batches[idx]
+			idx++
+			return n
+		},
+	}
+	relay := NewHandoffRelay(store, nil, nil)
+	relay.PruneOnce(context.Background())
+	if idx != 3 {
+		t.Fatalf("prune batches = %d, want 3", idx)
+	}
+}
+
+type fakeHandoffPruneStore struct {
+	fakeHandoffStore
+	pruneFn func() int64
+}
+
+func (f *fakeHandoffPruneStore) PrunePublishedQueueHandoffs(_ context.Context, _ time.Duration, _ int) (int64, error) {
+	return f.pruneFn(), nil
+}

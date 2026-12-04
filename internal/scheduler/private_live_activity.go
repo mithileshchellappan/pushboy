@@ -24,6 +24,48 @@ type PrivateLiveActivityScheduler struct {
 	submitted map[string]*privateLADispatchProgress
 }
 
+// WrapJobPipeline returns a pipeline wrapper that coordinates external LA handoff
+// submissions with the scheduler's in-flight tracking so the poller and relay never
+// enqueue duplicate fanout for the same dispatch.
+func (s *PrivateLiveActivityScheduler) WrapJobPipeline(next pipeline.Pipeline[model.LAJobItem]) pipeline.Pipeline[model.LAJobItem] {
+	return &trackedLAJobPipeline{scheduler: s, next: next}
+}
+
+type trackedLAJobPipeline struct {
+	scheduler *PrivateLiveActivityScheduler
+	next      pipeline.Pipeline[model.LAJobItem]
+}
+
+func (p *trackedLAJobPipeline) Submit(ctx context.Context, item model.LAJobItem) error {
+	return p.SubmitWithID(ctx, item.DispatchID, item)
+}
+
+func (p *trackedLAJobPipeline) SubmitWithID(ctx context.Context, id string, item model.LAJobItem) error {
+	p.scheduler.mu.Lock()
+	if _, exists := p.scheduler.submitted[item.DispatchID]; exists {
+		p.scheduler.mu.Unlock()
+		return nil
+	}
+	p.scheduler.submitted[item.DispatchID] = &privateLADispatchProgress{}
+	p.scheduler.mu.Unlock()
+
+	if err := p.next.SubmitWithID(ctx, id, item); err != nil {
+		p.scheduler.mu.Lock()
+		delete(p.scheduler.submitted, item.DispatchID)
+		p.scheduler.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (p *trackedLAJobPipeline) Receive(ctx context.Context) (pipeline.Delivery[model.LAJobItem], error) {
+	return p.next.Receive(ctx)
+}
+
+func (p *trackedLAJobPipeline) Close(ctx context.Context) error {
+	return p.next.Close(ctx)
+}
+
 type privateLADispatchProgress struct {
 	fanoutDone bool
 	tasks      int

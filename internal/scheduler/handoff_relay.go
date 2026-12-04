@@ -20,6 +20,7 @@ const (
 	defaultHandoffPruneInterval = 5 * time.Minute
 	defaultHandoffRetention     = 24 * time.Hour
 	defaultHandoffPruneLimit    = 500
+	maxHandoffPruneBatches      = 20
 	maxHandoffRetryBackoff      = 30 * time.Second
 )
 
@@ -244,13 +245,22 @@ func (r *HandoffRelay) recordFailure(ctx context.Context, handoff storage.QueueH
 }
 
 func (r *HandoffRelay) PruneOnce(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if _, err := r.store.PrunePublishedQueueHandoffs(pruneCtx, r.retention, defaultHandoffPruneLimit); err != nil && ctx.Err() == nil {
-		log.Printf("Handoff relay prune error: %v", err)
+	for range maxHandoffPruneBatches {
+		if ctx.Err() != nil {
+			return
+		}
+		pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pruned, err := r.store.PrunePublishedQueueHandoffs(pruneCtx, r.retention, defaultHandoffPruneLimit)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("Handoff relay prune error: %v", err)
+			}
+			return
+		}
+		if pruned < defaultHandoffPruneLimit {
+			return
+		}
 	}
 }
 
