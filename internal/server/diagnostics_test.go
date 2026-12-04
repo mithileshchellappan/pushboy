@@ -75,6 +75,10 @@ func (p diagnosticJobPipeline) Submit(context.Context, model.JobItem) error {
 	return p.submitErr
 }
 
+func (p diagnosticJobPipeline) SubmitWithID(context.Context, string, model.JobItem) error {
+	return p.submitErr
+}
+
 func TestRequestDiagnostics(t *testing.T) {
 	var diagnostics, access bytes.Buffer
 	oldOutput, oldFlags := log.Writer(), log.Flags()

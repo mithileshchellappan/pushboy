@@ -395,6 +395,10 @@ type fakeJobPipeline struct {
 }
 
 func (f *fakeJobPipeline) Submit(ctx context.Context, item model.JobItem) error {
+	return f.SubmitWithID(ctx, item.ID, item)
+}
+
+func (f *fakeJobPipeline) SubmitWithID(ctx context.Context, _ string, item model.JobItem) error {
 	if f.onSubmit != nil {
 		f.onSubmit()
 	}

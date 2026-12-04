@@ -21,7 +21,6 @@ func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *st
 	var masters, senders, polling sync.WaitGroup
 	for range cfg.LAWorkerCount {
 		master := workers.NewMaster(jobs, tasks, func(ctx context.Context, job model.LAJobItem, emit func(context.Context, model.LASendTask) error) error {
-			defer pending.FanoutComplete(job.DispatchID)
 			return workers.FanoutPrivateLA(ctx, store, job, cfg.BatchSize, func(ctx context.Context, task model.LASendTask) error {
 				pending.TaskQueued(job.DispatchID)
 				err := emit(ctx, task)
@@ -31,22 +30,29 @@ func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *st
 				return err
 			})
 		})
+		master.SetOnSettled(func(job model.LAJobItem) {
+			pending.FanoutComplete(job.DispatchID)
+		})
 		masters.Add(1)
-		go func() {
+		go func(m workers.MasterWorker[model.LAJobItem, model.LASendTask]) {
 			defer masters.Done()
-			master.Start(ctx)
-		}()
+			m.Start(ctx)
+		}(master)
 	}
 	for range cfg.LASenderCount {
 		sender := workers.NewSender(tasks, func(ctx context.Context, task model.LASendTask) error {
-			defer pending.TaskComplete(task.LAJob.DispatchID)
 			return workers.DispatchPrivateLA(ctx, store, routes, task, cfg.MaxRetryNotification)
 		})
+		sender.SetOnSettled(func(task model.LASendTask) {
+			if task.LAJob != nil {
+				pending.TaskComplete(task.LAJob.DispatchID)
+			}
+		})
 		senders.Add(1)
-		go func() {
+		go func(s workers.SenderWorker[model.LASendTask]) {
 			defer senders.Done()
-			sender.Start(ctx)
-		}()
+			s.Start(ctx)
+		}(sender)
 	}
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	polling.Add(1)

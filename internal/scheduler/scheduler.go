@@ -92,8 +92,12 @@ type trackedJobPipeline struct {
 }
 
 func (p *trackedJobPipeline) Submit(ctx context.Context, item model.JobItem) error {
+	return p.SubmitWithID(ctx, item.ID, item)
+}
+
+func (p *trackedJobPipeline) SubmitWithID(ctx context.Context, id string, item model.JobItem) error {
 	p.scheduler.markSubmitted(item.ID)
-	if err := p.next.Submit(ctx, item); err != nil {
+	if err := p.next.SubmitWithID(ctx, id, item); err != nil {
 		p.scheduler.unmarkSubmitted(item.ID)
 		return err
 	}

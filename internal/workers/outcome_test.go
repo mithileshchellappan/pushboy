@@ -286,11 +286,40 @@ func (f *fakePushOutcomeWriter) ApplyPushOutcomeBatch(ctx context.Context, recei
 }
 
 type fakeOutcomeDelivery[T any] struct {
+	id      string
+	attempt int
 	outcome T
+	acked   *int
+	nacked  *int
+}
+
+func (f fakeOutcomeDelivery[T]) ID() string {
+	return f.id
+}
+
+func (f fakeOutcomeDelivery[T]) Attempt() int {
+	if f.attempt < 1 {
+		return 1
+	}
+	return f.attempt
 }
 
 func (f fakeOutcomeDelivery[T]) Get() T {
 	return f.outcome
+}
+
+func (f fakeOutcomeDelivery[T]) Ack(context.Context) error {
+	if f.acked != nil {
+		*f.acked++
+	}
+	return nil
+}
+
+func (f fakeOutcomeDelivery[T]) Nack(context.Context) (bool, error) {
+	if f.nacked != nil {
+		*f.nacked++
+	}
+	return false, nil
 }
 
 func sendOutcome(jobID string) model.SendOutcome {
