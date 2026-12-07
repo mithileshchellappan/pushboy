@@ -100,6 +100,9 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 			r.Header.Get("apns-push-type") == "liveactivity" &&
 			r.Header.Get("apns-topic") == "":
 			broadcastsA.Add(1)
+			if got := r.Header.Get("apns-expiration"); got != "0" {
+				t.Errorf("broadcast apns-expiration = %q, want 0", got)
+			}
 			if rejectNextBroadcast.Swap(false) {
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
@@ -216,16 +219,21 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		`{"payload":[]}`,
 		`{"payload":"not-an-object"}`,
 		`{"payload":{"lap":2},"options":{"timestamp":"not-a-time"}}`,
+		`{"payload":{"lap":2},"options":{"expiration":"not-a-time"}}`,
+		`{"payload":{"lap":2},"options":{"expiration":""}}`,
+		`{"payload":{"lap":2},"options":{"expiration":" \t"}}`,
+		`{"payload":{"lap":2},"options":{"ttl":-1}}`,
+		`{"payload":{"lap":2},"options":{"expiration":1700000000,"ttl":-1}}`,
 	} {
 		request(http.MethodPost, path+"/update", a.key, invalid, http.StatusBadRequest)
 		request(http.MethodPost, path+"/end", a.key, invalid, http.StatusBadRequest)
 	}
 
-	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2}}`, http.StatusOK)
+	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"expiration":null,"ttl":60,"timestamp":"","staleDate":" ","dismissalDate":"\t"}}`, http.StatusOK)
 	if !strings.Contains(updateResp, `"channelId":"channel-a"`) || !strings.Contains(updateResp, `"action":"update"`) || !strings.Contains(updateResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast update response: %s", updateResp)
 	}
-	endResp := request(http.MethodPost, path+"/end", a.key, `{"payload":{"lap":5}}`, http.StatusOK)
+	endResp := request(http.MethodPost, path+"/end", a.key, `{"payload":{"lap":5},"options":{"expiration":"2030-01-01T00:00:00Z","ttl":0}}`, http.StatusOK)
 	if !strings.Contains(endResp, `"channelId":"channel-a"`) || !strings.Contains(endResp, `"action":"end"`) || !strings.Contains(endResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast end response: %s", endResp)
 	}

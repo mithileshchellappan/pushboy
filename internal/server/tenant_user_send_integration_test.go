@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -606,7 +607,20 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	request(http.MethodPatch, firstProperties, writeKey, `{"traits":{"subscriptionLevel":"premium"}}`, http.StatusNoContent, nil)
 
-	dispatchTasks(append(fanout(aJob, 2), fanout(bJob, 1)...))
+	var pendingID string
+	queueUnavailable := errors.New("task queue unavailable")
+	err = workers.FanoutTenantPush(ctx, store, 1, bJob, func(_ context.Context, task model.SendTask) error {
+		pendingID = task.Target.ReceiptID
+		return queueUnavailable
+	})
+	if !errors.Is(err, queueUnavailable) || pendingID == "" {
+		t.Fatalf("first fanout did not reach a pending recipient: id=%q err=%v", pendingID, err)
+	}
+	retried := fanout(bJob, 1)
+	if retried[0].Target.ReceiptID != pendingID {
+		t.Fatalf("retry selected receipt %q, want %q", retried[0].Target.ReceiptID, pendingID)
+	}
+	dispatchTasks(append(fanout(aJob, 2), retried...))
 	confirmedPhone := replaceRegistration(a, phoneID, aPhoneToken, aPhoneReg)
 	if confirmedPhone.ID != aPhoneReg.ID {
 		t.Fatalf("refresh changed the registration ID: before=%s after=%s", aPhoneReg.ID, confirmedPhone.ID)

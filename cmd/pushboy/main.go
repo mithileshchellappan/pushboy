@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	_ "github.com/joho/godotenv/autoload"
 
 	"github.com/mithileshchellappan/pushboy/internal/config"
@@ -88,7 +89,7 @@ func main() {
 	}
 	tenantRoutes := dispatch.NewTenantChannelRouter(tenantProviders, cfg)
 
-	jobPipeline := pipeline.NewMemoryPipeline[model.JobItem](cfg.JobQueueSize)
+	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, store.RecordTenantPushFanoutFailure)
 	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](cfg.TaskQueueSize)
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
@@ -103,7 +104,7 @@ func main() {
 		masterWg.Add(1)
 		master := workers.NewMaster[model.JobItem, model.SendTask](jobPipeline, taskPipeline, func(ctx context.Context,
 			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-			err := workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, func(ctx context.Context, task model.SendTask) error {
+			return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, func(ctx context.Context, task model.SendTask) error {
 				pushScheduler.TaskQueued(job.ID)
 				if err := emit(ctx, task); err != nil {
 					pushScheduler.TaskComplete(job.ID)
@@ -111,15 +112,6 @@ func main() {
 				}
 				return nil
 			})
-			if err != nil {
-				if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-					return err
-				}
-				failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				return errors.Join(err, store.RecordTenantPushFanoutFailure(failCtx, job.TenantID, job.ID))
-			}
-			return nil
 		})
 		master.SetOnStart(func(job model.JobItem) {
 			pushScheduler.FanoutStarted(job.ID)
@@ -198,6 +190,22 @@ func main() {
 	}
 
 	log.Println("Pushboy exiting. See ya!")
+}
+
+func newPushJobPipeline(shutdownCtx context.Context, size int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.MemoryPipeline[model.JobItem] {
+	return pipeline.NewMemoryPipelineWithOptions(size, pipeline.MemoryOptions[model.JobItem]{
+		OnDeadLetter: func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
+			if nackCtx.Err() != nil || shutdownCtx.Err() != nil {
+				return
+			}
+			failCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)
+			defer cancel()
+			job := letter.Item
+			if err := recordFailure(failCtx, job.TenantID, job.ID); err != nil {
+				log.Printf("Record push fanout failure (job=%s attempts=%d): %v", job.ID, letter.Attempts, err)
+			}
+		},
+	})
 }
 
 func initTenantProviderStore(store *storage.PostgresStore, cfg *config.Config) (*storage.TenantProviderStore, error) {

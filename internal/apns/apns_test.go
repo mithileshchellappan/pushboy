@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,16 +330,22 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 				RequestUpdate int            `json:"input-push-token"`
 			} `json:"aps"`
 		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		decoder := json.NewDecoder(req.Body)
+		decoder.UseNumber()
+		if err := decoder.Decode(&body); err != nil {
 			t.Fatal(err)
 		}
 		attributes := body.APS.Attributes
 		if checks != attempts || req.Header.Get("Authorization") != "Bearer synthetic" ||
 			req.Header.Get("Apns-Topic") != "com.example.app.push-type.liveactivity" ||
 			attributes["pushboyActivityId"] != "order" || attributes["pushboyInstanceId"] != identity.InstanceID.String() ||
-			attributes["pushboyInstallationId"] != identity.InstallationID.String() || attributes["pushboyOwnershipVersion"] != float64(identity.OwnershipVersion) ||
+			attributes["pushboyInstallationId"] != identity.InstallationID.String() ||
+			attributes["pushboyOwnershipVersion"] != json.Number(strconv.FormatInt(identity.OwnershipVersion, 10)) ||
 			attributes["customerLabel"] != "expected" || body.APS.RequestUpdate != 1 || body.APS.Channel != "" {
 			t.Fatalf("unexpected private APNs request: %+v", body)
+		}
+		if got := attributes["eventId"]; got != json.Number("9007199254740993") {
+			t.Errorf("private APNs attributes.eventId = %v, want the exact JSON number 9007199254740993", got)
 		}
 		return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{retryAfter}},
 			Body: io.NopCloser(strings.NewReader(`{"reason":"device-token-sentinel"}`))}, nil
@@ -346,7 +353,7 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 	request := &model.LiveActivityRequest{
 		Action: model.LiveActivityActionStart, ActivityID: "order", Private: &identity, RequestUpdateToken: true,
 		Payload: []byte(`{"state":"new"}`),
-		Options: []byte(`{"alert":{"title":"Private event"},"attributesType":"Order","attributes":{"pushboyActivityId":"forged","pushboyInstanceId":"forged","pushboyInstallationId":"old","pushboyInstallationId":"forged","pushboyOwnershipVersion":99,"customerLabel":"expected"}}`),
+		Options: []byte(`{"alert":{"title":"Private event"},"attributesType":"Order","attributes":{"pushboyActivityId":"forged","pushboyInstanceId":"forged","pushboyInstallationId":"old","pushboyInstallationId":"forged","pushboyOwnershipVersion":99,"customerLabel":"expected","eventId":9007199254740993}}`),
 	}
 	admit := func(ctx context.Context) error {
 		checks++
