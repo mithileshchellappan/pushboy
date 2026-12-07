@@ -182,8 +182,10 @@ func decodeOptionalJSON(raw json.RawMessage) (any, error) {
 		return nil, nil
 	}
 
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.UseNumber()
 	var value any
-	if err := json.Unmarshal([]byte(trimmed), &value); err != nil {
+	if err := decoder.Decode(&value); err != nil {
 		return nil, err
 	}
 	return value, nil

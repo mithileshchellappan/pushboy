@@ -2450,7 +2450,19 @@ components:
           description: JSON content-state object for the Live Activity broadcast.
         options:
           type: object
-          description: Optional Live Activity delivery options (timestamp, priority, staleDate, dismissalDate, alert, relevanceScore).
+          description: |
+            Optional Live Activity delivery options include timestamp, priority,
+            staleDate, dismissalDate, alert, and relevanceScore. The API validates
+            expiration and ttl. Public broadcasts always send an APNs expiration
+            header of zero.
+          properties:
+            expiration:
+              type: [number, string, "null"]
+              description: Unix seconds or an RFC3339 timestamp.
+            ttl:
+              type: [integer, "null"]
+              minimum: 0
+              description: Time to live in seconds.
 
     BroadcastLiveActivityChannelResponse:
       type: object

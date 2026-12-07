@@ -136,17 +136,13 @@ func (s *TenantLAChannels) Broadcast(ctx context.Context, tenantID uuid.UUID, ac
 		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
 	}
 	parsedOptions, err := model.ParseLiveActivityOptions(options)
-	if err != nil {
+	if err != nil || parsedOptions.TTL < 0 {
 		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
 	}
-	if _, _, err := model.ParseLiveActivityTime(parsedOptions.Timestamp); err != nil {
-		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
-	}
-	if _, _, err := model.ParseLiveActivityTime(parsedOptions.StaleDate); err != nil {
-		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
-	}
-	if _, _, err := model.ParseLiveActivityTime(parsedOptions.DismissalDate); err != nil {
-		return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+	for _, value := range []any{parsedOptions.Timestamp, parsedOptions.StaleDate, parsedOptions.DismissalDate, parsedOptions.Expiration} {
+		if _, _, err := model.ParseLiveActivityTime(value); err != nil {
+			return storage.TenantLAChannel{}, storage.ErrInvalidTenantResource
+		}
 	}
 
 	channel, err := s.store.GetTenantLAChannel(ctx, tenantID, activityID)
