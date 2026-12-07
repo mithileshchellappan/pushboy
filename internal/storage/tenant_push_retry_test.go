@@ -164,3 +164,120 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 		t.Fatalf("terminal receipts = %+v, %v", receipts, err)
 	}
 }
+
+func TestPostgresTenantPushFanoutFailureSettlesDispatchedPendingReceipts(t *testing.T) {
+	ctx := t.Context()
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
+	tenant := tenantPushJobTestTenant(t, store)
+	otherTenant := tenantPushJobTestTenant(t, store)
+	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
+	secondDevice := enrollPushRegistrationTestDevice(t, store, tenant)
+	if _, err := db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
+		tenant, secondDevice.ID, firstDevice.UID); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "recovery-project")
+	for _, device := range []TenantInstallation{firstDevice, secondDevice} {
+		if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+			OperationID: uuid.New(), ProviderConfigID: route, Token: device.ID.String(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, allClaimed := range []bool{false, true} {
+		job, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Recovery"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 3)
+		if err != nil || len(ids) != 2 {
+			t.Fatalf("pending receipts = %v, %v", ids, err)
+		}
+		claimed := ids[:1]
+		if allClaimed {
+			claimed = ids
+		}
+		var outcomes []model.DeliveryReceipt
+		for _, id := range claimed {
+			claimID := uuid.New()
+			if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, claimID); err != nil {
+				t.Fatal(err)
+			}
+			outcomes = append(outcomes, model.DeliveryReceipt{TenantID: tenant, JobID: job.ID, ID: id, ClaimID: claimID,
+				Status: model.DeliveryStatusSuccess, DispatchedAt: time.Now().UTC()})
+		}
+		if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.FailTenantJobDispatch(ctx, tenant, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordTenantPushFanoutFailure(ctx, otherTenant, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		before, err := store.GetTenantJob(ctx, tenant, job.ID)
+		if err != nil || before.Status != model.NotificationJobStatusDispatched || before.SkippedCount != 0 {
+			t.Fatalf("enqueue or foreign failure changed dispatched job: %+v, %v", before, err)
+		}
+		if !allClaimed {
+			recoverable, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10)
+			if err != nil || len(recoverable) != 1 || recoverable[0].ID != job.ID {
+				t.Fatalf("expected the partial job in recovery: %+v, %v", recoverable, err)
+			}
+		}
+
+		for range 2 {
+			if err := store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantStatus, wantSkipped := model.NotificationJobStatusFailed, 1
+		if allClaimed {
+			wantStatus, wantSkipped = model.NotificationJobStatusDispatched, 0
+		}
+		after, err := store.GetTenantJob(ctx, tenant, job.ID)
+		if err != nil || after.Status != wantStatus || after.SkippedCount != wantSkipped || after.CompletedAt != nil {
+			t.Fatalf("job after fanout exhaustion with allClaimed=%t: %+v, %v", allClaimed, after, err)
+		}
+		if recoverable, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10); err != nil || len(recoverable) != 0 {
+			t.Fatalf("job remains in recovery: %+v, %v", recoverable, err)
+		}
+		if !allClaimed {
+			receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, ids[0], 2)
+			if err != nil || len(receipts) != 1 || receipts[0].ID != ids[1] || receipts[0].Status != model.DeliveryStatusSkipped ||
+				receipts[0].StatusReason != model.TenantPushReasonEnqueueFailed || receipts[0].DispatchedAt == nil {
+				t.Fatalf("receipt skipped after fanout exhaustion: %+v, %v", receipts, err)
+			}
+		}
+		for _, outcome := range outcomes {
+			if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, outcome.ID, outcome.ClaimID); err != nil {
+				t.Fatalf("fanout failure disturbed in-flight claim: %v", err)
+			}
+		}
+		if err := store.ApplyPushOutcomeBatch(ctx, outcomes); err != nil {
+			t.Fatal(err)
+		}
+		if allClaimed {
+			wantStatus = model.NotificationJobStatusCompleted
+		}
+		settled, err := store.GetTenantJob(ctx, tenant, job.ID)
+		if err != nil || settled.Status != wantStatus || settled.SuccessCount != len(outcomes) ||
+			settled.SkippedCount != wantSkipped || settled.CompletedAt == nil {
+			t.Fatalf("outcomes did not settle job: %+v, %v", settled, err)
+		}
+		if err := store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		unchanged, err := store.GetTenantJob(ctx, tenant, job.ID)
+		if err != nil || unchanged.Status != wantStatus || unchanged.SuccessCount != len(outcomes) || unchanged.SkippedCount != wantSkipped ||
+			unchanged.CompletedAt == nil || !unchanged.CompletedAt.Equal(*settled.CompletedAt) {
+			t.Fatalf("late fanout failure changed settled job: %+v, %v", unchanged, err)
+		}
+	}
+}

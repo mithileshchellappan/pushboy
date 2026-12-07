@@ -428,11 +428,15 @@ func (s *PostgresStore) FinalizeTenantJobDispatch(ctx context.Context, tenantID 
 
 func (s *PostgresStore) RecordTenantPushFanoutFailure(ctx context.Context, tenantID uuid.UUID, jobID string) error {
 	return retryTenantPushDBWithin(ctx, tenantPushDBRetryBudget, func(ctx context.Context) error {
-		return s.FailTenantJobDispatch(ctx, tenantID, jobID)
+		return s.failTenantJobDispatch(ctx, tenantID, jobID, true)
 	}, retryableTenantPushWriteError)
 }
 
 func (s *PostgresStore) FailTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error {
+	return s.failTenantJobDispatch(ctx, tenantID, jobID, false)
+}
+
+func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string, allowDispatched bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -442,15 +446,16 @@ func (s *PostgresStore) FailTenantJobDispatch(ctx context.Context, tenantID uuid
 	var id string
 	err = tx.QueryRowContext(ctx, `
 		SELECT id FROM publish_jobs
-		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS')
-		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&id)
+		WHERE tenant_id = $1 AND id = $2
+			AND (status IN ('QUEUED', 'IN_PROGRESS') OR ($3 AND status = 'DISPATCHED'))
+		FOR NO KEY UPDATE`, tenantID, jobID, allowDispatched).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("lock tenant push job for enqueue failure: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		WITH skipped AS (
 			UPDATE delivery_receipts
 			SET status = 'SKIPPED', status_reason = $3, dispatched_at = clock_timestamp()
@@ -458,9 +463,14 @@ func (s *PostgresStore) FailTenantJobDispatch(ctx context.Context, tenantID uuid
 			RETURNING id
 		)
 		UPDATE publish_jobs SET status = 'FAILED', skipped_count = skipped_count + (SELECT count(*) FROM skipped)
-		WHERE tenant_id = $1 AND id = $2`, tenantID, jobID, model.TenantPushReasonEnqueueFailed)
+		WHERE tenant_id = $1 AND id = $2
+			AND (status <> 'DISPATCHED' OR EXISTS (SELECT 1 FROM skipped))`, tenantID, jobID, model.TenantPushReasonEnqueueFailed)
 	if err != nil {
 		return fmt.Errorf("record tenant push enqueue failure: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return err
 	}
 	if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil {
 		return err

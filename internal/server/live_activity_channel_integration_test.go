@@ -220,6 +220,8 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		`{"payload":"not-an-object"}`,
 		`{"payload":{"lap":2},"options":{"timestamp":"not-a-time"}}`,
 		`{"payload":{"lap":2},"options":{"expiration":"not-a-time"}}`,
+		`{"payload":{"lap":2},"options":{"expiration":""}}`,
+		`{"payload":{"lap":2},"options":{"expiration":" \t"}}`,
 		`{"payload":{"lap":2},"options":{"ttl":-1}}`,
 		`{"payload":{"lap":2},"options":{"expiration":1700000000,"ttl":-1}}`,
 	} {
@@ -227,7 +229,7 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		request(http.MethodPost, path+"/end", a.key, invalid, http.StatusBadRequest)
 	}
 
-	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"ttl":60}}`, http.StatusOK)
+	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"expiration":null,"ttl":60,"timestamp":"","staleDate":" ","dismissalDate":"\t"}}`, http.StatusOK)
 	if !strings.Contains(updateResp, `"channelId":"channel-a"`) || !strings.Contains(updateResp, `"action":"update"`) || !strings.Contains(updateResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast update response: %s", updateResp)
 	}

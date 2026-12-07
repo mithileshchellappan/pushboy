@@ -2458,7 +2458,8 @@ components:
           properties:
             expiration:
               type: [number, string, "null"]
-              description: Unix seconds or an RFC3339 timestamp.
+              pattern: '\S'
+              description: Unix seconds or an RFC3339 timestamp. Omit or pass null to leave it unset.
             ttl:
               type: [integer, "null"]
               minimum: 0
