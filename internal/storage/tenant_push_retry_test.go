@@ -120,7 +120,7 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = retryTenantPushDBWithin(ctx, 150*time.Millisecond, func(ctx context.Context) error {
-			return store.FailTenantJobDispatch(ctx, tenant, job.ID)
+			return store.failTenantJobDispatch(ctx, tenant, job.ID)
 		}, retryableTenantPushWriteError)
 		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			t.Fatalf("blocked terminal write did not stop at its retry budget: %v", err)
@@ -215,7 +215,11 @@ func TestPostgresTenantPushFanoutFailureSettlesDispatchedPendingReceipts(t *test
 			t.Fatal(err)
 		}
 
-		if err := store.FailTenantJobDispatch(ctx, tenant, job.ID); err != nil {
+		handoff, err := store.ClaimPushJobHandoff(ctx, tenant, job.ID, "fast", time.Minute)
+		if err != nil || handoff == uuid.Nil {
+			t.Fatalf("claim = (%v, %v)", handoff, err)
+		}
+		if err := store.MarkQueueHandoffPublished(ctx, handoff, "fast"); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.RecordTenantPushFanoutFailure(ctx, otherTenant, job.ID); err != nil {

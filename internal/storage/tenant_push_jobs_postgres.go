@@ -428,15 +428,11 @@ func (s *PostgresStore) FinalizeTenantJobDispatch(ctx context.Context, tenantID 
 
 func (s *PostgresStore) RecordTenantPushFanoutFailure(ctx context.Context, tenantID uuid.UUID, jobID string) error {
 	return retryTenantPushDBWithin(ctx, tenantPushDBRetryBudget, func(ctx context.Context) error {
-		return s.failTenantJobDispatch(ctx, tenantID, jobID, true)
+		return s.failTenantJobDispatch(ctx, tenantID, jobID)
 	}, retryableTenantPushWriteError)
 }
 
-func (s *PostgresStore) FailTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error {
-	return s.failTenantJobDispatch(ctx, tenantID, jobID, false)
-}
-
-func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string, allowDispatched bool) error {
+func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -447,35 +443,43 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	err = tx.QueryRowContext(ctx, `
 		SELECT id FROM publish_jobs
 		WHERE tenant_id = $1 AND id = $2
-			AND (status IN ('QUEUED', 'IN_PROGRESS') OR ($3 AND status = 'DISPATCHED'))
-		FOR NO KEY UPDATE`, tenantID, jobID, allowDispatched).Scan(&id)
+			AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("lock tenant push job for enqueue failure: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `
-		WITH skipped AS (
-			UPDATE delivery_receipts
-			SET status = 'SKIPPED', status_reason = $3, dispatched_at = clock_timestamp()
-			WHERE tenant_id = $1 AND job_id = $2 AND status = 'PENDING'
-			RETURNING id
-		)
-		UPDATE publish_jobs SET status = 'FAILED', skipped_count = skipped_count + (SELECT count(*) FROM skipped)
-		WHERE tenant_id = $1 AND id = $2
-			AND (status <> 'DISPATCHED' OR EXISTS (SELECT 1 FROM skipped))`, tenantID, jobID, model.TenantPushReasonEnqueueFailed)
-	if err != nil {
-		return fmt.Errorf("record tenant push enqueue failure: %w", err)
-	}
-	changed, err := result.RowsAffected()
-	if err != nil || changed == 0 {
+	if _, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, true); err != nil {
 		return err
 	}
 	if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// skipPendingTenantPushRecipients runs with the publish job locked.
+func skipPendingTenantPushRecipients(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string, fanoutFailed bool) (int64, error) {
+	var skipped int64
+	err := tx.QueryRowContext(ctx, `
+		WITH skipped AS (
+			UPDATE delivery_receipts
+			SET status = 'SKIPPED', status_reason = $3, dispatched_at = clock_timestamp()
+			WHERE tenant_id = $1 AND job_id = $2 AND status = 'PENDING'
+			RETURNING id
+		), counts AS (
+			SELECT count(*) AS added FROM skipped
+		)
+		UPDATE publish_jobs SET status = CASE WHEN counts.added > 0 OR ($4 AND status <> 'DISPATCHED') THEN 'FAILED' ELSE status END,
+			skipped_count = skipped_count + counts.added
+		FROM counts WHERE tenant_id = $1 AND id = $2
+		RETURNING counts.added`, tenantID, jobID, model.TenantPushReasonEnqueueFailed, fanoutFailed).Scan(&skipped)
+	if err != nil {
+		return 0, fmt.Errorf("record tenant push enqueue failure: %w", err)
+	}
+	return skipped, nil
 }
 
 func completeTenantPushJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string) error {
@@ -510,7 +514,8 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM queue_handoffs q
-				WHERE q.lane = 'push' AND q.stage = 'job' AND q.dedupe_key = j.id AND q.status = 'DEAD_LETTERED'
+				WHERE q.tenant_id = j.tenant_id AND q.lane = 'push' AND q.stage = 'job'
+					AND q.dedupe_key = j.id AND q.status IN ('PENDING', 'DEAD_LETTERED')
 			)
 		ORDER BY COALESCE(j.scheduled_at, j.created_at) ASC, j.id ASC
 		LIMIT $1`, limit, minAge.Seconds(), pq.Array(excluded))

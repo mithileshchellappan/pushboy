@@ -285,8 +285,13 @@ func TestFanoutTenantPushRetriesCurrentPageAndFinalization(t *testing.T) {
 }
 
 type fakeTenantPushFanoutStore struct {
-	cursors       []string
-	finalizeCalls int
+	publicationError error
+	cursors          []string
+	finalizeCalls    int
+}
+
+func (s *fakeTenantPushFanoutStore) AcknowledgeTenantPushJobPublication(context.Context, uuid.UUID, string) error {
+	return s.publicationError
 }
 
 func (s *fakeTenantPushFanoutStore) GetTenantPushRecipientBatch(_ context.Context, _ uuid.UUID, _, cursor string, _ int) ([]string, error) {
@@ -309,4 +314,16 @@ func (s *fakeTenantPushFanoutStore) FinalizeTenantJobDispatch(context.Context, u
 		return &pq.Error{Code: "57014"}
 	}
 	return nil
+}
+
+func TestFanoutTenantPushPropagatesPublicationAcknowledgementFailure(t *testing.T) {
+	failure := errors.New("publication write failed")
+	store := &fakeTenantPushFanoutStore{publicationError: failure}
+	err := FanoutTenantPush(t.Context(), store, 2, model.JobItem{ID: uuid.NewString()}, func(context.Context, model.SendTask) error {
+		t.Fatal("sent a task without acknowledging publication")
+		return nil
+	})
+	if !errors.Is(err, failure) || !errors.Is(err, ErrTenantPushPublicationAcknowledgement) {
+		t.Fatalf("fanout returned %v, want the acknowledgement failure", err)
+	}
 }

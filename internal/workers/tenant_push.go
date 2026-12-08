@@ -3,6 +3,7 @@ package workers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,7 +14,10 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
+var ErrTenantPushPublicationAcknowledgement = errors.New("tenant push publication acknowledgement failed")
+
 type tenantPushFanoutStore interface {
+	AcknowledgeTenantPushJobPublication(ctx context.Context, tenantID uuid.UUID, jobID string) error
 	GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error)
 	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
 }
@@ -21,6 +25,11 @@ type tenantPushFanoutStore interface {
 func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSize int, job model.JobItem, emit func(context.Context, model.SendTask) error) error {
 	if batchSize < 1 {
 		return errors.New("tenant push batch size must be positive")
+	}
+	if err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		return store.AcknowledgeTenantPushJobPublication(ctx, job.TenantID, job.ID)
+	}); err != nil {
+		return fmt.Errorf("%w: %w", ErrTenantPushPublicationAcknowledgement, err)
 	}
 	cursor := ""
 	for {

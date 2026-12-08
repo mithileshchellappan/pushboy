@@ -183,7 +183,7 @@ func TestMemoryPipelineSubmitWithIDAndAckIsIdempotent(t *testing.T) {
 		t.Fatalf("Ack error = %v", err)
 	}
 	// Nack after Ack must be a no-op.
-	if requeued, err := d.Nack(context.Background()); err != nil || requeued {
+	if requeued, err := d.Nack(context.Background(), nil); err != nil || requeued {
 		t.Fatalf("Nack after Ack = (%v, %v), want (false, nil)", requeued, err)
 	}
 	if len(deadLetters) != 0 {
@@ -212,7 +212,7 @@ func TestMemoryPipelineNackRetriesAndDeadLetters(t *testing.T) {
 		if d.ID() != "msg-1" || d.Attempt() != wantAttempt {
 			t.Fatalf("got (%q, %d), want (msg-1, %d)", d.ID(), d.Attempt(), wantAttempt)
 		}
-		requeued, err := d.Nack(context.Background())
+		requeued, err := d.Nack(context.Background(), nil)
 		if err != nil {
 			t.Fatalf("Nack attempt %d error = %v", wantAttempt, err)
 		}
@@ -221,7 +221,7 @@ func TestMemoryPipelineNackRetriesAndDeadLetters(t *testing.T) {
 			t.Fatalf("Nack attempt %d requeued = %v, want %v", wantAttempt, requeued, wantRequeued)
 		}
 		// Repeated Nack on same delivery must be idempotent.
-		if requeued2, err := d.Nack(context.Background()); err != nil || requeued2 {
+		if requeued2, err := d.Nack(context.Background(), nil); err != nil || requeued2 {
 			t.Fatalf("second Nack attempt %d = (%v, %v), want (false, nil)", wantAttempt, requeued2, err)
 		}
 	}
@@ -243,7 +243,7 @@ func TestMemoryPipelineNackOnClosedPipelineReturnsErrClosed(t *testing.T) {
 	if err := p.Close(context.Background()); err != nil {
 		t.Fatalf("Close error = %v", err)
 	}
-	if requeued, err := d.Nack(context.Background()); !errors.Is(err, ErrClosed) || requeued {
+	if requeued, err := d.Nack(context.Background(), nil); !errors.Is(err, ErrClosed) || requeued {
 		t.Fatalf("Nack after Close = (%v, %v), want (false, ErrClosed)", requeued, err)
 	}
 }
@@ -279,7 +279,7 @@ func TestMemoryPipelineSingleConsumerNackWithFullAndZeroBuffer(t *testing.T) {
 				}
 			}
 
-			requeued, err := d1.Nack(context.Background())
+			requeued, err := d1.Nack(context.Background(), nil)
 			if err != nil || !requeued {
 				t.Fatalf("Nack on %s = (%v, %v), want (true, nil)", tc.name, requeued, err)
 			}

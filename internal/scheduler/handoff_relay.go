@@ -24,6 +24,35 @@ const (
 	maxHandoffRetryBackoff      = 30 * time.Second
 )
 
+// PushJobHandoffStore coordinates fast-path publication with the relay.
+type PushJobHandoffStore interface {
+	ClaimPushJobHandoff(ctx context.Context, tenantID uuid.UUID, jobID, leaseOwner string, leaseTTL time.Duration) (uuid.UUID, error)
+	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
+	RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error)
+}
+
+// PublishPushJob attempts to publish a durably accepted job ahead of the relay.
+func PublishPushJob(ctx context.Context, store PushJobHandoffStore, queue pipeline.Pipeline[model.JobItem], job model.JobItem, timeout time.Duration) error {
+	submitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	owner := "fast-" + uuid.NewString()
+	id, err := store.ClaimPushJobHandoff(submitCtx, job.TenantID, job.ID, owner, defaultHandoffLeaseTTL)
+	if err != nil || id == uuid.Nil {
+		return err
+	}
+	err = queue.SubmitWithID(submitCtx, job.ID, job)
+	updateCtx, cancelUpdate := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancelUpdate()
+	if err == nil {
+		return store.MarkQueueHandoffPublished(updateCtx, id, owner)
+	}
+	if !errors.Is(err, pipeline.ErrClosed) && ctx.Err() == nil {
+		_, recordErr := store.RecordQueueHandoffFailure(updateCtx, id, owner, handoffRetryBackoff(0), err.Error())
+		return errors.Join(err, recordErr)
+	}
+	return err
+}
+
 type handoffRelayStore interface {
 	ClaimPendingQueueHandoffs(ctx context.Context, lane, stage, leaseOwner string, leaseTTL time.Duration, limit int) ([]storage.QueueHandoff, error)
 	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
@@ -108,9 +137,11 @@ func (r *HandoffRelay) RelayOnce(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	leaseDeadline := time.Now().Add(r.leaseTTL)
 	claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	owner := "relay-" + uuid.NewString()
 	handoffs, err := r.store.ClaimPendingQueueHandoffs(
-		claimCtx, storage.QueueLanePush, storage.QueueStageJob, r.leaseOwner, r.leaseTTL, r.batchLimit,
+		claimCtx, storage.QueueLanePush, storage.QueueStageJob, owner, r.leaseTTL, r.batchLimit,
 	)
 	cancel()
 	if err != nil {
@@ -124,7 +155,11 @@ func (r *HandoffRelay) RelayOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		r.relayOne(ctx, handoff)
+		timeout := min(2*time.Second, time.Until(leaseDeadline)-time.Second)
+		if timeout <= 0 {
+			break
+		}
+		r.relayOne(ctx, handoff, owner, timeout)
 	}
 
 	r.relayLiveActivityOnce(ctx)
@@ -152,11 +187,11 @@ func (r *HandoffRelay) relayLiveActivityOnce(ctx context.Context) {
 		}
 		pending, err := r.store.HasPendingPrivateLADispatch(ctx, handoff.TenantID, handoff.DedupeKey)
 		if err != nil {
-			r.recordFailure(ctx, handoff, err)
+			r.recordFailure(ctx, handoff, r.leaseOwner, err)
 			continue
 		}
 		if !pending {
-			r.markPublished(ctx, handoff.ID)
+			r.markPublished(ctx, handoff.ID, r.leaseOwner)
 			continue
 		}
 		if r.laJobPipeline == nil {
@@ -172,21 +207,26 @@ func (r *HandoffRelay) relayLiveActivityOnce(ctx context.Context) {
 			if errors.Is(err, pipeline.ErrClosed) || ctx.Err() != nil {
 				return
 			}
-			r.recordFailure(ctx, handoff, err)
+			r.recordFailure(ctx, handoff, r.leaseOwner, err)
 			continue
 		}
-		r.markPublished(ctx, handoff.ID)
+		r.markPublished(ctx, handoff.ID, r.leaseOwner)
 	}
 }
 
-func (r *HandoffRelay) relayOne(ctx context.Context, handoff storage.QueueHandoff) {
-	job, err := r.store.GetTenantPublishJobByID(ctx, handoff.TenantID, handoff.DedupeKey)
+func (r *HandoffRelay) relayOne(ctx context.Context, handoff storage.QueueHandoff, owner string, timeout time.Duration) {
+	workCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	job, err := r.store.GetTenantPublishJobByID(workCtx, handoff.TenantID, handoff.DedupeKey)
+	if ctx.Err() != nil {
+		return
+	}
 	if errors.Is(err, storage.Errors.NotFound) {
-		r.markPublished(ctx, handoff.ID)
+		r.markPublished(ctx, handoff.ID, owner)
 		return
 	}
 	if err != nil {
-		r.recordFailure(ctx, handoff, err)
+		r.recordFailure(ctx, handoff, owner, err)
 		return
 	}
 
@@ -195,7 +235,7 @@ func (r *HandoffRelay) relayOne(ctx context.Context, handoff storage.QueueHandof
 	switch job.Status {
 	case model.NotificationJobStatusQueued, model.NotificationJobStatusInProgress, model.NotificationJobStatusDispatched:
 	default:
-		r.markPublished(ctx, handoff.ID)
+		r.markPublished(ctx, handoff.ID, owner)
 		return
 	}
 
@@ -208,32 +248,34 @@ func (r *HandoffRelay) relayOne(ctx context.Context, handoff storage.QueueHandof
 		JobType:  model.JobTypePush,
 	}
 
-	submitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	err = r.jobPipeline.SubmitWithID(submitCtx, handoff.ID.String(), jobItem)
-	cancel()
+	if err := workCtx.Err(); err != nil {
+		r.recordFailure(ctx, handoff, owner, err)
+		return
+	}
+	err = r.jobPipeline.SubmitWithID(workCtx, job.ID, jobItem)
 	if err != nil {
 		if errors.Is(err, pipeline.ErrClosed) || ctx.Err() != nil {
 			return
 		}
-		r.recordFailure(ctx, handoff, err)
+		r.recordFailure(ctx, handoff, owner, err)
 		return
 	}
-	r.markPublished(ctx, handoff.ID)
+	r.markPublished(ctx, handoff.ID, owner)
 }
 
-func (r *HandoffRelay) markPublished(ctx context.Context, id uuid.UUID) {
+func (r *HandoffRelay) markPublished(ctx context.Context, id uuid.UUID, owner string) {
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := r.store.MarkQueueHandoffPublished(pubCtx, id, r.leaseOwner); err != nil {
+	if err := r.store.MarkQueueHandoffPublished(pubCtx, id, owner); err != nil {
 		log.Printf("Handoff relay mark published error (id=%s): %v", id, err)
 	}
 }
 
-func (r *HandoffRelay) recordFailure(ctx context.Context, handoff storage.QueueHandoff, cause error) {
+func (r *HandoffRelay) recordFailure(ctx context.Context, handoff storage.QueueHandoff, owner string, cause error) {
 	backoff := handoffRetryBackoff(handoff.AttemptCount)
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	status, err := r.store.RecordQueueHandoffFailure(failCtx, handoff.ID, r.leaseOwner, backoff, cause.Error())
+	status, err := r.store.RecordQueueHandoffFailure(failCtx, handoff.ID, owner, backoff, cause.Error())
 	if err != nil {
 		log.Printf("Handoff relay record failure error (id=%s): %v", handoff.ID, err)
 		return

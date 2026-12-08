@@ -107,7 +107,7 @@ func main() {
 
 	pushScheduler := scheduler.New(store, jobPipeline, 10)
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
-	scheduledJobs := pushScheduler.WrapJobPipeline(jobPipeline)
+	scheduledJobs := pushScheduler.JobPipeline()
 	httpServer := server.New(store, scheduledJobs, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 	if err := httpServer.EnableAdmin(cfg.AdminOrigin); err != nil {
 		_ = store.Close()
@@ -212,7 +212,7 @@ func main() {
 func newPushJobPipeline(shutdownCtx context.Context, size int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.MemoryPipeline[model.JobItem] {
 	return pipeline.NewMemoryPipelineWithOptions(size, pipeline.MemoryOptions[model.JobItem]{
 		OnDeadLetter: func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
-			if nackCtx.Err() != nil || shutdownCtx.Err() != nil {
+			if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublicationAcknowledgement) {
 				return
 			}
 			failCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)

@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/service"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
@@ -161,48 +162,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return srv.Shutdown(ctx)
 }
 
-func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) error {
-	enqueueCtx, cancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
-	defer cancel()
-
-	if err := s.jobPipeline.SubmitWithID(enqueueCtx, jobItem.ID, jobItem); err != nil {
-		if aborter, ok := s.store.(interface {
-			AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error)
-		}); ok {
-			abortCtx, abortCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
-			aborted, abortErr := aborter.AbortPendingQueueHandoff(abortCtx, storage.QueueLanePush, storage.QueueStageJob, jobItem.ID)
-			abortCancel()
-			if abortErr == nil && !aborted {
-				// HandoffRelay already leased or published this durably committed job.
-				return nil
-			}
-		}
-
-		statusCtx, statusCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
-		defer statusCancel()
-
-		updateErr := s.store.FailTenantJobDispatch(statusCtx, jobItem.TenantID, jobItem.ID)
-		cause := apiErrorCause(err)
-		if updateErr != nil {
-			cause += " mark_failed_cause=" + apiErrorCause(updateErr)
-		}
+func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) {
+	if err := scheduler.PublishPushJob(context.WithoutCancel(r.Context()), s.store, s.jobPipeline, jobItem, immediateEnqueueTimeout); err != nil {
 		jobID, valid := parseNonzeroUUID(jobItem.ID)
 		if !valid || jobID.String() != jobItem.ID {
 			jobID = uuid.Nil
 		}
-		logAPIError(r, "Enqueue notification job", cause, jobID)
-		return err
+		logAPIError(r, "Enqueue notification job", apiErrorCause(err), jobID)
 	}
-
-	if pub, ok := s.store.(interface {
-		MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
-	}); ok {
-		pubCtx, pubCancel := context.WithTimeout(context.Background(), immediateEnqueueTimeout)
-		_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, jobItem.ID)
-		pubCancel()
-	}
-
-	return nil
 }
 
 // Health check
@@ -321,14 +288,7 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if job.ScheduledAt == nil {
-		if err := s.enqueueImmediateJob(r, jobItem); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pipeline.ErrClosed) {
-				http.Error(w, "Job queue unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			http.Error(w, "Error queueing notification", http.StatusInternalServerError)
-			return
-		}
+		s.enqueueImmediateJob(r, jobItem)
 	}
 
 	s.respond(w, r, map[string]string{"status": "queued", "job_id": job.ID}, http.StatusAccepted)

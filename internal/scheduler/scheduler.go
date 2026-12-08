@@ -6,17 +6,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
 type schedulerStore interface {
-	FailTenantJobDispatch(context.Context, uuid.UUID, string) error
+	PushJobHandoffStore
 	GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error)
 	GetRecoverableTenantPushJobs(ctx context.Context, minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
 	ReconcileTenantPushJobs(ctx context.Context, claimTimeout, minSettleAge time.Duration, limit int) error
+	RepairDeadLetteredPushHandoffs(ctx context.Context, limit int) (bool, error)
 }
 
 const (
@@ -38,10 +38,16 @@ func ClaimTimeoutForOutcomeFlush(outcomeFlushSeconds int) time.Duration {
 }
 
 type pushJobProgress struct {
+	submission    *pushJobSubmission
 	queued        int
 	activeFanouts int
 	tasks         int
 	cooldownUntil time.Time
+}
+
+type pushJobSubmission struct {
+	done chan struct{}
+	err  error
 }
 
 type Scheduler struct {
@@ -62,15 +68,16 @@ func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], int
 	if interval < 1 {
 		interval = 1
 	}
-	return &Scheduler{
+	scheduler := &Scheduler{
 		store:         store,
-		jobPipeline:   jobPipeline,
 		interval:      interval,
 		claimTimeout:  minPushClaimTimeout,
 		submitTimeout: recoverySubmitTimeout,
 		stopChan:      make(chan struct{}),
 		tracked:       make(map[string]*pushJobProgress),
 	}
+	scheduler.jobPipeline = &trackedJobPipeline{scheduler: scheduler, next: jobPipeline}
+	return scheduler
 }
 
 func (s *Scheduler) SetClaimTimeout(timeout time.Duration) {
@@ -80,10 +87,9 @@ func (s *Scheduler) SetClaimTimeout(timeout time.Duration) {
 	s.claimTimeout = timeout
 }
 
-// WrapJobPipeline returns a pipeline wrapper that tracks externally submitted jobs
-// (such as immediate HTTP sends) from enqueue until master fanout takes over.
-func (s *Scheduler) WrapJobPipeline(next pipeline.Pipeline[model.JobItem]) pipeline.Pipeline[model.JobItem] {
-	return &trackedJobPipeline{scheduler: s, next: next}
+// JobPipeline tracks submissions from every normal-push producer.
+func (s *Scheduler) JobPipeline() pipeline.Pipeline[model.JobItem] {
+	return s.jobPipeline
 }
 
 type trackedJobPipeline struct {
@@ -95,13 +101,41 @@ func (p *trackedJobPipeline) Submit(ctx context.Context, item model.JobItem) err
 	return p.SubmitWithID(ctx, item.ID, item)
 }
 
-func (p *trackedJobPipeline) SubmitWithID(ctx context.Context, id string, item model.JobItem) error {
-	p.scheduler.markSubmitted(item.ID)
-	if err := p.next.SubmitWithID(ctx, id, item); err != nil {
-		p.scheduler.unmarkSubmitted(item.ID)
-		return err
+func (p *trackedJobPipeline) SubmitWithID(ctx context.Context, _ string, item model.JobItem) error {
+	s := p.scheduler
+	s.mu.Lock()
+	progress := s.tracked[item.ID]
+	if progress == nil {
+		progress = &pushJobProgress{}
+		s.tracked[item.ID] = progress
 	}
-	return nil
+	if current := progress.submission; current != nil {
+		s.mu.Unlock()
+		select {
+		case <-current.done:
+			return current.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	submission := &pushJobSubmission{done: make(chan struct{})}
+	progress.submission = submission
+	progress.queued++
+	progress.cooldownUntil = time.Time{}
+	s.mu.Unlock()
+
+	submission.err = p.next.SubmitWithID(ctx, item.ID, item)
+	s.mu.Lock()
+	if submission.err != nil && progress.submission == submission {
+		progress.submission = nil
+		progress.queued--
+		if progress.activeFanouts == 0 && progress.tasks == 0 {
+			delete(s.tracked, item.ID)
+		}
+	}
+	close(submission.done)
+	s.mu.Unlock()
+	return submission.err
 }
 
 func (p *trackedJobPipeline) Receive(ctx context.Context) (pipeline.Delivery[model.JobItem], error) {
@@ -150,6 +184,7 @@ func (s *Scheduler) TaskComplete(jobID string) {
 		p.tasks--
 	}
 	if p.queued == 0 && p.activeFanouts == 0 && p.tasks == 0 {
+		p.submission = nil
 		p.cooldownUntil = time.Now().Add(pushTrackedCooldown)
 	}
 }
@@ -165,34 +200,8 @@ func (s *Scheduler) FanoutComplete(jobID string) {
 		p.activeFanouts--
 	}
 	if p.queued == 0 && p.activeFanouts == 0 && p.tasks == 0 {
+		p.submission = nil
 		p.cooldownUntil = time.Now().Add(pushTrackedCooldown)
-	}
-}
-
-func (s *Scheduler) markSubmitted(jobID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.tracked[jobID]
-	if p == nil {
-		p = &pushJobProgress{}
-		s.tracked[jobID] = p
-	}
-	p.queued++
-	p.cooldownUntil = time.Time{}
-}
-
-func (s *Scheduler) unmarkSubmitted(jobID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.tracked[jobID]
-	if p == nil {
-		return
-	}
-	if p.queued > 0 {
-		p.queued--
-	}
-	if p.queued == 0 && p.activeFanouts == 0 && p.tasks == 0 {
-		delete(s.tracked, jobID)
 	}
 }
 
@@ -230,7 +239,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 		ticker := time.NewTicker(time.Duration(s.interval) * time.Second)
 		defer ticker.Stop()
 
+		var historicalHandoffsRepaired bool
 		if !s.stopping(ctx) {
+			historicalHandoffsRepaired = s.repairDeadLetteredPushHandoffs(ctx)
 			s.reconcileTenantPushJobs(ctx, 0)
 			s.recoverTenantPushJobs(ctx, 0)
 		}
@@ -242,6 +253,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 					return
 				}
 				s.processScheduledJobs(ctx)
+				if !historicalHandoffsRepaired {
+					historicalHandoffsRepaired = s.repairDeadLetteredPushHandoffs(ctx)
+				}
 				s.reconcileTenantPushJobs(ctx, pushRecoveryMinAge)
 				s.recoverTenantPushJobs(ctx, pushRecoveryMinAge)
 			case <-ctx.Done():
@@ -285,41 +299,26 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 				UserID:   job.UserID,
 			}
 
-			s.markSubmitted(job.ID)
-			if err := s.jobPipeline.SubmitWithID(ctx, job.ID, jobItem); err != nil {
-				s.unmarkSubmitted(job.ID)
-				submitFailed = true
+			if err := PublishPushJob(ctx, s.store, s.jobPipeline, jobItem, s.submitTimeout); err != nil {
 				if s.stopping(ctx) {
 					return
 				}
-				if aborter, ok := s.store.(interface {
-					AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error)
-				}); ok {
-					abortCtx, abortCancel := context.WithTimeout(context.Background(), 2*time.Second)
-					aborted, abortErr := aborter.AbortPendingQueueHandoff(abortCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
-					abortCancel()
-					if abortErr == nil && !aborted {
-						continue
-					}
-				}
-				statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				updateErr := s.store.FailTenantJobDispatch(statusCtx, job.TenantID, job.ID)
-				statusCancel()
-				if updateErr != nil {
-					log.Printf("Failed to mark job %s as FAILED after enqueue error: %v", jobItem.ID, updateErr)
-				}
-			} else if pub, ok := s.store.(interface {
-				MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
-			}); ok {
-				pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-				_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
-				pubCancel()
+				log.Printf("Scheduled push fast-path publication (job=%s): %v", job.ID, err)
+				submitFailed = true
 			}
 		}
 		if submitFailed || len(jobs) < storage.ScheduledJobsBatchLimit {
 			return
 		}
 	}
+}
+
+func (s *Scheduler) repairDeadLetteredPushHandoffs(ctx context.Context) bool {
+	done, err := s.store.RepairDeadLetteredPushHandoffs(ctx, pushRecoveryBatchLimit)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("Error repairing dead-lettered push handoffs: %v", err)
+	}
+	return done
 }
 
 func (s *Scheduler) reconcileTenantPushJobs(ctx context.Context, minSettleAge time.Duration) {
@@ -354,20 +353,11 @@ func (s *Scheduler) recoverTenantPushJobs(ctx context.Context, minAge time.Durat
 			TopicID:  job.TopicID,
 			UserID:   job.UserID,
 		}
-		s.markSubmitted(job.ID)
 		submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
-		err := s.jobPipeline.SubmitWithID(submitCtx, job.ID, jobItem)
+		err := s.jobPipeline.Submit(submitCtx, jobItem)
 		cancel()
 		if err != nil {
-			s.unmarkSubmitted(job.ID)
 			return
-		}
-		if pub, ok := s.store.(interface {
-			MarkQueueHandoffPublishedByDedupeKey(ctx context.Context, lane, stage, dedupeKey string) error
-		}); ok {
-			pubCtx, pubCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			_ = pub.MarkQueueHandoffPublishedByDedupeKey(pubCtx, storage.QueueLanePush, storage.QueueStageJob, job.ID)
-			pubCancel()
 		}
 	}
 }

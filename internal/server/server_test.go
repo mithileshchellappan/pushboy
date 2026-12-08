@@ -70,6 +70,14 @@ func (s *notificationRequestStore) CreateTenantTopicJob(_ context.Context, _ uui
 	return &s.job, nil
 }
 
+func (*notificationRequestStore) ClaimPushJobHandoff(context.Context, uuid.UUID, string, string, time.Duration) (uuid.UUID, error) {
+	return uuid.New(), nil
+}
+
+func (*notificationRequestStore) MarkQueueHandoffPublished(context.Context, uuid.UUID, string) error {
+	return nil
+}
+
 func TestNotificationRequestJSON(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	scheduled := `{"title":"Sale","scheduled_at":"` + future.Format(time.RFC3339) + `","badge":null,"data":{"scheduledAt":"app value","SCHEDULED_AT":"another value"}}`

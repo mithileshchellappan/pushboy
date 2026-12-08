@@ -73,7 +73,7 @@ func (m *MasterWorker[J, T]) Start(ctx context.Context) {
 			if ctx.Err() == nil && !errors.Is(err, pipeline.ErrClosed) {
 				nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
 				var nackErr error
-				requeued, nackErr = delivery.Nack(nackCtx)
+				requeued, nackErr = delivery.Nack(nackCtx, err)
 				if nackErr != nil && !errors.Is(nackErr, pipeline.ErrClosed) {
 					log.Printf("Master nack error (delivery=%s): %v", delivery.ID(), nackErr)
 				}

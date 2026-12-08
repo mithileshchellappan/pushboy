@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -33,8 +34,7 @@ type diagnosticStore struct {
 	issueErr     error
 	revokeErr    error
 	createdJobID string
-	failedJobID  string
-	markFailed   error
+	claimedJobID string
 }
 
 func (s *diagnosticStore) AuthenticateServerKey(context.Context, string) (storage.ServerKeyAccess, error) {
@@ -61,21 +61,19 @@ func (s *diagnosticStore) CreateTenantTopicJob(context.Context, uuid.UUID, strin
 	return &storage.PublishJob{ID: s.createdJobID}, nil
 }
 
-func (s *diagnosticStore) FailTenantJobDispatch(_ context.Context, _ uuid.UUID, id string) error {
-	s.failedJobID = id
-	return s.markFailed
+func (s *diagnosticStore) ClaimPushJobHandoff(_ context.Context, _ uuid.UUID, id, _ string, _ time.Duration) (uuid.UUID, error) {
+	s.claimedJobID = id
+	return uuid.New(), nil
 }
 
 type diagnosticJobPipeline struct {
 	pipeline.Pipeline[model.JobItem]
 	submitErr error
+	messageID string
 }
 
-func (p diagnosticJobPipeline) Submit(context.Context, model.JobItem) error {
-	return p.submitErr
-}
-
-func (p diagnosticJobPipeline) SubmitWithID(context.Context, string, model.JobItem) error {
+func (p *diagnosticJobPipeline) SubmitWithID(_ context.Context, id string, _ model.JobItem) error {
+	p.messageID = id
 	return p.submitErr
 }
 
@@ -136,8 +134,8 @@ func TestRequestDiagnostics(t *testing.T) {
 			bindingErr: fmt.Errorf("write rejected for token %s: %w", updateToken, dbErr), status: http.StatusInternalServerError,
 			operation: "Private Live Activity operation failed", route: "/v1/devices/{installationUUID}/live-activities/{activityID}/update-binding", cause: "postgres_sqlstate_25P04"},
 		{name: "enqueue failure", method: http.MethodPost, uri: "/v1/topics/topic/publish", body: `{"silent":true}`,
-			enqueueErr: fmt.Errorf("%s: %w", updateToken, pipeline.ErrClosed), status: http.StatusServiceUnavailable,
-			operation: "Enqueue notification job", route: "/v1/topics/{topicID}/publish", cause: "queue_closed mark_failed_cause=postgres_sqlstate_25P04"},
+			enqueueErr: fmt.Errorf("%s: %w", updateToken, pipeline.ErrClosed), status: http.StatusAccepted,
+			operation: "Enqueue notification job", route: "/v1/topics/{topicID}/publish", cause: "queue_closed"},
 		{name: "ordinary invalid key", method: http.MethodGet, uri: receiptPath,
 			auth: storage.ErrInvalidServerKey, status: http.StatusUnauthorized},
 		{name: "ordinary missing job", method: http.MethodGet, uri: receiptPath,
@@ -159,8 +157,9 @@ func TestRequestDiagnostics(t *testing.T) {
 			access.Reset()
 			store := &diagnosticStore{actor: actor, targetID: targetID, issuedBearer: targetID.String() + "." + issuedSecret,
 				authErr: tc.auth, receiptsErr: tc.receipts, bindingErr: tc.bindingErr, issueErr: tc.issue, revokeErr: tc.revoke,
-				createdJobID: jobID, markFailed: dbErr}
-			router := New(store, diagnosticJobPipeline{submitErr: tc.enqueueErr}, nil, nil).setupRouter()
+				createdJobID: jobID}
+			queue := &diagnosticJobPipeline{submitErr: tc.enqueueErr}
+			router := New(store, queue, nil, nil).setupRouter()
 			req := httptest.NewRequest(tc.method, tc.uri, strings.NewReader(tc.body))
 			req.Header.Set("Authorization", "Bearer "+actor.KeyID.String()+"."+authSecret)
 			for _, id := range tc.requestIDs {
@@ -186,8 +185,10 @@ func TestRequestDiagnostics(t *testing.T) {
 			case tc.cause != "":
 				jobField := ""
 				if tc.enqueueErr != nil {
-					if store.failedJobID != jobID {
-						t.Fatalf("marked job %q failed, want %q", store.failedJobID, jobID)
+					var accepted map[string]string
+					if err := json.Unmarshal(res.Body.Bytes(), &accepted); err != nil || accepted["job_id"] != jobID ||
+						store.claimedJobID != jobID || queue.messageID != jobID {
+						t.Fatalf("accepted body=%q claimed=%q message ID=%q, want %q", res.Body, store.claimedJobID, queue.messageID, jobID)
 					}
 					jobField = " job_id=" + jobID
 				}

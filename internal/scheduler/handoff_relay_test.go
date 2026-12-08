@@ -104,8 +104,8 @@ func TestHandoffRelayRecoversPendingAndSkipsTerminalJobs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Receive: %v", err)
 	}
-	if d.ID() != hQueued.String() || d.Get().ID != "job-queued" {
-		t.Fatalf("delivered (%q, %q), want (%q, job-queued)", d.ID(), d.Get().ID, hQueued.String())
+	if d.ID() != "job-queued" || d.Get().ID != "job-queued" {
+		t.Fatalf("delivered (%q, %q), want (job-queued, job-queued)", d.ID(), d.Get().ID)
 	}
 	laD, err := laPipe.Receive(context.Background())
 	if err != nil {
@@ -154,6 +154,20 @@ func TestHandoffRelayRecordsFailureWhenPublishFails(t *testing.T) {
 	}
 	if len(store.publishedIDs) != 0 {
 		t.Fatalf("publishedIDs = %v, want empty", store.publishedIDs)
+	}
+}
+
+func TestHandoffRelaySkipsExpiredPushBatchAndProcessesLiveActivity(t *testing.T) {
+	pushID, laID := uuid.New(), uuid.New()
+	store := &fakeHandoffStore{
+		handoffs:   []storage.QueueHandoff{{ID: pushID, DedupeKey: "push"}},
+		laHandoffs: []storage.QueueHandoff{{ID: laID, DedupeKey: "la"}},
+	}
+	relay := NewHandoffRelay(store, nil, nil)
+	relay.leaseTTL = time.Millisecond
+	relay.RelayOnce(t.Context())
+	if len(store.publishedIDs) != 1 || store.publishedIDs[0] != laID {
+		t.Fatalf("published handoffs = %v, want only LA handoff %s", store.publishedIDs, laID)
 	}
 }
 

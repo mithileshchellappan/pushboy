@@ -5,17 +5,17 @@ Pushboy persists accepted work, queue handoff instructions, recipient claims, an
 ## Transactional Queue Handoff (`queue_handoffs`)
 
 - **Atomic commit:** Accepted immediate tenant push jobs, scheduled-to-queued promotions (`GetScheduledJobs`), and private Live Activity dispatches insert a `PENDING` row into `queue_handoffs` in the **same PostgreSQL transaction** as the domain row.
-- **Stable identities:** Each handoff is keyed by `UNIQUE (lane, stage, dedupe_key)` (`push`/`live_activity` × `job`/`task`/`outcome` × job/dispatch ID) with a stable UUID `id`. Retrying publication converges on the same logical identity rather than creating duplicate logical jobs.
+- **Stable identities:** Each handoff is keyed by `UNIQUE (lane, stage, dedupe_key)` (`push`/`live_activity` × `job`/`task`/`outcome` × job/dispatch ID) with a stable row UUID `id`. Normal push uses the job ID as its queue message ID on every publication path. The current in-memory queue admits one copy of a push job per process while its fanout or recipient tasks are active. A later recovery can republish the same job.
 - **No secrets in queue payloads:** `queue_handoffs.payload` stores only identifiers (`jobId` / `dispatchId` and `tenantId`); provider credentials and raw device tokens are never copied into queue payloads.
-- **Fast-path + relay recovery:** When the API or scheduler publishes a job immediately via `SubmitWithID`, it marks the handoff `PUBLISHED`. If the process crashes or publication fails between commit and enqueue, `HandoffRelay` claims due `PENDING` rows with `FOR UPDATE SKIP LOCKED` and a bounded lease (`lease_expires_at`), publishes them with their stable handoff ID, and marks them `PUBLISHED`.
+- **Publication leases:** For normal push, the API, scheduler, and relay acquire a lease before publishing a pending handoff. The API returns the job ID once acceptance is durable, including when a queue publication attempt needs a retry. A master acknowledges a pending handoff before fanout so a lost publisher acknowledgement cannot cause a relay to fail work the master has already started.
 
 ## Stage Acknowledgements, Bounded Retries & Dead-Lettering
 
-- **Pipeline contract:** `pipeline.Delivery[T]` exposes `ID()`, `Attempt()`, `Ack(ctx)`, and `Nack(ctx) (requeued, err)`.
+- **Pipeline contract:** `pipeline.Delivery[T]` exposes `ID()`, `Attempt()`, `Ack(ctx)`, and `Nack(ctx, cause) (requeued, err)`.
   - `MasterWorker` and `SenderWorker` call `Ack` only after fanout/dispatch succeeds, and `Nack` on non-shutdown failures (keeping scheduler tracking reservations alive until final settlement).
   - `OutcomeWorker` calls `Ack` only after PostgreSQL commits the outcome batch, and `Nack`s items that exhaust local flush retries or are evicted from the retry buffer.
 - **Bounded retries & dead-lettering:**
-  - `HandoffRelay` retries failed publications with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). Once `attempt_count >= max_attempts`, the row transitions to `DEAD_LETTERED` with `dead_lettered_at` and a truncated `last_error`.
+  - Failed publications are retried with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). An exhausted normal push publication with unclaimed recipients records `DEAD_LETTERED` and moves the job to `FAILED` in the same transaction. Pending receipts become `SKIPPED` with `enqueue_failed`. In-flight claims can still record outcomes, and the job records its completion time once every receipt settles.
   - `MemoryPipeline` retries `Nack`ed deliveries on a non-blocking retry queue up to `MaxAttempts` before invoking `OnDeadLetter`.
 - **Retention:** `HandoffRelay` periodically prunes `PUBLISHED` rows older than 24 hours (`PrunePublishedQueueHandoffs`). `PENDING` and `DEAD_LETTERED` rows are never pruned automatically.
 

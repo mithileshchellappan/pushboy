@@ -134,7 +134,7 @@ func TestPostgresTenantUserDeletionRedactsPushJobsAndPreservesLateOutcome(t *tes
 	}
 	scheduledJob := createJob(&scheduledAt)
 	failedJob := createJob(nil)
-	if err := store.FailTenantJobDispatch(ctx, tenant, failedJob); err != nil {
+	if err := store.RecordTenantPushFanoutFailure(ctx, tenant, failedJob); err != nil {
 		t.Fatal(err)
 	}
 	jobID := createJob(nil)
@@ -393,14 +393,14 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, partialJob.ID, ids[0], partialClaim); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.FailTenantJobDispatch(ctx, otherTenant, partialJob.ID); err != nil {
+	if err := store.RecordTenantPushFanoutFailure(ctx, otherTenant, partialJob.ID); err != nil {
 		t.Fatal(err)
 	}
 	if stillQueued, err := store.GetTenantJob(ctx, tenant, partialJob.ID); err != nil ||
 		stillQueued.Status != model.NotificationJobStatusQueued {
 		t.Fatalf("foreign enqueue failure changed job: %+v, %v", stillQueued, err)
 	}
-	if err := store.FailTenantJobDispatch(ctx, tenant, partialJob.ID); err != nil {
+	if err := store.RecordTenantPushFanoutFailure(ctx, tenant, partialJob.ID); err != nil {
 		t.Fatal(err)
 	}
 	if failed, err := store.GetTenantJob(ctx, tenant, partialJob.ID); err != nil ||
@@ -828,7 +828,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	}
 	failure := make(chan error, 1)
 	go func() {
-		failure <- store.FailTenantJobDispatch(ctx, tenant, job.ID)
+		failure <- store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID)
 	}()
 	waitForBlock(firstClaimPID)
 	if err := blocker.Rollback(); err != nil {
@@ -876,6 +876,16 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	// 1. Immediate job left QUEUED after crash: skipped when minAge=30s, recovered on startup (minAge=0) or after aging, and excluded when tracked.
 	queuedJob, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Orphaned queued"}, nil)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10); err != nil || len(jobs) != 0 {
+		t.Fatalf("recovery bypassed the pending handoff: %+v, %v", jobs, err)
+	}
+	handoff, err := store.ClaimPushJobHandoff(ctx, tenant, queuedJob.ID, "fast", time.Minute)
+	if err != nil || handoff == uuid.Nil {
+		t.Fatalf("claim = (%v, %v)", handoff, err)
+	}
+	if err := store.MarkQueueHandoffPublished(ctx, handoff, "fast"); err != nil {
 		t.Fatal(err)
 	}
 	if jobs, err := store.GetRecoverableTenantPushJobs(ctx, 30*time.Second, 10); err != nil || len(jobs) != 0 {
@@ -978,7 +988,7 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		t.Fatalf("late outcome altered counters: %+v, %v", afterLateOutcome, err)
 	}
 
-	// 4. Scheduled job claimed by GetScheduledJobs (SCHEDULED -> QUEUED with queued_at) is recoverable.
+	// 4. A promoted job with no handoff, as on old deployments, remains recoverable.
 	past := time.Now().UTC().Add(-time.Minute)
 	schedJob, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Scheduled orphan"}, &past)
 	if err != nil {
@@ -987,6 +997,9 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	due, err := store.GetScheduledJobs(ctx)
 	if err != nil || len(due) != 1 || due[0].ID != schedJob.ID {
 		t.Fatalf("GetScheduledJobs = %+v, %v", due, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM queue_handoffs WHERE lane = 'push' AND stage = 'job' AND dedupe_key = $1`, schedJob.ID); err != nil {
+		t.Fatal(err)
 	}
 	recovered, err = store.GetRecoverableTenantPushJobs(ctx, 0, 10)
 	if err != nil || len(recovered) != 1 || recovered[0].ID != schedJob.ID {
