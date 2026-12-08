@@ -14,6 +14,21 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
+func TestOperatorAdminOrigin(t *testing.T) {
+	for _, origin := range []string{"https://admin.example.test", "https://admin.example.test:8443", "http://127.0.0.1:8080", "http://[::1]:8080", ""} {
+		srv := New(&storage.PostgresStore{}, nil, nil, nil)
+		if err := srv.EnableAdmin(origin); err != nil {
+			t.Errorf("valid origin %q: %v", origin, err)
+		}
+	}
+	for _, origin := range []string{"http://admin.example.test", "https://admin.example.test/", "https://admin.example.test:443", "https://admin.example.test:", "https://admin.example.test:0443", "https://admin.example.test:65536"} {
+		srv := New(&storage.PostgresStore{}, nil, nil, nil)
+		if err := srv.EnableAdmin(origin); err == nil {
+			t.Errorf("invalid origin %q was accepted", origin)
+		}
+	}
+}
+
 func TestOperatorAdminHTTP(t *testing.T) {
 	ctx := t.Context()
 	dsn := tenantUserSendTestDSN(t, ctx)
