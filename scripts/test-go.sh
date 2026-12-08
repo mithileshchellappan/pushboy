@@ -11,6 +11,7 @@ run_go_tests() {
   if ! jq -es '. as $events |
       all([
         ["storage", "TestPostgresLegacyPublishJob"],
+        ["storage", "TestPostgresAdminOperatorMigration"],
         ["storage", "TestPostgresLegacyUpgradeToLatest/empty"],
         ["storage", "TestPostgresLegacyUpgradeToLatest/populated"],
         ["storage", "TestPostgresResourceConsolidation/from-16"],

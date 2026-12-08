@@ -2,7 +2,7 @@
 
 This guide covers the tenant API and database upgrade for the development branch. For the pre-tenant release, use the [v0.1.0 setup guide](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md).
 
-All API operations except the liveness check require a tenant backend server key. Legacy token registration, subscriptions, and Live Activity job routes are unavailable on this release. Run Pushboy on a private network or behind an authenticated gateway. The deployment handles TLS termination and rate limiting.
+The public liveness check requires no credentials. Other `/v1` operations require a tenant backend server key. The optional [operator admin API](#operator-admin-api) has its own browser login and session cookie. Legacy token registration, subscriptions, and Live Activity job routes are unavailable on this release. Run Pushboy on a private network or behind an authenticated gateway. The deployment handles TLS termination and rate limiting.
 
 ## Requirements
 
@@ -295,7 +295,7 @@ pushboy bootstrap-operator alice "$OTHER_TENANT_ID" viewer
 
 Run these commands where `DATABASE_URL` targets the Pushboy database. For Compose, use `docker compose exec pushboy /app/pushboy` in place of `pushboy`. Save the generated login credential in the operator’s password manager. The command displays it only when it creates the operator. Repeating the grant applies the specified role for that tenant. Use `pushboy rotate-operator-credential alice` to generate a replacement and revoke the existing session. Use `pushboy revoke-operator-membership alice "$OTHER_TENANT_ID"` to remove access to that tenant. Membership changes apply on the next request.
 
-Set `ADMIN_ORIGIN=https://admin.example.com` to enable the API, then restart Pushboy. Serve the browser and `/admin/v1` on that origin. Terminate TLS at the reverse proxy, preserve the original `Host`, and keep the upstream listener private. An empty `ADMIN_ORIGIN` disables the admin routes. Loopback HTTP origins are accepted for local checks.
+Set `ADMIN_ORIGIN=https://admin.example.com` to enable the API. For Compose, set it in `.env` and run `docker compose up -d --no-deps pushboy` to apply the environment change. For a local process, restart Pushboy with the updated environment. Serve the browser and `/admin/v1` on that origin. Terminate TLS at the reverse proxy, preserve the original `Host`, and keep the upstream listener private. An empty `ADMIN_ORIGIN` disables the admin routes. Loopback HTTP origins are accepted for local checks.
 
 - `POST /admin/v1/login` accepts a JSON `name` and `credential`. It sets a Secure, HttpOnly, SameSite=Strict session cookie that expires in eight hours. Each operator can have one active session. Signing in again replaces it.
 - `GET /admin/v1/tenants` lists current memberships. Select a tenant by using its `id` in the URL for subsequent reads.

@@ -1021,14 +1021,25 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 }
 
 func TestPostgresTenantPushRecoveryMigrationDownUp(t *testing.T) {
-	m, _ := newTenantMigrationFixture(t)
-	if err := m.Up(); err != nil {
-		t.Fatalf("migrate up: %v", err)
+	m, db := newTenantMigrationFixture(t)
+	requireClaimedAt := func(want bool) {
+		t.Helper()
+		var exists bool
+		if err := db.QueryRowContext(t.Context(), `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = 'delivery_receipts' AND column_name = 'claimed_at')`).Scan(&exists); err != nil || exists != want {
+			t.Fatalf("delivery_receipts.claimed_at present = %t, want %t: %v", exists, want, err)
+		}
 	}
+	if err := m.Migrate(39); err != nil {
+		t.Fatalf("apply migration 39: %v", err)
+	}
+	requireClaimedAt(true)
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("migrate down 000039: %v", err)
+		t.Fatalf("roll back migration 39: %v", err)
 	}
-	if err := m.Up(); err != nil {
-		t.Fatalf("migrate re-up 000039: %v", err)
+	requireClaimedAt(false)
+	if err := m.Migrate(39); err != nil {
+		t.Fatalf("reapply migration 39: %v", err)
 	}
+	requireClaimedAt(true)
 }
