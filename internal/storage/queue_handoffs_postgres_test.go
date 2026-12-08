@@ -167,14 +167,24 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 }
 
 func TestPostgresQueueHandoffMigrationDownUp(t *testing.T) {
-	m, _ := newTenantMigrationFixture(t)
-	if err := m.Up(); err != nil {
-		t.Fatalf("migrate up: %v", err)
+	m, db := newTenantMigrationFixture(t)
+	requireHandoffTable := func(want bool) {
+		t.Helper()
+		var exists bool
+		if err := db.QueryRowContext(t.Context(), `SELECT to_regclass('queue_handoffs') IS NOT NULL`).Scan(&exists); err != nil || exists != want {
+			t.Fatalf("queue_handoffs present = %t, want %t: %v", exists, want, err)
+		}
 	}
+	if err := m.Migrate(40); err != nil {
+		t.Fatalf("apply migration 40: %v", err)
+	}
+	requireHandoffTable(true)
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("migrate down 000040: %v", err)
+		t.Fatalf("roll back migration 40: %v", err)
 	}
-	if err := m.Up(); err != nil {
-		t.Fatalf("migrate re-up 000040: %v", err)
+	requireHandoffTable(false)
+	if err := m.Migrate(40); err != nil {
+		t.Fatalf("reapply migration 40: %v", err)
 	}
+	requireHandoffTable(true)
 }

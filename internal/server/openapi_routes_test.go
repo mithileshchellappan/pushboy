@@ -38,8 +38,12 @@ func TestOpenAPIRoutesMatchRouter(t *testing.T) {
 		}
 	}
 
-	// Production uses PostgresStore, which enables the private Live Activity routes.
-	router := New(&storage.PostgresStore{}, nil, nil, nil).setupRouter()
+	// Use production storage capabilities and enable the optional admin routes.
+	srv := New(&storage.PostgresStore{}, nil, nil, nil)
+	if err := srv.EnableAdmin("https://admin.example.test"); err != nil {
+		t.Fatal(err)
+	}
+	router := srv.setupRouter()
 	mounted := make(map[string]bool)
 	err = chi.Walk(router, func(method, path string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		// Nested Chi group roots may be exposed both with and without a trailing slash.
