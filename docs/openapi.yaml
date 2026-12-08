@@ -554,7 +554,7 @@ paths:
               $ref: "#/components/schemas/SendNotificationRequest"
       responses:
         "202":
-          description: Job queued.
+          description: Job accepted and stored. Queue publication can continue after the response. Use the job ID to read its status and receipts.
           content:
             application/json:
               schema:
@@ -1250,7 +1250,7 @@ paths:
               $ref: "#/components/schemas/SendNotificationRequest"
       responses:
         "202":
-          description: Job accepted.
+          description: Job accepted and stored. Queue publication can continue after the response. Use the job ID to read its status and receipts.
           content:
             application/json:
               schema:

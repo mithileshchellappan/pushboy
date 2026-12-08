@@ -12,16 +12,18 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
-func TestPushJobPipelineRecordsFailureOnlyAfterRetries(t *testing.T) {
+func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
 		failures     int
 		shutdown     bool
+		ackFailure   bool
 		wantAttempts int
 		wantRecorded bool
 	}{
 		{name: "second attempt succeeds", failures: 1, wantAttempts: 2},
 		{name: "attempts exhausted", failures: 3, wantAttempts: 3, wantRecorded: true},
+		{name: "acknowledgement attempts exhausted", failures: 3, ackFailure: true, wantAttempts: 3},
 		{name: "shutdown during last attempt", failures: 3, shutdown: true, wantAttempts: 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -45,6 +47,9 @@ func TestPushJobPipelineRecordsFailureOnlyAfterRetries(t *testing.T) {
 				attempts++
 				if tt.shutdown && attempts == tt.wantAttempts {
 					beginShutdown()
+				}
+				if tt.ackFailure {
+					return workers.ErrTenantPushPublicationAcknowledgement
 				}
 				if attempts <= tt.failures {
 					return errors.New("injected push fanout failure")

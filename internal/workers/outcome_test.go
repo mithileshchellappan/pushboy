@@ -315,7 +315,7 @@ func (f fakeOutcomeDelivery[T]) Ack(context.Context) error {
 	return nil
 }
 
-func (f fakeOutcomeDelivery[T]) Nack(context.Context) (bool, error) {
+func (f fakeOutcomeDelivery[T]) Nack(context.Context, error) (bool, error) {
 	if f.nacked != nil {
 		*f.nacked++
 	}

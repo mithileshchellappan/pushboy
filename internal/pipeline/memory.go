@@ -13,6 +13,7 @@ type DeadLetter[T any] struct {
 	ID       string
 	Item     T
 	Attempts int
+	Cause    error
 }
 
 type MemoryOptions[T any] struct {
@@ -196,7 +197,7 @@ func (md *memoryDelivery[T]) Ack(ctx context.Context) error {
 	return nil
 }
 
-func (md *memoryDelivery[T]) Nack(ctx context.Context) (bool, error) {
+func (md *memoryDelivery[T]) Nack(ctx context.Context, cause error) (bool, error) {
 	if !md.settled.CompareAndSwap(false, true) {
 		return false, nil
 	}
@@ -205,6 +206,7 @@ func (md *memoryDelivery[T]) Nack(ctx context.Context) (bool, error) {
 			ID:       md.msg.id,
 			Item:     md.msg.item,
 			Attempts: md.msg.attempt,
+			Cause:    cause,
 		})
 		return false, nil
 	}

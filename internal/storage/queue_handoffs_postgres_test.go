@@ -18,20 +18,23 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 	store := &PostgresStore{db: db}
 
 	tenant := tenantPushJobTestTenant(t, store)
-	user, err := store.CreateTenantUser(ctx, tenant, nil, nil)
-	if err != nil {
-		t.Fatalf("CreateTenantUser: %v", err)
-	}
+	device := enrollPushRegistrationTestDevice(t, store, tenant)
 	payload := &model.NotificationPayload{Title: "Hello", Body: "World"}
 
 	// 1. Immediate job commits a PENDING queue_handoffs row in the same transaction.
-	immJob, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, nil)
+	immJob, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, nil)
 	if err != nil {
 		t.Fatalf("CreateTenantUserJob (immediate): %v", err)
 	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "handoff-project")
+	if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: device.ID.String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// 2. Scheduled job does NOT commit a handoff until GetScheduledJobs promotes it.
 	past := time.Now().UTC().Add(-time.Minute)
-	schedJob, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, &past)
+	schedJob, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, &past)
 	if err != nil {
 		t.Fatalf("CreateTenantUserJob (scheduled): %v", err)
 	}
@@ -144,26 +147,43 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("cross-tenant GetTenantPublishJobByID err = %v, want NotFound", err)
 	}
 
-	// 6. AbortPendingQueueHandoff returns true for unleased PENDING rows and false once leased.
-	abortableJob, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, nil)
+	fastJob, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, nil)
 	if err != nil {
-		t.Fatalf("CreateTenantUserJob (abortable): %v", err)
+		t.Fatal(err)
 	}
-	aborted, err := store.AbortPendingQueueHandoff(ctx, QueueLanePush, QueueStageJob, abortableJob.ID)
-	if err != nil || !aborted {
-		t.Fatalf("AbortPendingQueueHandoff (unleased) = (%v, %v), want (true, nil)", aborted, err)
+	if id, err := store.ClaimPushJobHandoff(ctx, uuid.New(), fastJob.ID, "foreign", time.Minute); err != nil || id != uuid.Nil {
+		t.Fatalf("foreign fast claim = (%v, %v)", id, err)
 	}
-	leasedJob, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, nil)
-	if err != nil {
-		t.Fatalf("CreateTenantUserJob (leased): %v", err)
+	id, err := store.ClaimPushJobHandoff(ctx, tenant, fastJob.ID, "fast", time.Minute)
+	if err != nil || id == uuid.Nil {
+		t.Fatalf("fast claim = (%v, %v)", id, err)
 	}
-	if _, err := store.ClaimPendingQueueHandoffs(ctx, QueueLanePush, QueueStageJob, "relay-1", 30*time.Second, 10); err != nil {
-		t.Fatalf("claim leasedJob: %v", err)
+	if jobs, err := store.ClaimPendingQueueHandoffs(ctx, QueueLanePush, QueueStageJob, "relay", time.Minute, 10); err != nil || len(jobs) != 0 {
+		t.Fatalf("relay claimed a fast-path lease: (%+v, %v)", jobs, err)
 	}
-	aborted, err = store.AbortPendingQueueHandoff(ctx, QueueLanePush, QueueStageJob, leasedJob.ID)
-	if err != nil || aborted {
-		t.Fatalf("AbortPendingQueueHandoff (leased) = (%v, %v), want (false, nil)", aborted, err)
+	if _, err := db.ExecContext(ctx, `UPDATE queue_handoffs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
 	}
+	if err := store.MarkQueueHandoffPublished(ctx, id, "fast"); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := store.RecordQueueHandoffFailure(ctx, id, "fast", 0, "expired"); err != nil || status != "" {
+		t.Fatalf("expired failure = (%q, %v)", status, err)
+	}
+	leases, err := store.ClaimPendingQueueHandoffs(ctx, QueueLanePush, QueueStageJob, "relay", time.Minute, 10)
+	if err != nil || len(leases) != 1 || leases[0].ID != id || leases[0].AttemptCount != 0 {
+		t.Fatalf("relay did not reclaim untouched handoff: (%+v, %v)", leases, err)
+	}
+	if status, err := store.RecordQueueHandoffFailure(ctx, id, "fast", 0, "stale"); err != nil || status != "" {
+		t.Fatalf("stale failure = (%q, %v)", status, err)
+	}
+	if err := store.MarkQueueHandoffPublished(ctx, id, "relay"); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := store.RecordQueueHandoffFailure(ctx, id, "relay", 0, "lost acknowledgement"); err != nil || status != "" {
+		t.Fatalf("failure after publication = (%q, %v)", status, err)
+	}
+
 }
 
 func TestPostgresQueueHandoffMigrationDownUp(t *testing.T) {
@@ -187,4 +207,158 @@ func TestPostgresQueueHandoffMigrationDownUp(t *testing.T) {
 		t.Fatalf("reapply migration 40: %v", err)
 	}
 	requireHandoffTable(true)
+}
+
+func TestPostgresPushHandoffExhaustionSettlesOnlyUnsentRecipients(t *testing.T) {
+	ctx := t.Context()
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
+	tenant := tenantPushJobTestTenant(t, store)
+	first := enrollPushRegistrationTestDevice(t, store, tenant)
+	second := enrollPushRegistrationTestDevice(t, store, tenant)
+	if _, err := db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`, tenant, second.ID, first.UID); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "handoff-exhaustion")
+	for _, device := range []TenantInstallation{first, second} {
+		if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+			OperationID: uuid.New(), ProviderConfigID: route, Token: device.ID.String(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func() string {
+		t.Helper()
+		job, err := store.CreateTenantUserJob(ctx, tenant, first.UID, &model.NotificationPayload{Title: "two recipients"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE queue_handoffs SET max_attempts = 1 WHERE dedupe_key = $1`, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		return job.ID
+	}
+
+	jobID := create()
+	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, jobID, "", 3)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("pending receipts = (%v, %v)", ids, err)
+	}
+	claim := uuid.New()
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, ids[0], claim); err != nil {
+		t.Fatal(err)
+	}
+	handoff, err := store.ClaimPushJobHandoff(ctx, tenant, jobID, "fast", time.Minute)
+	if err != nil || handoff == uuid.Nil {
+		t.Fatalf("claim = (%v, %v)", handoff, err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		CREATE FUNCTION reject_failed_job() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'injected failed-job write';
+		END $$;
+		CREATE TRIGGER reject_failed_job BEFORE UPDATE ON publish_jobs
+		FOR EACH ROW WHEN (NEW.status = 'FAILED') EXECUTE FUNCTION reject_failed_job();`); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := store.RecordQueueHandoffFailure(ctx, handoff, "fast", 0, "queue full"); err == nil || status != "" {
+		t.Fatalf("injected final failure = (%q, %v)", status, err)
+	}
+	var handoffStatus string
+	var attempts int
+	if err := db.QueryRowContext(ctx, `SELECT status, attempt_count FROM queue_handoffs WHERE id = $1`, handoff).Scan(&handoffStatus, &attempts); err != nil || handoffStatus != QueueHandoffPending || attempts != 0 {
+		t.Fatalf("aborted transaction changed handoff: (%q, %d, %v)", handoffStatus, attempts, err)
+	}
+	if ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, jobID, "", 3); err != nil || len(ids) != 1 {
+		t.Fatalf("aborted transaction changed pending receipts: (%v, %v)", ids, err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_failed_job ON publish_jobs`); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := store.RecordQueueHandoffFailure(ctx, handoff, "fast", 0, "queue full"); err != nil || status != QueueHandoffDeadLettered {
+		t.Fatalf("final failure = (%q, %v)", status, err)
+	}
+	got, err := store.GetTenantJob(ctx, tenant, jobID)
+	if err != nil || got.Status != model.NotificationJobStatusFailed || got.SkippedCount != 1 || got.CompletedAt != nil {
+		t.Fatalf("failed job with in-flight claim = (%+v, %v)", got, err)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, ids[1], uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
+		t.Fatalf("late claim of unsent receipt = %v", err)
+	}
+	outcome := model.DeliveryReceipt{TenantID: tenant, JobID: jobID, ID: ids[0], ClaimID: claim, Status: model.DeliveryStatusSuccess}
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{outcome, outcome}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetTenantJob(ctx, tenant, jobID)
+	if err != nil || got.Status != model.NotificationJobStatusFailed || got.SkippedCount != 1 || got.SuccessCount != 1 || got.CompletedAt == nil {
+		t.Fatalf("failed job with late outcome = (%+v, %v)", got, err)
+	}
+	receipts, err := store.ListTenantJobReceipts(ctx, tenant, jobID, "", 3)
+	if err != nil || len(receipts) != 2 {
+		t.Fatalf("settled receipts = (%v, %v)", receipts, err)
+	}
+	for _, receipt := range receipts {
+		if receipt.ID == ids[1] && (receipt.Status != model.DeliveryStatusSkipped || receipt.StatusReason != model.TenantPushReasonEnqueueFailed || receipt.DispatchedAt == nil) {
+			t.Fatalf("unsent receipt = %+v", receipt)
+		}
+	}
+
+	dispatchedID := create()
+	if err := store.FinalizeTenantJobDispatch(ctx, tenant, dispatchedID); err != nil {
+		t.Fatal(err)
+	}
+	handoff, err = store.ClaimPushJobHandoff(ctx, tenant, dispatchedID, "relay", time.Minute)
+	if err != nil || handoff == uuid.Nil {
+		t.Fatalf("claim accepted publication = (%v, %v)", handoff, err)
+	}
+	if status, err := store.RecordQueueHandoffFailure(ctx, handoff, "relay", 0, "ambiguous publication"); err != nil || status != QueueHandoffPublished {
+		t.Fatalf("failure after successful fanout = (%q, %v)", status, err)
+	}
+	recovered, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10)
+	if err != nil || len(recovered) != 1 || recovered[0].ID != dispatchedID || recovered[0].SkippedCount != 0 {
+		t.Fatalf("accepted publication recovery = (%+v, %v)", recovered, err)
+	}
+
+	consumedID := create()
+	handoff, err = store.ClaimPushJobHandoff(ctx, tenant, consumedID, "publisher", time.Minute)
+	if err != nil || handoff == uuid.Nil {
+		t.Fatalf("claim lost acknowledgement = (%v, %v)", handoff, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE queue_handoffs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, handoff); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := store.ClaimPushJobHandoff(ctx, tenant, consumedID, "relay", time.Minute)
+	if err != nil || retry != handoff {
+		t.Fatalf("competing final lease = (%v, %v), want %s", retry, err, handoff)
+	}
+	if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, consumedID); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := store.RecordQueueHandoffFailure(ctx, retry, "relay", 0, "queue full on competing publisher"); err != nil || status != "" {
+		t.Fatalf("competing failure after consumption = (%q, %v)", status, err)
+	}
+	if got, err := store.GetTenantJob(ctx, tenant, consumedID); err != nil || got.Status != model.NotificationJobStatusQueued || got.SkippedCount != 0 {
+		t.Fatalf("competing failure altered worker-owned job: (%+v, %v)", got, err)
+	}
+	if pending, err := store.GetTenantPushRecipientBatch(ctx, tenant, consumedID, "", 3); err != nil || len(pending) != 2 {
+		t.Fatalf("pending worker-owned recipients = (%v, %v)", pending, err)
+	}
+
+	legacyID := create()
+	if _, err := db.ExecContext(ctx, `UPDATE queue_handoffs SET status = 'DEAD_LETTERED', attempt_count = max_attempts,
+		dead_lettered_at = clock_timestamp() WHERE dedupe_key = $1`, legacyID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if done, err := store.RepairDeadLetteredPushHandoffs(ctx, 10); err != nil || !done {
+			t.Fatalf("repair historical handoff = (%v, %v)", done, err)
+		}
+	}
+	got, err = store.GetTenantJob(ctx, tenant, legacyID)
+	if err != nil || got.Status != model.NotificationJobStatusFailed || got.SkippedCount != 2 || got.CompletedAt == nil {
+		t.Fatalf("historical failed job = (%+v, %v)", got, err)
+	}
 }

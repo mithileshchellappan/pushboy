@@ -151,7 +151,8 @@ func (s *PostgresStore) MarkQueueHandoffPublished(ctx context.Context, id uuid.U
 			lease_expires_at = NULL,
 			last_error = NULL,
 			updated_at = clock_timestamp()
-		WHERE id = $1 AND status = 'PENDING' AND lease_owner = $2`,
+		WHERE id = $1 AND status = 'PENDING' AND lease_owner = $2
+			AND (lane <> 'push' OR lease_expires_at > clock_timestamp())`,
 		id, leaseOwner)
 	if err != nil {
 		return fmt.Errorf("mark queue handoff published: %w", err)
@@ -179,31 +180,40 @@ func (s *PostgresStore) MarkQueueHandoffPublishedByDedupeKey(ctx context.Context
 	return nil
 }
 
-// AbortPendingQueueHandoff atomically claims and closes an unleased PENDING handoff
-// when a fast-path publisher is about to fail the job. It returns aborted=false if a
-// relay has already leased or published the handoff, in which case the caller must
-// treat the durably committed job as accepted rather than failing it.
-func (s *PostgresStore) AbortPendingQueueHandoff(ctx context.Context, lane, stage, dedupeKey string) (bool, error) {
-	if lane == "" || stage == "" || dedupeKey == "" {
-		return false, ErrInvalidTenantResource
+// ClaimPushJobHandoff gives a fast-path publisher the same exclusive lease as the relay.
+func (s *PostgresStore) ClaimPushJobHandoff(ctx context.Context, tenantID uuid.UUID, jobID, leaseOwner string, leaseTTL time.Duration) (uuid.UUID, error) {
+	if tenantID == uuid.Nil || jobID == "" || strings.TrimSpace(leaseOwner) == "" || leaseTTL <= 0 {
+		return uuid.Nil, ErrInvalidTenantResource
 	}
-	result, err := s.db.ExecContext(ctx, `
+	var id uuid.UUID
+	err := s.db.QueryRowContext(ctx, `
 		UPDATE queue_handoffs
-		SET status = 'PUBLISHED',
-			published_at = clock_timestamp(),
-			last_error = 'aborted_before_publish',
+		SET lease_owner = $3, lease_expires_at = clock_timestamp() + make_interval(secs => $4),
 			updated_at = clock_timestamp()
-		WHERE lane = $1 AND stage = $2 AND dedupe_key = $3
-			AND status = 'PENDING' AND lease_owner IS NULL`,
-		lane, stage, dedupeKey)
-	if err != nil {
-		return false, fmt.Errorf("abort pending queue handoff: %w", err)
+		WHERE tenant_id = $1 AND lane = 'push' AND stage = 'job' AND dedupe_key = $2
+			AND status = 'PENDING' AND next_attempt_at <= statement_timestamp()
+			AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+		RETURNING id`, tenantID, jobID, leaseOwner, leaseTTL.Seconds()).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return uuid.Nil, nil
 	}
-	rows, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return uuid.Nil, fmt.Errorf("claim push job handoff: %w", err)
 	}
-	return rows > 0, nil
+	return id, nil
+}
+
+func (s *PostgresStore) AcknowledgeTenantPushJobPublication(ctx context.Context, tenantID uuid.UUID, jobID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE queue_handoffs
+		SET status = 'PUBLISHED', published_at = clock_timestamp(), lease_owner = NULL,
+			lease_expires_at = NULL, last_error = NULL, updated_at = clock_timestamp()
+		WHERE tenant_id = $1 AND lane = 'push' AND stage = 'job' AND dedupe_key = $2
+			AND status = 'PENDING'`, tenantID, jobID)
+	if err != nil {
+		return fmt.Errorf("acknowledge consumed push handoff: %w", err)
+	}
+	return nil
 }
 
 func (s *PostgresStore) HasPendingPrivateLADispatch(ctx context.Context, tenantID uuid.UUID, dispatchID string) (bool, error) {
@@ -239,8 +249,15 @@ func (s *PostgresStore) RecordQueueHandoffFailure(ctx context.Context, id uuid.U
 		errMsg = errMsg[:maxQueueHandoffErrorLen]
 	}
 
-	var status string
-	err := s.db.QueryRowContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+
+	var status, lane, stage, jobID string
+	var tenantID uuid.UUID
+	err = tx.QueryRowContext(ctx, `
 		UPDATE queue_handoffs
 		SET attempt_count = attempt_count + 1,
 			status = CASE WHEN attempt_count + 1 >= max_attempts THEN 'DEAD_LETTERED' ELSE 'PENDING' END,
@@ -251,15 +268,123 @@ func (s *PostgresStore) RecordQueueHandoffFailure(ctx context.Context, id uuid.U
 			last_error = NULLIF($4, ''),
 			updated_at = clock_timestamp()
 		WHERE id = $1 AND status = 'PENDING' AND lease_owner = $2
-		RETURNING status`,
-		id, leaseOwner, retryDelay.Seconds(), errMsg).Scan(&status)
+			AND (lane <> 'push' OR lease_expires_at > clock_timestamp())
+		RETURNING status, lane, stage, tenant_id, dedupe_key`,
+		id, leaseOwner, retryDelay.Seconds(), errMsg).Scan(&status, &lane, &stage, &tenantID, &jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("record queue handoff failure: %w", err)
 	}
+	if status == QueueHandoffDeadLettered && lane == QueueLanePush && stage == QueueStageJob {
+		published, err := settlePushJobHandoffFailure(ctx, tx, id, tenantID, jobID)
+		if err != nil {
+			return "", err
+		}
+		if published {
+			status = QueueHandoffPublished
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit queue handoff failure: %w", err)
+	}
 	return status, nil
+}
+
+func settlePushJobHandoffFailure(ctx context.Context, tx *sql.Tx, id, tenantID uuid.UUID, jobID string) (bool, error) {
+	// Recipient claims and outcome writes lock the parent before touching receipts.
+	var status string
+	err := tx.QueryRowContext(ctx, `
+		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2
+		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock push job for handoff failure: %w", err)
+	}
+	switch status {
+	case "QUEUED", "IN_PROGRESS":
+		skipped, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, false)
+		if err != nil {
+			return false, err
+		}
+		if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil || skipped > 0 {
+			return false, err
+		}
+	case "DISPATCHED", "COMPLETED":
+		// A completed fanout is durable evidence of an earlier successful submission.
+	default:
+		return false, nil
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE queue_handoffs
+		SET status = 'PUBLISHED', published_at = clock_timestamp(), dead_lettered_at = NULL,
+			updated_at = clock_timestamp()
+		WHERE id = $1`, id)
+	if err != nil {
+		return false, fmt.Errorf("reconcile published push handoff: %w", err)
+	}
+	return true, nil
+}
+
+func (s *PostgresStore) RepairDeadLetteredPushHandoffs(ctx context.Context, limit int) (bool, error) {
+	if limit < 1 {
+		return false, ErrInvalidTenantResource
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT q.id, q.tenant_id, q.dedupe_key
+		FROM queue_handoffs q
+		JOIN publish_jobs j ON j.tenant_id = q.tenant_id AND j.id = q.dedupe_key
+		WHERE q.lane = 'push' AND q.stage = 'job' AND q.status = 'DEAD_LETTERED'
+			AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+		ORDER BY q.dead_lettered_at, q.id LIMIT $1`, limit)
+	if err != nil {
+		return false, fmt.Errorf("list dead-lettered push handoffs: %w", err)
+	}
+	defer rows.Close()
+
+	var handoffs []QueueHandoff
+	for rows.Next() {
+		var h QueueHandoff
+		if err := rows.Scan(&h.ID, &h.TenantID, &h.DedupeKey); err != nil {
+			return false, err
+		}
+		handoffs = append(handoffs, h)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for _, h := range handoffs {
+		if err := s.repairDeadLetteredPushHandoff(ctx, h); err != nil {
+			return false, err
+		}
+	}
+	return len(handoffs) < limit, nil
+}
+
+func (s *PostgresStore) repairDeadLetteredPushHandoff(ctx context.Context, handoff QueueHandoff) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var id uuid.UUID
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM queue_handoffs WHERE id = $1 AND status = 'DEAD_LETTERED'
+		FOR UPDATE`, handoff.ID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock dead-lettered push handoff: %w", err)
+	}
+	if _, err := settlePushJobHandoffFailure(ctx, tx, id, handoff.TenantID, handoff.DedupeKey); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *PostgresStore) PrunePublishedQueueHandoffs(ctx context.Context, olderThan time.Duration, limit int) (int64, error) {

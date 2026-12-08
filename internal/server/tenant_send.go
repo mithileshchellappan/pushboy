@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
+	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
@@ -49,7 +50,7 @@ type tenantStore interface {
 	CreateTenantTopicJob(context.Context, uuid.UUID, string, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error)
 	GetTenantJob(context.Context, uuid.UUID, string) (*storage.PublishJob, error)
 	ListTenantJobReceipts(context.Context, uuid.UUID, string, string, int) ([]storage.TenantJobReceipt, error)
-	FailTenantJobDispatch(context.Context, uuid.UUID, string) error
+	scheduler.PushJobHandoffStore
 }
 
 func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *http.Request, uuid.UUID), additionalScopes ...string) http.HandlerFunc {

@@ -250,7 +250,7 @@ func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
 		t.Fatalf("shutdownWorkers took %v, expected bounded timeout + prompt cancel", elapsed)
 	}
 	if failedCount.Load() != 0 {
-		t.Fatalf("FailTenantJobDispatch calls = %d, want 0 so startup recovery can redeliver queued jobs", failedCount.Load())
+		t.Fatalf("RecordQueueHandoffFailure calls = %d, want 0 so startup recovery can redeliver queued jobs", failedCount.Load())
 	}
 }
 
@@ -273,7 +273,19 @@ func (b *blockedShutdownSchedulerStore) ReconcileTenantPushJobs(_ context.Contex
 	return nil
 }
 
-func (b *blockedShutdownSchedulerStore) FailTenantJobDispatch(_ context.Context, _ uuid.UUID, _ string) error {
-	b.onFail()
+func (b *blockedShutdownSchedulerStore) RepairDeadLetteredPushHandoffs(_ context.Context, _ int) (bool, error) {
+	return true, nil
+}
+
+func (b *blockedShutdownSchedulerStore) ClaimPushJobHandoff(context.Context, uuid.UUID, string, string, time.Duration) (uuid.UUID, error) {
+	return uuid.New(), nil
+}
+
+func (b *blockedShutdownSchedulerStore) MarkQueueHandoffPublished(context.Context, uuid.UUID, string) error {
 	return nil
+}
+
+func (b *blockedShutdownSchedulerStore) RecordQueueHandoffFailure(context.Context, uuid.UUID, string, time.Duration, string) (string, error) {
+	b.onFail()
+	return storage.QueueHandoffPending, nil
 }

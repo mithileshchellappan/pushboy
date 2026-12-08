@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -36,8 +37,11 @@ func TestProcessScheduledJobsEnqueuesReturnedJobs(t *testing.T) {
 	if !reflect.DeepEqual(jobPipeline.submitted, want) {
 		t.Fatalf("submitted jobs = %#v, want %#v", jobPipeline.submitted, want)
 	}
-	if len(store.statusUpdates) != 0 {
-		t.Fatalf("status updates = %#v, want none", store.statusUpdates)
+	if !reflect.DeepEqual(jobPipeline.ids, []string{"job-2"}) {
+		t.Fatalf("scheduled message IDs = %v", jobPipeline.ids)
+	}
+	if len(store.failedHandoffs) != 0 {
+		t.Fatalf("status updates = %#v, want none", store.failedHandoffs)
 	}
 }
 
@@ -51,12 +55,12 @@ func TestProcessScheduledJobsFetchErrorDoesNotEnqueue(t *testing.T) {
 	if len(jobPipeline.submitted) != 0 {
 		t.Fatalf("submitted jobs = %#v, want none", jobPipeline.submitted)
 	}
-	if len(store.statusUpdates) != 0 {
-		t.Fatalf("status updates = %#v, want none", store.statusUpdates)
+	if len(store.failedHandoffs) != 0 {
+		t.Fatalf("status updates = %#v, want none", store.failedHandoffs)
 	}
 }
 
-func TestProcessScheduledJobsMarksFailedWhenSubmitFails(t *testing.T) {
+func TestProcessScheduledJobsRecordsHandoffFailureWhenSubmitFails(t *testing.T) {
 	tid := uuid.New()
 	store := &fakeSchedulerStore{
 		jobs: []storage.PublishJob{{ID: "scoped", TenantID: tid}},
@@ -66,8 +70,8 @@ func TestProcessScheduledJobsMarksFailedWhenSubmitFails(t *testing.T) {
 
 	s.processScheduledJobs(context.Background())
 
-	if len(store.statusUpdates) != 1 || store.statusUpdates[0].tenant != tid || store.statusUpdates[0].jobID != "scoped" {
-		t.Fatalf("unexpected failed jobs %#v", store.statusUpdates)
+	if len(store.failedHandoffs) != 1 || len(store.claimedJobs) != 1 || store.claimedJobs[0] != "scoped" {
+		t.Fatalf("unexpected failed jobs %#v", store.failedHandoffs)
 	}
 }
 
@@ -75,7 +79,7 @@ func TestProcessScheduledJobsDrainsFullBurstBatches(t *testing.T) {
 	tid := uuid.New()
 	fullBatch := make([]storage.PublishJob, storage.ScheduledJobsBatchLimit)
 	for i := range fullBatch {
-		fullBatch[i] = storage.PublishJob{ID: "batch1", TenantID: tid}
+		fullBatch[i] = storage.PublishJob{ID: fmt.Sprintf("batch1-%d", i), TenantID: tid}
 	}
 	tailBatch := []storage.PublishJob{{ID: "batch2", TenantID: tid}}
 
@@ -192,8 +196,8 @@ func TestProcessScheduledJobsSkipsFailWhenStopping(t *testing.T) {
 	s := New(store, pipe, 10)
 	s.processScheduledJobs(ctx)
 
-	if len(store.statusUpdates) != 0 {
-		t.Fatalf("status updates = %#v, want none when stopping so crash recovery can pick it up", store.statusUpdates)
+	if len(store.failedHandoffs) != 0 {
+		t.Fatalf("status updates = %#v, want none when stopping so crash recovery can pick it up", store.failedHandoffs)
 	}
 }
 
@@ -267,8 +271,8 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 	failPipe := &fakeJobPipeline{submitErr: errors.New("queue full")}
 	s2 := New(store, failPipe, 10)
 	s2.recoverTenantPushJobs(context.Background(), 0)
-	if len(store.statusUpdates) != 0 {
-		t.Fatalf("status updates = %#v, want none when recovery submit fails", store.statusUpdates)
+	if len(store.failedHandoffs) != 0 {
+		t.Fatalf("status updates = %#v, want none when recovery submit fails", store.failedHandoffs)
 	}
 }
 
@@ -284,7 +288,7 @@ func TestClaimTimeoutForOutcomeFlush(t *testing.T) {
 	}
 }
 
-func TestWrapJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
+func TestJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
 	tid := uuid.New()
 	var seenExcluded [][]string
 	store := &fakeSchedulerStore{
@@ -300,7 +304,7 @@ func TestWrapJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
 	}
 	backing := pipeline.NewMemoryPipeline[model.JobItem](1)
 	s := New(store, backing, 10)
-	wrapped := s.WrapJobPipeline(backing)
+	wrapped := s.JobPipeline()
 
 	// Submit an immediate job that sits buffered waiting for a master worker.
 	if err := wrapped.Submit(context.Background(), model.JobItem{ID: "imm-1", TenantID: tid}); err != nil {
@@ -352,14 +356,8 @@ type fakeSchedulerStore struct {
 	onFetch         func() ([]storage.PublishJob, error)
 	onRecover       func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
 	onReconcile     func(claimTimeout, minSettleAge time.Duration, limit int) error
-	statusUpdates   []statusUpdate
-	updateStatusErr error
-}
-
-type statusUpdate struct {
-	tenant uuid.UUID
-	jobID  string
-	status model.NotificationJobStatus
+	claimedJobs     []string
+	failedHandoffs  []uuid.UUID
 }
 
 func (f *fakeSchedulerStore) GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error) {
@@ -383,13 +381,27 @@ func (f *fakeSchedulerStore) ReconcileTenantPushJobs(_ context.Context, claimTim
 	return nil
 }
 
-func (f *fakeSchedulerStore) FailTenantJobDispatch(_ context.Context, tenant uuid.UUID, id string) error {
-	f.statusUpdates = append(f.statusUpdates, statusUpdate{tenant: tenant, jobID: id, status: model.NotificationJobStatusFailed})
-	return f.updateStatusErr
+func (f *fakeSchedulerStore) RepairDeadLetteredPushHandoffs(_ context.Context, _ int) (bool, error) {
+	return true, nil
+}
+
+func (f *fakeSchedulerStore) ClaimPushJobHandoff(_ context.Context, _ uuid.UUID, id, _ string, _ time.Duration) (uuid.UUID, error) {
+	f.claimedJobs = append(f.claimedJobs, id)
+	return uuid.New(), nil
+}
+
+func (f *fakeSchedulerStore) MarkQueueHandoffPublished(context.Context, uuid.UUID, string) error {
+	return nil
+}
+
+func (f *fakeSchedulerStore) RecordQueueHandoffFailure(_ context.Context, id uuid.UUID, _ string, _ time.Duration, _ string) (string, error) {
+	f.failedHandoffs = append(f.failedHandoffs, id)
+	return storage.QueueHandoffPending, nil
 }
 
 type fakeJobPipeline struct {
 	submitted []model.JobItem
+	ids       []string
 	submitErr error
 	onSubmit  func()
 }
@@ -398,7 +410,7 @@ func (f *fakeJobPipeline) Submit(ctx context.Context, item model.JobItem) error 
 	return f.SubmitWithID(ctx, item.ID, item)
 }
 
-func (f *fakeJobPipeline) SubmitWithID(ctx context.Context, _ string, item model.JobItem) error {
+func (f *fakeJobPipeline) SubmitWithID(ctx context.Context, id string, item model.JobItem) error {
 	if f.onSubmit != nil {
 		f.onSubmit()
 	}
@@ -406,6 +418,7 @@ func (f *fakeJobPipeline) SubmitWithID(ctx context.Context, _ string, item model
 		return f.submitErr
 	}
 	f.submitted = append(f.submitted, item)
+	f.ids = append(f.ids, id)
 	return nil
 }
 
@@ -415,4 +428,45 @@ func (f *fakeJobPipeline) Receive(ctx context.Context) (pipeline.Delivery[model.
 
 func (f *fakeJobPipeline) Close(ctx context.Context) error {
 	return nil
+}
+
+func TestPushJobAdmissionDeduplicatesWhileFanoutAndTasksAreActive(t *testing.T) {
+	backing := pipeline.NewMemoryPipeline[model.JobItem](4)
+	s := New(&fakeSchedulerStore{}, backing, 10)
+	queue := s.JobPipeline()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New()}
+	submit := func() {
+		t.Helper()
+		if err := queue.SubmitWithID(ctx, "another-handoff-id", job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit()
+	submit()
+	if d, err := queue.Receive(ctx); err != nil || d.ID() != job.ID {
+		t.Fatalf("delivery = (%v, %v), want job ID %s", d, err, job.ID)
+	} else if err := d.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.FanoutStarted(job.ID)
+	submit()
+	s.TaskQueued(job.ID)
+	s.FanoutComplete(job.ID)
+	submit()
+	s.TaskComplete(job.ID)
+	if got := s.tracked[job.ID].queued; got != 0 {
+		t.Fatalf("duplicate admissions left queued count = %d", got)
+	}
+	submit()
+	if _, err := queue.Receive(ctx); err != nil {
+		t.Fatalf("settled job can be resubmitted for recovery: %v", err)
+	}
+	if err := queue.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := queue.Receive(ctx); !errors.Is(err, pipeline.ErrClosed) {
+		t.Fatalf("duplicate delivery = (%v, %v)", d, err)
+	}
 }
