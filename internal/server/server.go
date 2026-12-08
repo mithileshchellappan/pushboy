@@ -23,6 +23,8 @@ type Server struct {
 	channels    *service.TenantLAChannels
 	providers   *storage.TenantProviderStore
 	jobPipeline pipeline.Pipeline[model.JobItem]
+	adminOrigin string
+	adminHost   string
 
 	mu         sync.Mutex
 	httpServer *http.Server
@@ -141,6 +143,9 @@ func (s *Server) setupRouter() chi.Router {
 		})
 	})
 
+	if s.adminOrigin != "" {
+		s.mountAdmin(r, s.store.(adminStore))
+	}
 	return r
 }
 

@@ -26,6 +26,7 @@ run_go_tests() {
         ["server", "TestTenantTopicPublish"],
         ["server", "TestTenantTopicCRUD"],
         ["server", "TestTenantServerKeyManagement"],
+        ["server", "TestOperatorAdminHTTP"],
         ["server", "TestTenantLiveActivityChannelHTTP"],
         ["server", "TestTenantLiveActivityRegistrationHTTP"]
       ][]; . as [$package, $test] |

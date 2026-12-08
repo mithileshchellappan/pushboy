@@ -25,6 +25,7 @@ services:
         condition: service_healthy
     environment:
       SERVER_PORT: ":8080"
+      ADMIN_ORIGIN: "${ADMIN_ORIGIN:-}"
       DATABASE_URL: postgres://pushboy:pushboy@postgres:5432/pushboy?sslmode=disable
       DATABASE_MAX_OPEN_CONNS: "${DATABASE_MAX_OPEN_CONNS:-50}"
       PROVIDER_ENCRYPTION_ACTIVE_KEY_ID: "${PROVIDER_ENCRYPTION_ACTIVE_KEY_ID:-}"

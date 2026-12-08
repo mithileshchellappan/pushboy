@@ -127,8 +127,9 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `SERVER_PORT` | `:8080` | HTTP bind address. |
-| `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by `migrate`, `bootstrap`, and `backfill-registrations`. Set it explicitly for backfill. |
-| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server, `migrate`, and `bootstrap`. |
+| `ADMIN_ORIGIN` | empty | Enables the [operator admin API](docs/setup.md#operator-admin-api) at this exact HTTPS origin. |
+| `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by migration, bootstrap, operator, and backfill commands. Set it explicitly for backfill. |
+| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. |
 | `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
 | `WORKER_COUNT` | `10` | Push workers that fan out jobs into token batches. |

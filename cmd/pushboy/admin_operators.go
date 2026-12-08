@@ -1,0 +1,29 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/google/uuid"
+	"github.com/mithileshchellappan/pushboy/internal/storage"
+)
+
+func runAdminOperatorCommand(ctx context.Context, store *storage.PostgresStore, output io.Writer, args []string) error {
+	handoff := func(credential string) error {
+		_, err := fmt.Fprintf(output, "login_credential: %s\n", credential)
+		return err
+	}
+	if args[0] == "rotate-operator-credential" {
+		return store.RotateAdminLogin(ctx, args[1], handoff)
+	}
+	tenantID, err := uuid.Parse(args[2])
+	if err != nil || tenantID == uuid.Nil || tenantID.String() != args[2] {
+		return errors.New("tenant must be a nonzero lowercase hyphenated UUID")
+	}
+	if args[0] == "revoke-operator-membership" {
+		return store.RevokeAdminMembership(ctx, args[1], tenantID)
+	}
+	return store.BootstrapAdminOperator(ctx, args[1], tenantID, args[3], handoff)
+}

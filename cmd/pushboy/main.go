@@ -40,8 +40,14 @@ func main() {
 	upgrade := len(os.Args) == 2 && os.Args[1] == "migrate"
 	bootstrap := len(os.Args) == 3 && os.Args[1] == "bootstrap"
 	backfill := len(os.Args) == 4 && os.Args[1] == "backfill-registrations"
-	if len(os.Args) > 1 && !upgrade && !bootstrap && !backfill {
-		fmt.Fprintln(os.Stderr, "usage: pushboy [migrate | bootstrap <app-name> | backfill-registrations <tenant-uuid> <mapping.csv> | --version]")
+	adminCommand := len(os.Args) == 5 && os.Args[1] == "bootstrap-operator" ||
+		len(os.Args) == 4 && os.Args[1] == "revoke-operator-membership" ||
+		len(os.Args) == 3 && os.Args[1] == "rotate-operator-credential"
+	if len(os.Args) > 1 && !upgrade && !bootstrap && !backfill && !adminCommand {
+		fmt.Fprintln(os.Stderr, `usage: pushboy [migrate | bootstrap <app-name> | backfill-registrations <tenant-uuid> <mapping.csv> | --version]
+       pushboy bootstrap-operator <operator-name> <tenant-uuid> <admin|viewer>
+       pushboy revoke-operator-membership <operator-name> <tenant-uuid>
+       pushboy rotate-operator-credential <operator-name>`)
 		os.Exit(2)
 	}
 	if backfill {
@@ -56,7 +62,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if upgrade || bootstrap {
+	if upgrade || bootstrap || adminCommand {
 		defer func() {
 			if err := store.Close(); err != nil {
 				log.Print("error closing database")
@@ -66,6 +72,12 @@ func main() {
 			return
 		}
 		signal.Ignore(syscall.SIGPIPE)
+		if adminCommand {
+			if err := runAdminOperatorCommand(context.Background(), store, os.Stdout, os.Args[1:]); err != nil {
+				log.Fatalf("%s: %v", os.Args[1], err)
+			}
+			return
+		}
 		err = store.BootstrapTenant(context.Background(), os.Args[2], func(tenant storage.Tenant, key string) error {
 			_, err := fmt.Fprintf(os.Stdout, "tenant_id: %s\nserver_key: %s\n", tenant.ID, key)
 			return err
@@ -95,6 +107,12 @@ func main() {
 
 	pushScheduler := scheduler.New(store, jobPipeline, 10)
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
+	scheduledJobs := pushScheduler.WrapJobPipeline(jobPipeline)
+	httpServer := server.New(store, scheduledJobs, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
+	if err := httpServer.EnableAdmin(cfg.AdminOrigin); err != nil {
+		_ = store.Close()
+		log.Fatal(err)
+	}
 	pushScheduler.Start(workerCtx)
 
 	var masterWg sync.WaitGroup
@@ -150,9 +168,8 @@ func main() {
 	}(outcomeWorker)
 
 	laJobPipeline, laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
-	handoffRelay := scheduler.NewHandoffRelay(store, pushScheduler.WrapJobPipeline(jobPipeline), laJobPipeline)
+	handoffRelay := scheduler.NewHandoffRelay(store, scheduledJobs, laJobPipeline)
 	handoffRelay.Start(workerCtx)
-	httpServer := server.New(store, pushScheduler.WrapJobPipeline(jobPipeline), service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 
 	go func() {
 		if err := httpServer.Start(cfg.ServerPort); err != nil && !errors.Is(err, http.ErrServerClosed) {

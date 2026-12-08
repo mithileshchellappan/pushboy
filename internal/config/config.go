@@ -6,7 +6,8 @@ import (
 )
 
 type Config struct {
-	ServerPort string
+	ServerPort  string
+	AdminOrigin string
 
 	// Worker pool configuration
 	WorkerCount   int // Number of master (fanout) goroutines
@@ -62,6 +63,7 @@ func Load() *Config {
 
 	return &Config{
 		ServerPort:           getEnv("SERVER_PORT", ":8080"),
+		AdminOrigin:          getEnv("ADMIN_ORIGIN", ""),
 		WorkerCount:          getPositiveIntEnv("WORKER_COUNT", 10),
 		SenderCount:          getPositiveIntEnv("SENDER_COUNT", 2000),
 		JobQueueSize:         getNonNegativeIntEnv("JOB_QUEUE_SIZE", 1000),

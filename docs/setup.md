@@ -160,7 +160,7 @@ Migration 33 supports tenant topic jobs. Before the first such job is accepted, 
 
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 40. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 41. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 
@@ -283,6 +283,26 @@ docker compose exec pushboy /app/pushboy bootstrap "Example App"
 ```
 
 Bootstrap stores the tenant and its first server key. Save the printed key in your backend's secret manager. For the examples below, set `PUSHBOY_SERVER_KEY` in your shell to the printed key.
+
+## Operator admin API
+
+Run `pushboy migrate`, then grant a named operator access to an existing tenant:
+
+```bash
+pushboy bootstrap-operator alice "$TENANT_ID" admin
+pushboy bootstrap-operator alice "$OTHER_TENANT_ID" viewer
+```
+
+Run these commands where `DATABASE_URL` targets the Pushboy database. For Compose, use `docker compose exec pushboy /app/pushboy` in place of `pushboy`. Save the generated login credential in the operator’s password manager. The command displays it only when it creates the operator. Repeating the grant applies the specified role for that tenant. Use `pushboy rotate-operator-credential alice` to generate a replacement and revoke the existing session. Use `pushboy revoke-operator-membership alice "$OTHER_TENANT_ID"` to remove access to that tenant. Membership changes apply on the next request.
+
+Set `ADMIN_ORIGIN=https://admin.example.com` to enable the API, then restart Pushboy. Serve the browser and `/admin/v1` on that origin. Terminate TLS at the reverse proxy, preserve the original `Host`, and keep the upstream listener private. An empty `ADMIN_ORIGIN` disables the admin routes. Loopback HTTP origins are accepted for local checks.
+
+- `POST /admin/v1/login` accepts a JSON `name` and `credential`. It sets a Secure, HttpOnly, SameSite=Strict session cookie that expires in eight hours. Each operator can have one active session. Signing in again replaces it.
+- `GET /admin/v1/tenants` lists current memberships. Select a tenant by using its `id` in the URL for subsequent reads.
+- `GET /admin/v1/tenants/{tenantID}/providers` shows provider readiness for both roles. `GET /admin/v1/tenants/{tenantID}/keys` shows server key metadata for admins. Both responses omit credentials.
+- `POST /admin/v1/logout` revokes the current session and clears its cookie. Both POST endpoints require the configured same-origin `Origin` header.
+
+Migration 41 can roll back to 40 while the operator tables are empty. If operators exist, PostgreSQL refuses the downgrade with SQLSTATE `55000`. A refused downgrade can leave a dirty version 40 marker with schema 41 intact. Keep Pushboy stopped, verify that both operator tables and their records remain present, and restore the migration marker to clean 41 with the matching release before restarting.
 
 ## Tenant server keys
 

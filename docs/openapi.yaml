@@ -16,6 +16,8 @@ servers:
   - url: http://localhost:8080
     description: Local development
 tags:
+  - name: OperatorAdmin
+    description: Optional same-origin browser API for local Pushboy operators.
   - name: Health
   - name: ServerKeys
   - name: Users
@@ -1727,12 +1729,156 @@ paths:
         "503":
           $ref: "#/components/responses/TextError"
 
+  /admin/v1/login:
+    post:
+      tags: [OperatorAdmin]
+      operationId: operatorLogin
+      summary: Start an operator session
+      description: Requires an Origin header that exactly matches the configured admin origin. Starting a new session replaces any previous session for this operator.
+      parameters:
+        - $ref: "#/components/parameters/AdminOrigin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, credential]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 160}
+                credential: {type: string, format: password, writeOnly: true}
+      responses:
+        "204":
+          description: The operator is signed in for up to eight hours.
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+              description: Secure, HttpOnly, SameSite=Strict session cookie.
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "415": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+
+  /admin/v1/logout:
+    post:
+      tags: [OperatorAdmin]
+      operationId: operatorLogout
+      summary: End the current operator session
+      description: Requires a matching Origin. Clears and revokes the presented session. Also succeeds when the session is already absent or invalid.
+      parameters:
+        - $ref: "#/components/parameters/AdminOrigin"
+      responses:
+        "204":
+          description: The session cookie was cleared.
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+              description: Deletes the operator session cookie.
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+
+  /admin/v1/tenants:
+    get:
+      tags: [OperatorAdmin]
+      operationId: listOperatorTenants
+      summary: List the active tenants the operator can select
+      security: [{OperatorSession: []}]
+      responses:
+        "200":
+          description: Current memberships in active tenants.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [id, name, role]
+                  properties:
+                    id: {$ref: "#/components/schemas/NonzeroUUID"}
+                    name: {type: string}
+                    role: {type: string, enum: [admin, viewer]}
+        "401": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+
+  /admin/v1/tenants/{tenantID}/providers:
+    get:
+      tags: [OperatorAdmin]
+      operationId: listOperatorTenantProviders
+      summary: List provider readiness for an operator tenant
+      description: Both admin and viewer memberships grant access. Provider credentials are omitted.
+      security: [{OperatorSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminTenantID"
+      responses:
+        "200":
+          description: Current provider readiness for the selected tenant.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/ProviderRoute"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+
+  /admin/v1/tenants/{tenantID}/keys:
+    get:
+      tags: [OperatorAdmin]
+      operationId: listOperatorTenantServerKeys
+      summary: List server key metadata for an operator tenant
+      description: Requires an admin membership. Key secrets and secret digests are omitted.
+      security: [{OperatorSession: []}]
+      parameters:
+        - $ref: "#/components/parameters/AdminTenantID"
+      responses:
+        "200":
+          description: Server key metadata, including revoked and expired keys, for the selected tenant.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [id, scopes, createdAt]
+                  properties:
+                    id: {$ref: "#/components/schemas/NonzeroUUID"}
+                    scopes:
+                      type: array
+                      items: {type: string}
+                    createdAt: {type: string, format: date-time}
+                    expiresAt: {type: string, format: date-time}
+                    revokedAt: {type: string, format: date-time}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "404": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+
 components:
   securitySchemes:
     TenantKey:
       type: http
       scheme: bearer
+    OperatorSession:
+      type: apiKey
+      in: cookie
+      name: __Host-pushboy-admin
   parameters:
+    AdminOrigin:
+      name: Origin
+      in: header
+      required: true
+      schema: {type: string, format: uri}
+    AdminTenantID:
+      name: tenantID
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/NonzeroUUID"}
     InstallationUUID:
       name: installationUUID
       in: path
