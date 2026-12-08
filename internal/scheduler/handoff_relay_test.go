@@ -17,6 +17,7 @@ type fakeHandoffStore struct {
 	laHandoffs   []storage.QueueHandoff
 	jobs         map[string]*storage.PublishJob
 	laPending    map[string]bool
+	laLookup     func(context.Context) (bool, error)
 	publishedIDs []uuid.UUID
 	failedIDs    []uuid.UUID
 	failStatus   string
@@ -57,7 +58,10 @@ func (f *fakeHandoffStore) GetTenantPublishJobByID(_ context.Context, _ uuid.UUI
 	return job, nil
 }
 
-func (f *fakeHandoffStore) HasPendingPrivateLADispatch(_ context.Context, _ uuid.UUID, dispatchID string) (bool, error) {
+func (f *fakeHandoffStore) HasPendingPrivateLADispatch(ctx context.Context, _ uuid.UUID, dispatchID string) (bool, error) {
+	if f.laLookup != nil {
+		return f.laLookup(ctx)
+	}
 	return f.laPending[dispatchID], nil
 }
 
@@ -98,7 +102,8 @@ func TestHandoffRelayRecoversPendingAndSkipsTerminalJobs(t *testing.T) {
 	store.laPending = map[string]bool{"la-pending": true, "la-done": false}
 	relay := NewHandoffRelay(store, pipe, laPipe)
 
-	relay.RelayOnce(context.Background())
+	relay.relayPushOnce(context.Background())
+	relay.relayLiveActivityOnce(context.Background())
 
 	d, err := pipe.Receive(context.Background())
 	if err != nil {
@@ -147,7 +152,7 @@ func TestHandoffRelayRecordsFailureWhenPublishFails(t *testing.T) {
 
 	pipe := &fakeJobPipeline{submitErr: errors.New("queue down")}
 	relay := NewHandoffRelay(store, pipe, nil)
-	relay.RelayOnce(context.Background())
+	relay.relayPushOnce(context.Background())
 
 	if len(store.failedIDs) != 1 || store.failedIDs[0] != hID {
 		t.Fatalf("failedIDs = %v, want [%s]", store.failedIDs, hID)
@@ -157,18 +162,123 @@ func TestHandoffRelayRecordsFailureWhenPublishFails(t *testing.T) {
 	}
 }
 
-func TestHandoffRelaySkipsExpiredPushBatchAndProcessesLiveActivity(t *testing.T) {
-	pushID, laID := uuid.New(), uuid.New()
+func TestHandoffRelayDefersPushWithoutFullAttemptAndUpdateBudget(t *testing.T) {
+	id := uuid.New()
 	store := &fakeHandoffStore{
-		handoffs:   []storage.QueueHandoff{{ID: pushID, DedupeKey: "push"}},
-		laHandoffs: []storage.QueueHandoff{{ID: laID, DedupeKey: "la"}},
+		handoffs: []storage.QueueHandoff{{ID: id, DedupeKey: "push"}},
 	}
 	relay := NewHandoffRelay(store, nil, nil)
-	relay.leaseTTL = time.Millisecond
-	relay.RelayOnce(t.Context())
-	if len(store.publishedIDs) != 1 || store.publishedIDs[0] != laID {
-		t.Fatalf("published handoffs = %v, want only LA handoff %s", store.publishedIDs, laID)
+	relay.leaseTTL = handoffAttemptTimeout + handoffUpdateTimeout - time.Millisecond
+	relay.relayPushOnce(t.Context())
+	if len(store.publishedIDs) != 0 || len(store.failedIDs) != 0 {
+		t.Fatalf("short lease produced published=%v failed=%v", store.publishedIDs, store.failedIDs)
 	}
+}
+
+func TestHandoffRelayKeepsPollingPushWhileLiveActivityQueueIsBlocked(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	pushID, laID, tenantID := uuid.New(), uuid.New(), uuid.New()
+	pushAvailable := make(chan struct{})
+	store := &gatedPushHandoffStore{
+		pushAvailable: pushAvailable,
+		fakeHandoffStore: fakeHandoffStore{
+			handoffs:   []storage.QueueHandoff{{ID: pushID, TenantID: tenantID, DedupeKey: "push"}},
+			jobs:       map[string]*storage.PublishJob{"push": {ID: "push", TenantID: tenantID, Status: model.NotificationJobStatusQueued}},
+			laHandoffs: []storage.QueueHandoff{{ID: laID, TenantID: tenantID, DedupeKey: "la"}},
+			laPending:  map[string]bool{"la": true},
+		},
+	}
+	push := pipeline.NewMemoryPipeline[model.JobItem](1)
+	la := &blockedLAJobPipeline{
+		Pipeline: pipeline.NewMemoryPipeline[model.LAJobItem](0),
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
+	relay := NewHandoffRelay(store, push, la)
+	relay.pollInterval = 5 * time.Millisecond
+	relay.Start(ctx)
+	defer relay.Stop()
+
+	select {
+	case <-la.started:
+	case <-ctx.Done():
+		t.Fatal("relay never attempted the Live Activity publication")
+	}
+	close(pushAvailable)
+	delivery, err := push.Receive(ctx)
+	if err != nil || delivery.ID() != "push" {
+		t.Fatalf("push delivery while Live Activity was blocked = (%v, %v)", delivery, err)
+	}
+	select {
+	case <-la.canceled:
+		t.Fatal("Live Activity publication already stopped")
+	default:
+	}
+	relay.Stop()
+	select {
+	case <-la.canceled:
+	default:
+		t.Fatal("relay Stop returned before canceling the Live Activity lane")
+	}
+	if len(store.publishedIDs) != 1 || store.publishedIDs[0] != pushID || len(store.failedIDs) != 0 {
+		t.Fatalf("published=%v failed=%v, want only push published", store.publishedIDs, store.failedIDs)
+	}
+}
+
+func TestHandoffRelayStopDoesNotRecordCanceledLiveActivityLookup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	store := &fakeHandoffStore{
+		laHandoffs: []storage.QueueHandoff{{ID: uuid.New(), DedupeKey: "la"}},
+		laLookup: func(ctx context.Context) (bool, error) {
+			close(started)
+			<-ctx.Done()
+			return false, ctx.Err()
+		},
+	}
+	relay := NewHandoffRelay(store, nil, nil)
+	relay.Start(ctx)
+	defer relay.Stop()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("relay never started the Live Activity lookup")
+	}
+	relay.Stop()
+	if len(store.failedIDs) != 0 {
+		t.Fatalf("canceled lookup recorded failure for %v", store.failedIDs)
+	}
+}
+
+type gatedPushHandoffStore struct {
+	fakeHandoffStore
+	pushAvailable <-chan struct{}
+}
+
+func (s *gatedPushHandoffStore) ClaimPendingQueueHandoffs(ctx context.Context, lane, stage, owner string, leaseTTL time.Duration, limit int) ([]storage.QueueHandoff, error) {
+	if lane == storage.QueueLanePush {
+		select {
+		case <-s.pushAvailable:
+		default:
+			return nil, nil
+		}
+	}
+	return s.fakeHandoffStore.ClaimPendingQueueHandoffs(ctx, lane, stage, owner, leaseTTL, limit)
+}
+
+type blockedLAJobPipeline struct {
+	pipeline.Pipeline[model.LAJobItem]
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (p *blockedLAJobPipeline) SubmitWithID(ctx context.Context, id string, item model.LAJobItem) error {
+	close(p.started)
+	err := p.Pipeline.SubmitWithID(ctx, id, item)
+	close(p.canceled)
+	return err
 }
 
 func TestTrackedLAJobPipelinePreventsDuplicateRelayAndPollerEnqueue(t *testing.T) {

@@ -15,7 +15,8 @@ Pushboy persists accepted work, queue handoff instructions, recipient claims, an
   - `MasterWorker` and `SenderWorker` call `Ack` only after fanout/dispatch succeeds, and `Nack` on non-shutdown failures (keeping scheduler tracking reservations alive until final settlement).
   - `OutcomeWorker` calls `Ack` only after PostgreSQL commits the outcome batch, and `Nack`s items that exhaust local flush retries or are evicted from the retry buffer.
 - **Bounded retries & dead-lettering:**
-  - Failed publications are retried with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). An exhausted normal push publication with unclaimed recipients records `DEAD_LETTERED` and moves the job to `FAILED` in the same transaction. Pending receipts become `SKIPPED` with `enqueue_failed`. In-flight claims can still record outcomes, and the job records its completion time once every receipt settles.
+  - Failed publications are retried with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). If a `QUEUED` or `IN_PROGRESS` normal push job exhausts publication retries with unclaimed recipients, the same transaction records `DEAD_LETTERED`, moves the job to `FAILED`, and marks pending receipts `SKIPPED` with `enqueue_failed`. In-flight claims can still record outcomes, and the job records its completion time once every receipt settles.
+  - A `DISPATCHED` normal push job has finished fanout and may still have `PENDING` receipts. If its publication retries exhaust, the relay reconciles the handoff as `PUBLISHED`, preserving those receipts for normal dispatch or recovery.
   - `MemoryPipeline` retries `Nack`ed deliveries on a non-blocking retry queue up to `MaxAttempts` before invoking `OnDeadLetter`.
 - **Retention:** `HandoffRelay` periodically prunes `PUBLISHED` rows older than 24 hours (`PrunePublishedQueueHandoffs`). `PENDING` and `DEAD_LETTERED` rows are never pruned automatically.
 
