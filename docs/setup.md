@@ -180,7 +180,7 @@ Set `PUSHBOY_TENANT_ID` to the verified tenant UUID printed by bootstrap.
 
 Each newly mapped registration gets its own legacy installation. Several registrations owned by one account can therefore produce several installations. The command assigns the listed registrations to the specified tenant and preserves their stored validity and expiry. It leaves unrelated registrations and historical jobs, activities, receipts, and consent records in place. A rejected file rolls back as a unit. The command reports `mapped` and `already_mapped`. Replaying the same file preserves the original bindings, including after a handoff. A row deleted since the first run, or scoped without verifiable mapping history, causes the file to fail. Keep the approved files and counts in restricted storage for reconciliation. Correct the reported CSV line on validation failures. For an endpoint conflict, check for duplicates both within the file and against registrations on the same provider route. Compare APNs tokens in lowercase and check the token role for Live Activities.
 
-APNs push-to-start and FCM update endpoints support an explicit installation handoff. A legacy per-activity APNs update token keeps its historical activity association. A new per-activity update token must be bound to the reserved instance for that tenant activity through the [update-binding API](#private-live-activities).
+APNs push-to-start and FCM update endpoints support an explicit installation handoff. A legacy per-activity APNs update token keeps its historical activity association. A new per-activity update token must be bound to the reserved instance for that tenant activity through the [update-binding API](#live-activities).
 
 Verify topic memberships separately. The existing legacy subscription rows record membership for each lane and remain unassigned to a tenant. Review the user and topic mappings and establish authorized tenant memberships through the [membership API](#topic-membership) for the verified lanes before testing fanout. Backfilling an endpoint cannot establish topic membership or Live Activity auto-start consent. Rehearse on a backup from the deployment’s actual schema version before scheduling cutover.
 
@@ -256,7 +256,7 @@ Stop older Live Activity writers before applying migration 34. This migration sc
 
 ### Migration 35 rollback
 
-Migration 35 adds private Live Activity instances and dispatch receipts while preserving legacy activities, public channels, and normal notification receipts. The 35 → 34 downgrade refuses to run while any private job history exists (SQLSTATE `55000`). A refused downgrade can leave a dirty version 34 marker with schema 35 intact. Keep Pushboy stopped and inspect the intended database and schema. Confirm the schema matches [migration 35](../db/migrations/postgres/000035_add_private_live_activity_instances.up.sql) and the private job, instance, and receipt data are intact before running `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 35` from the schema 35 release. Verify the marker is clean 35 and `./pushboy migrate` succeeds before restarting. If you cannot establish the schema and data state, restore a verified backup before restarting.
+Migration 35 adds Live Activity instances and dispatch receipts for tenant users and topics while preserving legacy activities, APNs broadcast channels, and normal notification receipts. The 35 → 34 downgrade refuses to run while any tenant Live Activity job history exists (SQLSTATE `55000`). A refused downgrade can leave a dirty version 34 marker with schema 35 intact. Keep Pushboy stopped and inspect the intended database and schema. Confirm the schema matches [migration 35](../db/migrations/postgres/000035_add_private_live_activity_instances.up.sql) and the tenant job, instance, and receipt data are intact before running `migrate -path db/migrations/postgres -database "$DATABASE_URL" force 35` from the schema 35 release. Verify the marker is clean 35 and `./pushboy migrate` succeeds before restarting. If you cannot establish the schema and data state, restore a verified backup before restarting.
 
 ### Migration 36 rollback
 
@@ -264,7 +264,7 @@ Migration 36 adds a nullable activation version to normal push registrations. It
 
 ### Migration 38 upgrade and rollback
 
-Stop and drain all older private Live Activity workers before upgrading. Older workers can claim a pending receipt before its retry is due. Migration 38 adds the retry count and due time with defaults that satisfy the new check for existing rows. PostgreSQL enforces the check on writes without scanning receipt history during the upgrade.
+Stop and drain all older Live Activity workers before upgrading. Older workers can claim a pending receipt before its retry is due. Migration 38 adds the retry count and due time with defaults that satisfy the new check for existing rows. PostgreSQL enforces the check on writes without scanning receipt history during the upgrade.
 
 The 38 → 37 downgrade refuses to run while a retry is pending or in flight (SQLSTATE `55000`). A refused downgrade can leave a dirty version 37 marker with schema 38 intact. With Pushboy stopped, verify that the intended database still has both retry columns and the retry data. Restore the migration marker to clean 38 with the matching release, restart it to drain retries, then stop it before downgrading again.
 
@@ -559,12 +559,14 @@ jq --argjson credentialVersion "$PUSHBOY_CREDENTIAL_VERSION" \
 
 Global `APNS_KEY_PATH` and `FCM_KEY_PATH` settings belong to [v0.1.0](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md#provider-credentials).
 
-To manage public broadcast channels, use a tenant key with `providers:manage` and that tenant's APNs provider route. Allow outbound HTTP/2 and TLS to the APNs channel-management endpoint for the route's environment.
+To manage APNs broadcast channels, use a tenant key with `providers:manage` and that tenant's APNs provider route. Allow outbound HTTP/2 and TLS to the APNs channel-management endpoint for the route's environment.
 
 - Sandbox at `api-manage-broadcast.sandbox.push.apple.com:2195`
 - Production at `api-manage-broadcast.push.apple.com:2196`
 
-## Private Live Activities
+<a name="private-live-activities"></a>
+
+## Live Activities
 
 Use the trusted backend to enroll each installation, register its Live Activity transport, and configure opt-in for each activity type. APNs starts use a start registration. FCM starts use an update registration selected by the enabled activity-type setting. A topic start also requires the account's Live Activity membership in that topic.
 
@@ -592,9 +594,9 @@ Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`,
 
 FCM sends `activity_id`, `instance_id`, `installation_id`, `ownership_version`, and `dispatch_version` as top-level data strings. Use these fields for delivery checks and read app content from `payload`. Discard messages for a different installation or ownership version. Within an instance, discard dispatch versions at or below the highest version already processed. Keep that version after an end so a delayed start or update cannot recreate the activity.
 
-Private FCM ends omit the collapse key, even when the request specifies one, so different activities' queued ends can stay independent. [FCM message collapsing](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types)
+FCM end messages omit the collapse key, even when the request specifies one, so different activities' queued ends can stay independent. [FCM message collapsing](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types)
 
-On the trusted backend, forward the instance ID from the start, the installation's ownership version, the local activity ID, and the APNs update token to the binding endpoint. Use a tenant key with `devices:write`. This request authorizes the exact private instance and stores its update token in one transaction. The provider route comes from the instance.
+On the trusted backend, forward the instance ID from the start, the installation's ownership version, the local activity ID, and the APNs update token to the binding endpoint. Use a tenant key with `devices:write`. This request authorizes that installation’s activity instance and stores its update token in one transaction. The provider route comes from the instance.
 
 ```bash
 jq -n --arg instanceId "$PUSHBOY_INSTANCE_ID" --arg localActivityId "$PUSHBOY_LOCAL_ACTIVITY_ID" \
@@ -617,17 +619,20 @@ Send an explicit `POST .../{activityID}/end` with the final payload, or an empty
 
 With `read` scope, use `GET .../{activityID}` for logical state and `GET .../{activityID}/dispatches/{dispatchID}` with the returned dispatch ID for provider outcomes. `successCount` records provider acceptance. `failureCount` includes all other terminal outcomes. Its `skippedCount` subset changed eligibility before send, and the `unknownCount` subset has an unconfirmed provider outcome. Use client telemetry to confirm presentation or local dismissal.
 
-Private dispatches retry individual recipients after a definite temporary refusal or a failure before submission, up to `MAX_RETRY_NOTIFICATION` retries. APNs server errors wait at least 15 minutes. FCM uses exponential backoff with jitter starting at 60 seconds for rate limits and 10 seconds for server errors. A longer `Retry-After` delay takes precedence. [APNs retry guidance](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) · [FCM retry guidance](https://firebase.google.com/docs/cloud-messaging/scale-fcm#handling_retries) · [FCM quota guidance](https://firebase.google.com/docs/cloud-messaging/error-codes#quota-exceeded)
+Live Activity dispatches retry individual recipients after a definite temporary refusal or a failure before submission, up to `MAX_RETRY_NOTIFICATION` retries. APNs server errors wait at least 15 minutes. FCM uses exponential backoff with jitter starting at 60 seconds for rate limits and 10 seconds for server errors. A longer `Retry-After` delay takes precedence. [APNs retry guidance](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) · [FCM retry guidance](https://firebase.google.com/docs/cloud-messaging/scale-fcm#handling_retries) · [FCM quota guidance](https://firebase.google.com/docs/cloud-messaging/error-codes#quota-exceeded)
 
 A definite failure counts immediately if the next permitted retry falls at or after activity expiry. Ambiguous submissions and expired claims count as terminal unknown outcomes. An end closes the activity after all recipients have a terminal outcome.
 
-Account changes stop private delivery to the activity under the previous ownership version, including when the same account returns later. The client handles local dismissal and cleanup on logout. Public APNs channels use their own routes and are for public event data.
+Account changes stop delivery to the activity under the previous ownership version, including when the same account returns later. The client handles local dismissal and cleanup on logout.
 
-## Public Live Activity channels and broadcast delivery
+<a name="public-live-activity-channels-and-broadcast-delivery"></a>
+<a name="public-live-activity-channel-recovery"></a>
 
-Public APNs Live Activity channels support provisioning, inspection, deletion, and broadcast `update`/`end` delivery over `/v1/live-activity/channels/{activityID}`.
+## APNs broadcast channels
 
-On `/v1/live-activity/channels/{activityID}`, the tenant key needs `providers:manage` for `PUT` and `DELETE`, `read` for `GET`, and `send` for `POST /update` and `POST /end`. Broadcast requests require a JSON object `payload` (`content-state`) and optional `options`, validate the active public channel and APNs route in PostgreSQL before sending, and publish to Apple's broadcast hosts (`https://api-broadcast.push.apple.com` for production and `https://api-broadcast.sandbox.push.apple.com` for sandbox; channel management uses `api-manage-broadcast.*`). Repeating `PUT` for the same mapping returns its state without sending another create request to APNs. A new active mapping returns 201, an existing active mapping returns 200, and an unfinished or uncertain creation returns 202. Only an active mapping exposes `channelId`.
+Use APNs broadcast channels for public event data. One broadcast request targets all subscribers to the channel.
+
+On `/v1/live-activity/channels/{activityID}`, the tenant key needs `providers:manage` for `PUT` and `DELETE`, `read` for `GET`, and `send` for `POST /update` and `POST /end`. Broadcast requests require a JSON object `payload` (`content-state`) and optional `options`, validate the active channel and APNs route in PostgreSQL before sending, and publish to Apple's broadcast hosts (`https://api-broadcast.push.apple.com` for production and `https://api-broadcast.sandbox.push.apple.com` for sandbox; channel management uses `api-manage-broadcast.*`). Repeating `PUT` for the same mapping returns its state without sending another create request to APNs. A new active mapping returns 201, an existing active mapping returns 200, and an unfinished or uncertain creation returns 202. Only an active mapping exposes `channelId`.
 
 If the state is `ambiguous`, use `DELETE` before provisioning again. For a known channel ID, Pushboy contacts the recorded APNs route. If deletion is interrupted, the mapping stays hidden in `deleting` and the operator can retry. If Pushboy never recorded a channel ID, deletion releases the local mapping and Apple may still have the channel. A crashed `provisioning` reservation can be removed after its 36-second creation and finalization window. During that window, `DELETE` returns 409. After a successful deletion, a new `PUT` can reuse the activity ID.
 

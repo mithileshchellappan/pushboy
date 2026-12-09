@@ -8,8 +8,8 @@ info:
     url: https://opensource.org/license/mit/
   description: |
     Use a tenant backend bearer key to manage installations, users, normal push and Live Activity
-    registrations, provider routes, topics and public APNs channels. Deliver normal notifications
-    and private Live Activities to users and topics. The liveness check is public.
+    registrations, provider routes, topics and APNs broadcast channels. Deliver normal notifications
+    and Live Activities to users and topics. The liveness check is public.
     Responses include X-Request-ID for log correlation. Supply a single
     nonzero lowercase hyphenated UUID to use your own correlation ID.
 servers:
@@ -1353,7 +1353,7 @@ paths:
       - $ref: "#/components/parameters/PrivateActivityID"
     get:
       tags: [LiveActivity]
-      summary: Get a private Live Activity
+      summary: Get a Live Activity
       description: Requires read scope.
       security:
         - TenantKey: []
@@ -1379,7 +1379,7 @@ paths:
         schema: {$ref: "#/components/schemas/NonzeroUUID"}
     get:
       tags: [LiveActivity]
-      summary: Get private Live Activity dispatch progress
+      summary: Get Live Activity dispatch progress
       description: |
         Requires read scope. A recipient waiting for a retry remains pending.
         Counts reflect terminal server-side delivery outcomes after any retries.
@@ -1406,7 +1406,7 @@ paths:
       - $ref: "#/components/parameters/PrivateActivityOperation"
     post:
       tags: [LiveActivity]
-      summary: Start a private Live Activity
+      summary: Start a Live Activity
       description: |
         Requires send scope. Set exactly one account or topic. Each selected
         installation needs opt-in for the activity type and a usable start
@@ -1436,7 +1436,7 @@ paths:
       - $ref: "#/components/parameters/PrivateActivityOperation"
     post:
       tags: [LiveActivity]
-      summary: Update a private Live Activity
+      summary: Update a Live Activity
       description: |
         Requires send scope. Updates use the eligible bindings available when
         the dispatch is created. If there are no eligible bindings and a current
@@ -1470,7 +1470,7 @@ paths:
       - $ref: "#/components/parameters/PrivateActivityOperation"
     post:
       tags: [LiveActivity]
-      summary: End a private Live Activity
+      summary: End a Live Activity
       description: |
         Requires send scope. Omit payload to reuse the current content state.
         End closes the activity to late starts, bindings and updates. Only
@@ -1539,7 +1539,7 @@ paths:
       - $ref: "#/components/parameters/ActivityID"
     put:
       tags: [LiveActivity]
-      summary: Provision a tenant's public APNs Live Activity channel
+      summary: Provision a tenant's APNs broadcast channel
       description: |
         Requires providers:manage scope. Choose a topic and APNs provider route
         in this tenant. Set public to true to request a broadcast channel.
@@ -1590,7 +1590,7 @@ paths:
           $ref: "#/components/responses/TextError"
     get:
       tags: [LiveActivity]
-      summary: Get a tenant's public APNs Live Activity channel
+      summary: Get a tenant's APNs broadcast channel
       description: Requires read scope.
       security:
         - TenantKey: []
@@ -1615,7 +1615,7 @@ paths:
           $ref: "#/components/responses/TextError"
     delete:
       tags: [LiveActivity]
-      summary: Delete a tenant's public APNs Live Activity channel
+      summary: Delete a tenant's APNs broadcast channel
       description: |
         Requires providers:manage scope. A known channel is deleted through its
         recorded APNs route. An ambiguous mapping with no known channel ID can
@@ -1648,11 +1648,11 @@ paths:
       - $ref: "#/components/parameters/ActivityID"
     post:
       tags: [LiveActivity]
-      summary: Broadcast an update to a tenant's public APNs Live Activity channel
+      summary: Broadcast an update to a tenant's APNs broadcast channel
       description: |
-        Requires send scope. Validates the tenant, active public channel, and
+        Requires send scope. Validates the tenant, active broadcast channel, and
         APNs provider route at admission before sending a single broadcast
-        request to APNs (/4/broadcasts/apps/{bundleId}). Public broadcast
+        request to APNs (/4/broadcasts/apps/{bundleId}). Broadcast
         updates apply to all subscribers of the channel and cannot enforce
         per-device ownership changes.
       security:
@@ -1692,9 +1692,9 @@ paths:
       - $ref: "#/components/parameters/ActivityID"
     post:
       tags: [LiveActivity]
-      summary: Broadcast an end event to a tenant's public APNs Live Activity channel
+      summary: Broadcast an end event to a tenant's APNs broadcast channel
       description: |
-        Requires send scope. Validates the tenant, active public channel, and
+        Requires send scope. Validates the tenant, active broadcast channel, and
         APNs provider route at admission before sending a single broadcast end
         event to APNs (/4/broadcasts/apps/{bundleId}).
       security:
@@ -2095,7 +2095,7 @@ components:
         collapse_id:
           type: string
           maxLength: 64
-          description: Private FCM end messages always omit the collapse key.
+          description: FCM end messages always omit the collapse key.
         relevanceScore: {type: number}
 
     PrivateLiveActivityBinding:
@@ -2599,7 +2599,7 @@ components:
           description: |
             Optional Live Activity delivery options include timestamp, priority,
             staleDate, dismissalDate, alert, and relevanceScore. The API validates
-            expiration and ttl. Public broadcasts always send an APNs expiration
+            expiration and ttl. Broadcasts always send an APNs expiration
             header of zero.
           properties:
             expiration:

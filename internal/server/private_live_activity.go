@@ -269,11 +269,11 @@ func privateLADispatchView(dispatch *storage.LiveActivityDispatch) privateLADisp
 func writePrivateLAError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidTenantResource):
-		http.Error(w, "Invalid private Live Activity request", http.StatusBadRequest)
+		http.Error(w, "Invalid Live Activity request", http.StatusBadRequest)
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "Resource not found", http.StatusNotFound)
 	case errors.Is(err, storage.Errors.Conflict), errors.Is(err, storage.ErrInstallationOwnershipConflict):
-		http.Error(w, "Private Live Activity state conflicts with the request", http.StatusConflict)
+		http.Error(w, "Live Activity state conflicts with the request", http.StatusConflict)
 	default:
 		writeAPIError(w, r, "Private Live Activity operation failed", http.StatusInternalServerError, err)
 	}
