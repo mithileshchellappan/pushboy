@@ -12,9 +12,7 @@ type Delivery[T any] interface {
 	Attempt() int
 	Get() T
 	Ack(ctx context.Context) error
-	// Nack rejects a delivery. It returns requeued=true if the pipeline scheduled
-	// another attempt, or requeued=false if the delivery was terminally settled
-	// (for example dead-lettered after exhausting MaxAttempts) or rejected on error.
+	// Nack returns true when the delivery was queued for another attempt.
 	Nack(ctx context.Context, cause error) (requeued bool, err error)
 }
 

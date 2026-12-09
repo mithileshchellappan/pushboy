@@ -27,23 +27,12 @@ const (
 )
 
 type QueueHandoff struct {
-	ID             uuid.UUID
-	TenantID       uuid.UUID
-	Lane           string
-	Stage          string
-	DedupeKey      string
-	Payload        json.RawMessage
-	Status         string
-	AttemptCount   int
-	MaxAttempts    int
-	NextAttemptAt  time.Time
-	LeaseOwner     string
-	LeaseExpiresAt *time.Time
-	PublishedAt    *time.Time
-	DeadLetteredAt *time.Time
-	LastError      string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID           uuid.UUID
+	TenantID     uuid.UUID
+	Lane         string
+	Stage        string
+	DedupeKey    string
+	AttemptCount int
 }
 
 type queueHandoffJobRef struct {
@@ -100,10 +89,7 @@ func (s *PostgresStore) ClaimPendingQueueHandoffs(ctx context.Context, lane, sta
 			updated_at = clock_timestamp()
 		FROM due
 		WHERE q.id = due.id
-		RETURNING q.id, q.tenant_id, q.lane, q.stage, q.dedupe_key, q.payload, q.status,
-			q.attempt_count, q.max_attempts, q.next_attempt_at,
-			COALESCE(q.lease_owner, ''), q.lease_expires_at, q.published_at, q.dead_lettered_at,
-			COALESCE(q.last_error, ''), q.created_at, q.updated_at`,
+		RETURNING q.id, q.tenant_id, q.lane, q.stage, q.dedupe_key, q.attempt_count`,
 		lane, stage, limit, leaseOwner, leaseTTL.Seconds())
 	if err != nil {
 		return nil, fmt.Errorf("claim pending queue handoffs: %w", err)
@@ -113,26 +99,8 @@ func (s *PostgresStore) ClaimPendingQueueHandoffs(ctx context.Context, lane, sta
 	var handoffs []QueueHandoff
 	for rows.Next() {
 		var h QueueHandoff
-		var leaseExp, pubAt, dlAt sql.NullTime
-		if err := rows.Scan(
-			&h.ID, &h.TenantID, &h.Lane, &h.Stage, &h.DedupeKey, &h.Payload, &h.Status,
-			&h.AttemptCount, &h.MaxAttempts, &h.NextAttemptAt,
-			&h.LeaseOwner, &leaseExp, &pubAt, &dlAt,
-			&h.LastError, &h.CreatedAt, &h.UpdatedAt,
-		); err != nil {
+		if err := rows.Scan(&h.ID, &h.TenantID, &h.Lane, &h.Stage, &h.DedupeKey, &h.AttemptCount); err != nil {
 			return nil, fmt.Errorf("scan queue handoff: %w", err)
-		}
-		if leaseExp.Valid {
-			t := leaseExp.Time
-			h.LeaseExpiresAt = &t
-		}
-		if pubAt.Valid {
-			t := pubAt.Time
-			h.PublishedAt = &t
-		}
-		if dlAt.Valid {
-			t := dlAt.Time
-			h.DeadLetteredAt = &t
 		}
 		handoffs = append(handoffs, h)
 	}

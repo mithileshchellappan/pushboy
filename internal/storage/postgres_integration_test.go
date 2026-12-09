@@ -186,8 +186,6 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("receipt count after retry = %d, error = %v", receiptCount, err)
 	}
 
-	// Failure receipts referencing a deleted legacy job must be ignored instead of
-	// triggering a foreign-key violation that wedges the batch.
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
 		ID:           "deleted-job-receipt",
 		JobID:        "deleted-legacy-job",

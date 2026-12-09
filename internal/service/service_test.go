@@ -9,17 +9,17 @@ import (
 func TestParseScheduledAt(t *testing.T) {
 	futureUTC := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	futureOffset := time.Date(2035, 1, 2, 3, 4, 5, 123000000, time.FixedZone("IST", 5*60*60+30*60))
+	offsetUTC := futureOffset.UTC()
 
 	tests := []struct {
 		name        string
 		raw         string
-		wantNil     bool
 		wantUTC     *time.Time
 		errContains string
 	}{
-		{name: "empty", raw: "", wantNil: true},
+		{name: "empty", raw: ""},
 		{name: "future utc", raw: futureUTC.Format(time.RFC3339), wantUTC: &futureUTC},
-		{name: "future offset converts to utc", raw: futureOffset.Format(time.RFC3339Nano), wantUTC: ptrTime(futureOffset.UTC())},
+		{name: "future offset converts to utc", raw: futureOffset.Format(time.RFC3339Nano), wantUTC: &offsetUTC},
 		{name: "single digit clock hour", raw: "2035-01-02T3:04:05Z", errContains: "invalid scheduled_at format"},
 		{name: "fraction with comma", raw: "2035-01-02T03:04:05,123Z", errContains: "invalid scheduled_at format"},
 		{name: "invalid format", raw: "tomorrow", errContains: "invalid scheduled_at format"},
@@ -38,7 +38,7 @@ func TestParseScheduledAt(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseScheduledAt(%q) error = %v", tt.raw, err)
 			}
-			if tt.wantNil {
+			if tt.wantUTC == nil {
 				if got != nil {
 					t.Fatalf("ParseScheduledAt(%q) = %v, want nil", tt.raw, got)
 				}
@@ -55,8 +55,4 @@ func TestParseScheduledAt(t *testing.T) {
 			}
 		})
 	}
-}
-
-func ptrTime(value time.Time) *time.Time {
-	return &value
 }

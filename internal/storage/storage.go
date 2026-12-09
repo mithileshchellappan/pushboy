@@ -25,7 +25,6 @@ type NotificationListQuery struct {
 	Status model.NotificationJobStatus
 }
 
-// Topic represents a notification topic
 type Topic struct {
 	ID   string
 	Name string
@@ -43,7 +42,6 @@ const (
 	TopicMembershipLaneLiveActivity = "liveActivity"
 )
 
-// PublishJob represents a job to publish notifications to a topic or user
 type PublishJob struct {
 	TenantID     uuid.UUID
 	ID           string

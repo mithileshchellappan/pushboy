@@ -156,22 +156,13 @@ func NewClient(p8KeyBytes []byte, keyID string, teamID string, bundleID string, 
 		poolSize = 1
 	}
 	if maxConcurrent < 1 {
-		// APNs allows ~1000 concurrent streams per connection once
-		// authenticated; stay under that per pooled transport.
 		maxConcurrent = poolSize * 900
 	}
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
 
-	// Pool of transports: each owns its TCP connection(s) to APNs, so streams
-	// spread across congestion windows instead of sharing one pipe. The
-	// semaphore keeps excess senders waiting here cheaply instead of queueing
-	// inside a transport until the request timeout kills them.
-	//
-	// Idle pool is sized to the concurrency cap: HTTP/2 multiplexes over a
-	// handful of connections anyway, but HTTP/1.1 paths (proxies, test
-	// endpoints) would otherwise churn sockets into TIME_WAIT under load.
+	// Size idle pools for HTTP/1.1 proxies that cannot multiplex requests.
 	idlePerClient := maxConcurrent/poolSize + 10
 	clients := make([]*http.Client, poolSize)
 	for i := range clients {
@@ -493,8 +484,6 @@ func (c *Client) attempt(req *http.Request, admit model.ProviderAdmission) (*htt
 	return resp, retry, jwtToken, err
 }
 
-// acquire blocks until an in-flight slot frees up. A nil semaphore (tests
-// constructing Client directly) means unlimited concurrency.
 func (c *Client) acquire(ctx context.Context) error {
 	if c.sem == nil {
 		return nil

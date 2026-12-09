@@ -8,16 +8,12 @@ import (
 
 type JobType string
 
-const (
-	JobTypePush JobType = "push"
-	JobTypeLA   JobType = "la"
-)
+const JobTypePush JobType = "push"
 
 type DeliveryStatus string
 
 const (
 	DeliveryStatusPending DeliveryStatus = "PENDING"
-	DeliveryStatusSending DeliveryStatus = "SENDING"
 	DeliveryStatusSkipped DeliveryStatus = "SKIPPED"
 	DeliveryStatusUnknown DeliveryStatus = "UNKNOWN"
 	DeliveryStatusFailed  DeliveryStatus = "FAILED"
@@ -38,9 +34,7 @@ const (
 
 type SendTarget struct {
 	ReceiptID string
-	TokenID   string
 	Token     string
-	Platform  Platform
 }
 
 type SendTask struct {
@@ -49,15 +43,13 @@ type SendTask struct {
 }
 
 type JobItem struct {
-	ID       string
-	JobType  JobType
-	Payload  *NotificationPayload
-	MaxRetry int
+	ID      string
+	JobType JobType
+	Payload *NotificationPayload
 
-	TenantID   uuid.UUID
-	TopicID    string
-	UserID     string
-	TotalCount int
+	TenantID uuid.UUID
+	TopicID  string
+	UserID   string
 }
 
 type SendOutcome struct {

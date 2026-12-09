@@ -1,14 +1,12 @@
 # Security Policy
 
-Pushboy is self-hosted notification infrastructure. Treat it like an internal backend service, not a public unauthenticated API.
-
 ## Supported Status
 
 Security fixes are developed on `main`. For the earlier single-tenant release, see the [v0.1.0 security policy](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/SECURITY.md).
 
 ## Current Security Model
 
-The `/v1` management and send routes require scoped tenant bearer keys. Users, installations, topics, provider routes, jobs, and delivery receipts are scoped to a tenant. `/v1/ping` is public. Keep server keys in trusted backends. Terminate TLS and enforce rate limits at the gateway or reverse proxy.
+The `/v1` management and send routes require scoped tenant bearer keys. The optional [operator admin API](docs/setup.md#operator-admin-api) uses its own origin and session cookie. Users, installations, topics, provider routes, jobs, and delivery receipts are scoped to a tenant. `/v1/ping` is public. Keep server keys in trusted backends. Terminate TLS and enforce rate limits at the gateway or reverse proxy.
 
 ## Sensitive Data
 
@@ -27,9 +25,9 @@ Recommended deployment controls:
 
 Please do not report security vulnerabilities in public GitHub issues.
 
-Preferred flow after this repository is public:
+To report an issue privately:
 
-1. Use GitHub private vulnerability reporting for this repository if it is enabled.
+1. Use GitHub private vulnerability reporting for this repository if available.
 2. Include the affected route, deployment assumptions, reproduction steps, and expected impact.
 3. Avoid including real device tokens, APNS keys, Firebase service accounts, database URLs, or production payloads.
 
@@ -47,20 +45,6 @@ Security reports are especially useful for:
 - SQL injection, request smuggling, SSRF, path traversal, or unsafe file access.
 - Denial-of-service issues against the API, worker pools, or database.
 
-## Known Gaps
+## Deployment limitations
 
-These are known limitations and should not be reported as new vulnerabilities unless you have a concrete exploit path beyond the documented behavior:
-
-- No native TLS listener; terminate TLS before Pushboy.
-- No built-in rate limiting yet.
-- In-process queues are not durable across crashes or suitable for multi-replica shared dispatch.
-- `/v1/ping` is a liveness check, not a full readiness or dependency check.
-
-## Maintainer Checklist Before Public Launch
-
-- Enable GitHub private vulnerability reporting.
-- Keep secret scanning enabled.
-- Require CI before merge once CI is added.
-- Build release images from a clean checkout.
-- Run a full history scan before changing repository visibility.
-- Avoid publishing example credentials, real device tokens, production payloads, or database dumps.
+`/v1/ping` reports process liveness. Worker queues run within one process. PostgreSQL persists accepted work and records uncertain delivery outcomes after a crash. See [queue recovery](docs/recovery.md) for retry and delivery guarantees.

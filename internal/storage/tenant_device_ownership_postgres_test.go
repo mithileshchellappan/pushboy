@@ -128,8 +128,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if replay, err := store.LogoutInstallation(ctx, tenant, first.ID, secondLogout); err != nil || replay != newGeneration {
 		t.Fatalf("already anonymous logout replay = %+v, %v", replay, err)
 	}
-	// An exact duplicate is stale once a later operation commits, even when
-	// the intervening logout kept the anonymous owner.
+	// A later logout invalidates this replay even when the anonymous owner stays the same.
 	if _, err := store.LogoutInstallation(ctx, tenant, first.ID, logout); !errors.Is(err, ErrInstallationOwnershipConflict) {
 		t.Fatalf("overtaken logout replay = %v", err)
 	}
