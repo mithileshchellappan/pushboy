@@ -27,9 +27,7 @@ const (
 	recoverySubmitTimeout  = 2 * time.Second
 )
 
-// ClaimTimeoutForOutcomeFlush returns a SENDING-claim expiration window that always
-// exceeds OutcomeWorker's buffering and retry flush window so live buffered outcomes
-// are not expired to UNKNOWN before they flush.
+// Claims must outlive the outcome writer’s flush and retry window.
 func ClaimTimeoutForOutcomeFlush(outcomeFlushSeconds int) time.Duration {
 	if outcomeFlushSeconds < 1 {
 		return minPushClaimTimeout

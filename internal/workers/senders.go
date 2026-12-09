@@ -26,8 +26,7 @@ func NewSender[T any](taskPipeline pipeline.Pipeline[T], dispatchFunc DispatchFu
 	}
 }
 
-// SetOnSettled registers a callback invoked once when a delivery reaches final
-// settlement (acknowledged, dead-lettered, or abandoned on shutdown), not between retries.
+// SetOnSettled runs once per delivery after its final attempt.
 func (s *SenderWorker[T]) SetOnSettled(fn func(T)) {
 	s.onSettled = fn
 }

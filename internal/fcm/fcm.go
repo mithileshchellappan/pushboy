@@ -26,10 +26,6 @@ const (
 	oauthTimeout        = 10 * time.Second
 )
 
-// Client sends through a pool of HTTP clients, each with its own transport
-// (and so its own HTTP/2 connections to FCM, ~100 streams each). The semaphore
-// caps in-flight requests so excess senders wait here cheaply instead of
-// queueing inside a transport until the request timeout kills them.
 type Client struct {
 	httpClients []*http.Client
 	next        atomic.Uint32
@@ -299,8 +295,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 					retryInline = false
 				}
 			} else if resp.StatusCode == http.StatusTooManyRequests {
-				// Without Retry-After, FCM guidance calls for a 60s cooldown on 429,
-				// which exceeds the inline retry budget.
+				// FCM’s 60-second default cooldown for 429 exceeds the inline retry budget.
 				retryInline = false
 			}
 			if retryInline {

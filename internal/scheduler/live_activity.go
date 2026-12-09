@@ -24,9 +24,7 @@ type PrivateLiveActivityScheduler struct {
 	submitted map[string]*privateLADispatchProgress
 }
 
-// WrapJobPipeline returns a pipeline wrapper that coordinates external LA handoff
-// submissions with the scheduler's in-flight tracking so the poller and relay never
-// enqueue duplicate fanout for the same dispatch.
+// WrapJobPipeline reserves each dispatch so the relay and poller cannot enqueue it twice.
 func (s *PrivateLiveActivityScheduler) WrapJobPipeline(next pipeline.Pipeline[model.LAJobItem]) pipeline.Pipeline[model.LAJobItem] {
 	return &trackedLAJobPipeline{scheduler: s, next: next}
 }

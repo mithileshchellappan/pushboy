@@ -65,9 +65,6 @@ type handoffRelayStore interface {
 	HasPendingPrivateLADispatch(ctx context.Context, tenantID uuid.UUID, dispatchID string) (bool, error)
 }
 
-// HandoffRelay publishes pending transactional queue_handoffs rows onto the
-// configured push and Live Activity job pipelines, with lease-based claiming,
-// bounded exponential retries, dead-lettering, and periodic retention pruning.
 type HandoffRelay struct {
 	store         handoffRelayStore
 	jobPipeline   pipeline.Pipeline[model.JobItem]
@@ -244,8 +241,6 @@ func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHa
 		return
 	}
 
-	// Only active queued/in-progress/dispatched jobs need publication; terminal
-	// or still-scheduled jobs converge without re-enqueueing.
 	switch job.Status {
 	case model.NotificationJobStatusQueued, model.NotificationJobStatusInProgress, model.NotificationJobStatusDispatched:
 	default:

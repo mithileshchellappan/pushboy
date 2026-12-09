@@ -78,17 +78,7 @@ func (s *Server) handleUpdateLiveActivityRegistration(w http.ResponseWriter, r *
 	var registration storage.TenantLiveActivityRegistration
 	var err error
 	if r.Method == http.MethodPost {
-		var claim storage.TenantPushClaimSource
-		var sourceID string
-		if !decodeTenantObject(source, map[string]any{
-			"registrationId":      &sourceID,
-			"registrationVersion": &claim.RegistrationVersion,
-			"ownershipVersion":    &claim.OwnershipVersion,
-		}) {
-			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
-			return
-		}
-		claim.RegistrationID, ok = parseNonzeroUUID(sourceID)
+		claim, ok := decodeClaimSource(source)
 		if !ok {
 			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return

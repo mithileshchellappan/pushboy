@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -13,21 +14,12 @@ func isolateEnv(t *testing.T) {
 	t.Cleanup(func() {
 		os.Clearenv()
 		for _, entry := range previous {
-			key, value, ok := splitEnv(entry)
+			key, value, ok := strings.Cut(entry, "=")
 			if ok {
 				_ = os.Setenv(key, value)
 			}
 		}
 	})
-}
-
-func splitEnv(entry string) (string, string, bool) {
-	for i := range entry {
-		if entry[i] == '=' {
-			return entry[:i], entry[i+1:], true
-		}
-	}
-	return "", "", false
 }
 
 func TestLoadDefaults(t *testing.T) {

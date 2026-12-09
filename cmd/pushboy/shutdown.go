@@ -11,9 +11,6 @@ type pipelineCloser interface {
 	Close(ctx context.Context) error
 }
 
-// drainStage is one hop of a worker chain: a pipeline feeding a pool of
-// workers. Closing the pipeline tells the workers to finish; waiting on the
-// WaitGroup confirms they have.
 type drainStage struct {
 	name    string
 	pipe    pipelineCloser
@@ -26,10 +23,6 @@ func newShutdownPhaseContext(timeout time.Duration) (context.Context, context.Ca
 	return context.WithTimeout(context.Background(), timeout)
 }
 
-// shutdownWorkers stops upstream producers, drains pipelines upstream-first,
-// and closes the store under a single bounded timeout. If the timeout expires,
-// cancelWorkers unblocks any in-flight producer or worker and waits briefly so
-// detached failure writes can complete before process exit.
 func shutdownWorkers(
 	timeout time.Duration,
 	cancelWorkers func(),
@@ -70,9 +63,7 @@ func shutdownWorkers(
 	}
 }
 
-// drainChain shuts a worker chain down upstream-first: each stage's pipeline
-// is closed only after every producer feeding it has exited, so no worker
-// ever submits into a closed pipeline.
+// Drain upstream workers before closing the next pipeline.
 func drainChain(ctx context.Context, stages []drainStage) {
 	for _, stage := range stages {
 		if err := stage.pipe.Close(ctx); err != nil {

@@ -1,124 +1,22 @@
 # Pushboy
 
-[![Go](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.24.4+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/openapi.yaml)
 
-Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, normal push and Live Activity registrations, topics, user and topic notifications and receipts, provider routes, Live Activities, and APNs broadcast channels.
-
-For the API that predates tenant authentication, use the [v0.1.0 release and its documentation](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for development endpoints and the [setup guide](docs/setup.md#upgrade-and-rollback) before moving an existing database.
-
-## Contents
-
-- [Why Pushboy](#why-pushboy) - the ownership problem this repo solves
-- [What It Does](#what-it-does) - APNS, FCM, topics, scheduling, receipts, and Live Activities
-- [Project Status](#project-status) - current release scope
-- [Quick Start](#quick-start) - run the service locally
-- [Setup Guide](docs/setup.md) - detailed Docker, Postgres, APNS, and FCM setup
-- [APNs broadcast channel management](docs/setup.md#apns-broadcast-channels) - provision, inspect, and delete channels
-- [Docker](#docker) - build and run the container
-- [Configuration](#configuration) - environment variables
-- [API Examples](#api-examples) - common curl flows
-- [Architecture](#architecture) - push and Live Activity delivery
-- [Comparison](#comparison) - Firebase, OneSignal, AWS SNS, and Gorush
-- [OpenAPI](#openapi) - machine-readable API spec
-- [Documentation](#documentation) - supporting project docs
-- [License](#license) - MIT
-
-## Why Pushboy
-
-APNS and FCM deliver to devices, but most apps still need a backend layer that owns application users, device tokens, topics, scheduled jobs, receipts, and Live Activity state. Managed products can solve that, but they usually move the ownership boundary into a hosted platform. Pushboy keeps that orchestration layer in your infrastructure while still using APNS and FCM as the final transports.
-
-## What It Does
-
-- Manages users, installations, provider registrations, and topic memberships within each tenant.
-- Schedules user and topic push notifications and records their delivery receipts in PostgreSQL.
-- Sends Live Activities to the eligible installations of a user or topic and manages APNs broadcast channels.
-- Runs as a single Go binary or Docker container. The [OpenAPI document](docs/openapi.yaml) describes the HTTP API.
-
-## Project Status
-
-Pushboy 0.x releases are previews and may include breaking changes. See the [changelog](CHANGELOG.md) for changes between versions.
+Pushboy is a self-hosted Go service for push notifications over APNs and FCM. Each app has its own users, installations, topics, provider credentials, and scheduled jobs. Pushboy records provider outcomes in PostgreSQL and supports Live Activities and APNs broadcast channels.
 
 ## Quick Start
 
-Requirements:
-
-- Go 1.24+
-- Postgres
-
-Fast Docker setup:
+To run the tenant API with Docker Compose, install the development branch and run the command the installer prints:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | PUSHBOY_VERSION=main sh
 ```
 
-Run the Compose command printed by the installer. It selects the latest stable release by default and saves the image selection for future runs. To pin a specific release:
+Once `curl -fsS http://localhost:8080/v1/ping` returns `pong`, [bootstrap your first tenant and server key](docs/setup.md#tenant-bootstrap). See the [setup guide](docs/setup.md) for a manual checkout, local Go process, or provider credentials. Follow the [upgrade procedure](docs/setup.md#upgrade-and-rollback) before starting against an older database.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | PUSHBOY_VERSION=v0.1.0 sh
-```
-
-Use `PUSHBOY_VERSION=main` to build the development branch locally. The historical `v0.0.0` tag also builds from source.
-
-Manual local setup:
-
-```bash
-git clone https://github.com/mithileshchellappan/pushboy.git
-cd pushboy
-cp .env.example .env
-```
-
-Create a Postgres database and update `DATABASE_URL` in `.env`:
-
-```bash
-createdb pushboy
-```
-
-Run the server:
-
-```bash
-go run ./cmd/pushboy
-```
-
-An empty database initializes on startup. For an existing older schema, follow the [offline migration instructions](docs/setup.md#upgrade-and-rollback) and [backfill verified legacy registrations](docs/setup.md#backfill-legacy-registrations). Check the process:
-
-```bash
-curl http://localhost:8080/v1/ping
-```
-
-Expected response:
-
-```text
-pong
-```
-
-## Docker
-
-Build the image:
-
-```bash
-docker build -t pushboy:dev .
-```
-
-Or run Pushboy and Postgres together:
-
-```bash
-docker compose up --build
-```
-
-Run it with a reachable PostgreSQL URL:
-
-```bash
-docker run --rm \
-  -p 8080:8080 \
-  --env-file .env \
-  pushboy:dev
-```
-
-Inside Docker, `localhost` points at the container itself. If Postgres is running on your host, use a Docker-accessible hostname such as `host.docker.internal` on macOS, or put Pushboy and Postgres on the same Docker network.
-
-The image runs as a non-root user, exposes port `8080`, copies Postgres migrations into `/app/db/migrations`, and includes a liveness health check against `/v1/ping`.
+For the published single-tenant release, follow the [v0.1.0 setup guide](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md). The 0.x releases may introduce breaking changes.
 
 ## Configuration
 
@@ -161,13 +59,7 @@ The installer reads `PUSHBOY_VERSION` when choosing a checkout. It writes `PUSHB
 
 ## API Examples
 
-Examples for the global token, subscription, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints and the [setup guide](docs/setup.md#live-activity-registrations) to register Live Activity endpoints and configure auto-start. The [Live Activity example](docs/setup.md#live-activities) shows how to start an activity, bind its update token, and read dispatch results.
-
-Create, list, fetch, and delete tenant users with a backend bearer key. Pushboy assigns each tenant user a UUID. See the [tenant user API examples](docs/setup.md#tenant-user-api).
-
-Enroll an app installation, identify or log out its owner, and register or refresh its push token through the [installation API examples](docs/setup.md#installation-api).
-
-To create, inspect, rotate, or disable a tenant's APNs or FCM route, use the [provider setup examples](docs/setup.md#tenant-provider-credentials). The upload examples read credentials from local files.
+Use a tenant server key from a trusted backend. The setup guide covers [creating users](docs/setup.md#tenant-user-api), [registering installations and tokens](docs/setup.md#installation-api), and [starting and updating Live Activities](docs/setup.md#live-activities).
 
 <details>
 <summary>Create a topic</summary>
@@ -177,23 +69,6 @@ curl -X POST http://localhost:8080/v1/topics \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \
   -H "Content-Type: application/json" \
   -d '{"id":"broadcast","name":"Broadcast"}'
-```
-
-</details>
-
-<details>
-<summary>Register an APNS or FCM device token for the legacy topic API</summary>
-
-This request uses a legacy user ID and creates the legacy user if needed.
-
-```bash
-curl -X POST http://localhost:8080/v1/users/tokens \
-  -H "Content-Type: application/json" \
-  -d '{
-    "id": "user-123",
-    "platform": "apns",
-    "token": "device-token"
-  }'
 ```
 
 </details>
@@ -256,55 +131,6 @@ EOF
 
 </details>
 
-<details>
-<summary>Register a Live Activity token</summary>
-
-```bash
-curl -X POST http://localhost:8080/v1/live-activity/tokens \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "user-123",
-    "topicId": "orders",
-    "activityId": "order-123",
-    "platform": "apns",
-    "tokenType": "update",
-    "token": "live-activity-update-token"
-  }'
-```
-
-</details>
-
-<details>
-<summary>Start a Live Activity</summary>
-
-```bash
-curl -X POST http://localhost:8080/v1/live-activity/jobs \
-  -H "Content-Type: application/json" \
-  -d '{
-    "action": "start",
-    "activityId": "order-123",
-    "activityType": "OrderDeliveryAttributes",
-    "userId": "user-123",
-    "payload": {
-      "status": "driver_assigned",
-      "etaMinutes": 18
-    },
-    "options": {
-      "alert": {
-        "title": "Order update",
-        "body": "Your driver is on the way."
-      },
-      "attributesType": "OrderDeliveryAttributes",
-      "attributes": {
-        "orderId": "order-123"
-      },
-      "priority": "high"
-    }
-  }'
-```
-
-</details>
-
 ## Architecture
 
 ```mermaid
@@ -322,8 +148,6 @@ PostgreSQL stores jobs, recipients, and receipts. One Pushboy process runs separ
 
 ## Comparison
 
-APNS and FCM are still the device transports; Pushboy is the self-hosted orchestration layer above them.
-
 | Capability | Pushboy | Firebase Cloud Messaging | OneSignal | AWS SNS | Gorush |
 | --- | --- | --- | --- | --- | --- |
 | Source model | MIT open source | Proprietary Google-managed service | Proprietary hosted service | Proprietary AWS-managed service | MIT open source |
@@ -331,24 +155,18 @@ APNS and FCM are still the device transports; Pushboy is the self-hosted orchest
 | Primary shape | Push and Live Activity orchestration | Device push transport | Engagement platform | Pub/sub and mobile push service | Push gateway |
 | APNS support | Yes | Yes, through FCM setup | Yes | Yes | Yes |
 | FCM support | Yes | Native | Yes | Yes | Yes |
-| Extra push providers | Adding support soon | No | Web, Huawei, Amazon, macOS, Windows | Other AWS-supported endpoint types | HMS |
 | Topic fanout | App-owned topic table | FCM topics and conditions | Audiences/segments/tags | SNS topics with mobile endpoints | No persisted app topic model |
 | User-token-topic ownership | Built in | You build it | Platform-owned | You build app user mapping on top | You supply tokens per request |
 | Persisted jobs and receipts | Built in | Provider message ids and Firebase tooling | Platform analytics | CloudWatch/SNS delivery status options | Stats/metrics focus |
 | Live Activities | Yes, with unified activity sends | Yes | Yes | Yes | No |
 | SDK dependency | None required for server callers | Client SDK and Admin SDK are the normal path; HTTP v1 also exists | SDK-centered for identity, delivery tracking, and Live Activities; REST API for sends | AWS SDK/API centered | REST API and CLI |
 
-Pushboy owns the application layer above APNS and FCM: users, device tokens, app topics, jobs, receipts, and unified Live Activity dispatch state.
-
 Public docs checked for this comparison: [FCM Live Activities](https://firebase.google.com/docs/cloud-messaging/customize-messages/live-activity), [OneSignal Live Activities](https://documentation.onesignal.com/docs/en/live-activities-developer-setup), [AWS SNS mobile push](https://docs.aws.amazon.com/sns/latest/dg/sns-mobile-application-as-subscriber.html), and [Gorush](https://github.com/appleboy/gorush).
-
-## OpenAPI
-
-The API spec lives at [docs/openapi.yaml](docs/openapi.yaml).
 
 ## Documentation
 
 - [Setup guide](docs/setup.md)
+- [Queue handoff and delivery recovery](docs/recovery.md)
 - [APNs broadcast channel management and recovery](docs/setup.md#apns-broadcast-channels)
 - [OpenAPI spec](docs/openapi.yaml)
 - [Postman collection](pushboy.postman_collection.json)

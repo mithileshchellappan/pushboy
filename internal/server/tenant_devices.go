@@ -221,17 +221,8 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 	var registration storage.TenantPushRegistration
 	var err error
 	if claiming {
-		var sourceID string
-		if !decodeTenantObject(source, map[string]any{
-			"registrationId":      &sourceID,
-			"registrationVersion": &claim.Source.RegistrationVersion,
-			"ownershipVersion":    &claim.Source.OwnershipVersion,
-		}) || claim.ExpectedOwnershipVersion < 1 || claim.Source.RegistrationVersion < 1 || claim.Source.OwnershipVersion < 1 {
-			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
-			return
-		}
-		claim.Source.RegistrationID, ok = parseNonzeroUUID(sourceID)
-		if !ok {
+		claim.Source, ok = decodeClaimSource(source)
+		if !ok || claim.ExpectedOwnershipVersion < 1 {
 			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
@@ -251,6 +242,21 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 		return
 	}
 	s.respond(w, r, registration, http.StatusOK)
+}
+
+func decodeClaimSource(raw json.RawMessage) (storage.TenantPushClaimSource, bool) {
+	var source storage.TenantPushClaimSource
+	var registrationID string
+	if !decodeTenantObject(raw, map[string]any{
+		"registrationId":      &registrationID,
+		"registrationVersion": &source.RegistrationVersion,
+		"ownershipVersion":    &source.OwnershipVersion,
+	}) || source.RegistrationVersion < 1 || source.OwnershipVersion < 1 {
+		return source, false
+	}
+	id, ok := parseNonzeroUUID(registrationID)
+	source.RegistrationID = id
+	return source, ok
 }
 
 func installationID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {

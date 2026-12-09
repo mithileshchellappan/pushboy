@@ -9,7 +9,6 @@ import (
 
 type LAJobItem struct {
 	TenantID   uuid.UUID
-	ID         string
 	Action     LiveActivityAction
 	JobID      string
 	DispatchID string
@@ -18,18 +17,12 @@ type LAJobItem struct {
 	Payload    json.RawMessage
 	Options    json.RawMessage
 
-	TopicID    string
-	UserID     string
-	TotalCount int
-	CreatedAt  time.Time
-
-	ChannelID string
+	CreatedAt time.Time
 }
 
 type LASendTask struct {
 	Target SendTarget
 	LAJob  *LAJobItem
 
-	SupportsBroadcastChannels bool
-	ChannelID                 string
+	ChannelID string
 }

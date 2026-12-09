@@ -9,24 +9,21 @@ type Config struct {
 	ServerPort  string
 	AdminOrigin string
 
-	// Worker pool configuration
-	WorkerCount   int // Number of master (fanout) goroutines
-	SenderCount   int // Number of sender goroutines; sends are synchronous, so this caps in-flight requests
-	JobQueueSize  int // Size of the job queue buffer
-	TaskQueueSize int // Size of the task queue buffer between fanout and senders
-	DLQQueueSize  int // Size of the outcome queue buffer between senders and the outcome worker
-	BatchSize     int // Number of tokens to fetch per batch from DB
+	WorkerCount   int
+	SenderCount   int
+	JobQueueSize  int
+	TaskQueueSize int
+	DLQQueueSize  int
+	BatchSize     int
 
-	// Outcome persistence batching
-	OutcomeBatchSize    int // Outcomes per DB flush
-	OutcomeFlushSeconds int // Max seconds between DB flushes
-	ShutdownTimeoutSecs int // Max seconds to drain in-memory work during shutdown
+	OutcomeBatchSize    int
+	OutcomeFlushSeconds int
+	ShutdownTimeoutSecs int
 
-	// Live Activity worker pool configuration (separate lane from push notifications)
-	LAWorkerCount   int // Number of LA master goroutines
-	LASenderCount   int // Number of LA sender goroutines
-	LAJobQueueSize  int // Size of the LA job queue buffer
-	LATaskQueueSize int // Size of the LA task queue buffer between fanout and senders
+	LAWorkerCount   int
+	LASenderCount   int
+	LAJobQueueSize  int
+	LATaskQueueSize int
 
 	MaxRetryNotification int
 
@@ -36,16 +33,16 @@ type Config struct {
 	ProviderEncryptionActiveKeyID string
 	ProviderEncryptionKeys        string
 
-	APNSEndpoint        string // test override; empty = real APNs
-	APNSClientPool      int    // HTTP clients in the push APNs pool (~1000 streams each)
-	APNSMaxConcurrent   int    // cap on in-flight push APNs requests; 0 = pool * 900
-	LAAPNSClientPool    int    // HTTP clients in the Live Activity APNs pool
-	LAAPNSMaxConcurrent int    // cap on in-flight Live Activity APNs requests; 0 = pool * 900
+	APNSEndpoint        string
+	APNSClientPool      int
+	APNSMaxConcurrent   int
+	LAAPNSClientPool    int
+	LAAPNSMaxConcurrent int
 
-	FCMClientPool      int // HTTP clients in the push FCM pool (~100 streams each)
-	FCMMaxConcurrent   int // cap on in-flight push FCM requests
-	LAFCMClientPool    int // HTTP clients in the Live Activity FCM pool
-	LAFCMMaxConcurrent int // cap on in-flight Live Activity FCM requests
+	FCMClientPool      int
+	FCMMaxConcurrent   int
+	LAFCMClientPool    int
+	LAFCMMaxConcurrent int
 }
 
 func Load() *Config {

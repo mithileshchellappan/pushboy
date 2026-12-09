@@ -6,7 +6,7 @@ The public liveness check requires no credentials. Other `/v1` operations requir
 
 ## Requirements
 
-- Go 1.24+ for source builds
+- Go 1.24.4 or newer for source builds
 - Postgres 16 or compatible Postgres server
 - Docker and Docker Compose, if you want the containerized path
 
@@ -14,37 +14,30 @@ APNs and FCM credentials are optional for local API setup. You can create users 
 
 ## Option 1: Docker Compose
 
-Docker Compose is the fastest way to try Pushboy with Postgres.
-
-Use the setup script:
+To use the tenant API in this guide, install `main` and run the Compose command the installer prints:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | PUSHBOY_VERSION=main sh
 ```
 
-Run the command printed by the installer. Set `PUSHBOY_VERSION` to a release tag to select its checked-out configuration and matching image. The installer saves that selection in `.env` for future `docker compose up` commands. Installations that link to the same settings file share its release selection. The release notes also list the image digest for deployments that pin by digest.
-
-Set `PUSHBOY_VERSION=main` in the installer to clear the release image selection and build from source. You can also clone the repository manually:
+You can also build from a checkout:
 
 ```bash
 git clone https://github.com/mithileshchellappan/pushboy.git
 cd pushboy
-docker compose up --build
+docker compose up -d --build
 ```
 
-Check the server:
+After startup, [bootstrap your tenant](#tenant-bootstrap) and [verify API access](#verify-api-setup). Compose stores PostgreSQL data in a named volume.
+
+Omitting `PUSHBOY_VERSION` installs the latest published release. For `v0.1.0`, use the [release-specific setup and verification instructions](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md#verify-api-setup). To pin a release, set `PUSHBOY_VERSION` to its tag. The installer saves the image selection in `.env`; deployments sharing that file share the selection. Release notes also list image digests.
+
+To use an existing PostgreSQL server with a standalone container, set `DATABASE_URL` in `.env` to an address reachable from the container (`host.docker.internal` for a macOS host):
 
 ```bash
-curl http://localhost:8080/v1/ping
+docker build -t pushboy:dev .
+docker run --rm -p 8080:8080 --env-file .env pushboy:dev
 ```
-
-Expected response:
-
-```text
-pong
-```
-
-Compose creates a local PostgreSQL database. Tenant provider routes use encrypted credentials stored in PostgreSQL.
 
 ## Option 2: Local Go Process
 
@@ -381,7 +374,7 @@ Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID
 
 Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
 
-Reconfirming an active endpoint with the same provider route and token keeps its pending deliveries eligible. Pushboy skips recipients after an ownership change, token or route rotation, or registration invalidation, even if the invalidated endpoint is reactivated before delivery. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt. If your database contains encrypted tenant provider credentials, retain their key IDs and values in a separate secret store for as long as backups reference them.
+Reconfirming an active endpoint with the same provider route and token keeps its pending deliveries eligible. Pushboy skips recipients after an ownership change, token or route rotation, or registration invalidation, even if the invalidated endpoint is reactivated before delivery. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt.
 
 ## Topic membership
 
@@ -450,7 +443,7 @@ curl -fsS "$device_url/push-registration" \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```
 
-The GET request requires `read` and returns the current registration's ID, version, and validity. Pushboy uses `confirmedAt` as the cutoff for dated provider rejections. It normally records the last accepted registration or confirmation. For registrations with incomplete history before migration 25, it can record that upgrade's time. For later confirmation or rotation, supply the current ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale ownership or registration version returns HTTP 409.
+The GET request requires `read` and returns the current registration's ID, version, and validity. Pushboy uses `confirmedAt` as the cutoff for dated provider rejections. It normally records the last accepted registration or confirmation. For registrations with incomplete history before migration 25, it can record that upgrade's time. For later confirmation or rotation, supply the current ID and version as `expectedRegistrationId` and `expectedRegistrationVersion`. A stale registration version returns HTTP 409.
 
 An invalid registration can also include `invalidatedAt` and `invalidationReason`. The reason is `provider_invalid_token` for a definitive provider rejection, `backend_request` for an explicit invalidation, or `endpoint_claimed` after a reinstall claim. Older invalid registrations keep their original state and may lack these details. A new accepted confirmation makes the registration valid again and clears its invalidation details. Replaying a previous confirmation preserves the current state.
 
@@ -646,17 +639,10 @@ The pre-tenant deployment's throughput settings are recorded in `deploy/producti
 
 ## Verify API Setup
 
-Health check:
+The liveness endpoint returns `pong`. After [bootstrap](#tenant-bootstrap), the second command lists topics for the authenticated tenant:
 
 ```bash
-curl http://localhost:8080/v1/ping
-```
-
-To verify authenticated user management, follow the [tenant user API examples](#tenant-user-api).
-
-List topics for the authenticated tenant:
-
-```bash
+curl -fsS http://localhost:8080/v1/ping
 curl -fsS http://localhost:8080/v1/topics \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 ```

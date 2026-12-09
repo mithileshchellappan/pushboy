@@ -41,8 +41,7 @@ func (m *MasterWorker[J, T]) SetOnStart(fn func(J)) {
 	m.onStart = fn
 }
 
-// SetOnSettled registers a callback invoked once when a delivery reaches final
-// settlement (acknowledged, dead-lettered, or abandoned on shutdown), not between retries.
+// SetOnSettled runs once per delivery after its final attempt.
 func (m *MasterWorker[J, T]) SetOnSettled(fn func(J)) {
 	m.onSettled = fn
 }

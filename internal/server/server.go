@@ -172,7 +172,6 @@ func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) {
 	}
 }
 
-// Health check
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("pong"))
 }
@@ -280,7 +279,6 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 	jobItem := model.JobItem{
 		ID:       job.ID,
 		JobType:  model.JobTypePush,
-		MaxRetry: 3,
 		Payload:  &payload,
 		TenantID: tenantID,
 		UserID:   job.UserID,
