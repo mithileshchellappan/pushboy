@@ -8,21 +8,15 @@ Pushboy is a self-hosted Go service for push notifications over APNs and FCM. Ea
 
 ## Quick Start
 
-To install the latest release with Docker Compose, run the installer and follow the command it prints:
+To run the tenant API with Docker Compose, install the development branch and run the command the installer prints:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | PUSHBOY_VERSION=main sh
 ```
 
-Set `PUSHBOY_VERSION` to a release tag to pin a version. The [v0.1.0 release](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0) predates the tenant API documented here. To try the current API from a checkout:
+Once `curl -fsS http://localhost:8080/v1/ping` returns `pong`, [bootstrap your first tenant and server key](docs/setup.md#tenant-bootstrap). See the [setup guide](docs/setup.md) for a manual checkout, local Go process, or provider credentials. Follow the [upgrade procedure](docs/setup.md#upgrade-and-rollback) before starting against an older database.
 
-```bash
-git clone https://github.com/mithileshchellappan/pushboy.git
-cd pushboy
-docker compose up -d --build
-```
-
-Once `curl -fsS http://localhost:8080/v1/ping` returns `pong`, [bootstrap your first tenant and server key](docs/setup.md#tenant-bootstrap). Use the [setup guide](docs/setup.md) for a local Go process, release binaries, and provider credentials. Follow the [upgrade procedure](docs/setup.md#upgrade-and-rollback) before starting against an older database. The 0.x releases may introduce breaking changes.
+For the published single-tenant release, follow the [v0.1.0 setup guide](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md). The 0.x releases may introduce breaking changes.
 
 ## Configuration
 

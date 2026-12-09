@@ -14,23 +14,23 @@ APNs and FCM credentials are optional for local API setup. You can create users 
 
 ## Option 1: Docker Compose
 
-Use the setup script to install a release with its PostgreSQL container:
+To use the tenant API in this guide, install `main` and run the Compose command the installer prints:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mithileshchellappan/pushboy/main/scripts/setup.sh | PUSHBOY_VERSION=main sh
 ```
 
-Run the command printed by the installer. Set `PUSHBOY_VERSION` to a release tag to select its checked-out configuration and matching image. The installer saves that selection in `.env` for future `docker compose up` commands. Installations that link to the same settings file share its release selection. The release notes also list the image digest for deployments that pin by digest.
-
-Set `PUSHBOY_VERSION=main` in the installer to clear the release image selection and build from source. You can also clone the repository manually:
+You can also build from a checkout:
 
 ```bash
 git clone https://github.com/mithileshchellappan/pushboy.git
 cd pushboy
-docker compose up --build
+docker compose up -d --build
 ```
 
-After startup, [check the API](#verify-api-setup). Compose stores PostgreSQL data in a named volume.
+After startup, [bootstrap your tenant](#tenant-bootstrap) and [verify API access](#verify-api-setup). Compose stores PostgreSQL data in a named volume.
+
+Omitting `PUSHBOY_VERSION` installs the latest published release. For `v0.1.0`, use the [release-specific setup and verification instructions](https://github.com/mithileshchellappan/pushboy/blob/v0.1.0/docs/setup.md#verify-api-setup). To pin a release, set `PUSHBOY_VERSION` to its tag. The installer saves the image selection in `.env`; deployments sharing that file share the selection. Release notes also list image digests.
 
 To use an existing PostgreSQL server with a standalone container, set `DATABASE_URL` in `.env` to an address reachable from the container (`host.docker.internal` for a macOS host):
 
