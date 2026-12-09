@@ -20,6 +20,7 @@ const (
 	defaultHandoffPruneInterval = 5 * time.Minute
 	defaultHandoffRetention     = 24 * time.Hour
 	defaultHandoffPruneLimit    = 500
+	handoffPruneCatchupInterval = 5 * time.Second
 	maxHandoffPruneBatches      = 20
 	maxHandoffRetryBackoff      = 30 * time.Second
 	handoffAttemptTimeout       = 2 * time.Second
@@ -100,9 +101,10 @@ func NewHandoffRelay(store handoffRelayStore, jobPipeline pipeline.Pipeline[mode
 func (r *HandoffRelay) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
-	r.wg.Add(2)
-	go r.run(runCtx, r.relayPushOnce, true)
-	go r.run(runCtx, r.relayLiveActivityOnce, false)
+	r.wg.Add(3)
+	go r.run(runCtx, r.relayPushOnce)
+	go r.run(runCtx, r.relayLiveActivityOnce)
+	go r.runPruning(runCtx)
 }
 
 func (r *HandoffRelay) Stop() {
@@ -114,16 +116,10 @@ func (r *HandoffRelay) Stop() {
 	r.wg.Wait()
 }
 
-func (r *HandoffRelay) run(ctx context.Context, relayOnce func(context.Context), prune bool) {
+func (r *HandoffRelay) run(ctx context.Context, relayOnce func(context.Context)) {
 	defer r.wg.Done()
 	pollTicker := time.NewTicker(r.pollInterval)
 	defer pollTicker.Stop()
-	var pruneTicks <-chan time.Time
-	if prune {
-		pruneTicker := time.NewTicker(r.pruneInterval)
-		defer pruneTicker.Stop()
-		pruneTicks = pruneTicker.C
-	}
 
 	relayOnce(ctx)
 	for {
@@ -132,8 +128,24 @@ func (r *HandoffRelay) run(ctx context.Context, relayOnce func(context.Context),
 			return
 		case <-pollTicker.C:
 			relayOnce(ctx)
-		case <-pruneTicks:
-			r.PruneOnce(ctx)
+		}
+	}
+}
+
+func (r *HandoffRelay) runPruning(ctx context.Context) {
+	defer r.wg.Done()
+	timer := time.NewTimer(r.pruneInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			delay := r.pruneInterval
+			if r.PruneOnce(ctx) {
+				delay = handoffPruneCatchupInterval
+			}
+			timer.Reset(delay)
 		}
 	}
 }
@@ -288,10 +300,10 @@ func (r *HandoffRelay) recordFailure(ctx context.Context, handoff storage.QueueH
 	}
 }
 
-func (r *HandoffRelay) PruneOnce(ctx context.Context) {
+func (r *HandoffRelay) PruneOnce(ctx context.Context) (batchBudgetExhausted bool) {
 	for range maxHandoffPruneBatches {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		pruned, err := r.store.PrunePublishedQueueHandoffs(pruneCtx, r.retention, defaultHandoffPruneLimit)
@@ -300,12 +312,13 @@ func (r *HandoffRelay) PruneOnce(ctx context.Context) {
 			if ctx.Err() == nil {
 				log.Printf("Handoff relay prune error: %v", err)
 			}
-			return
+			return false
 		}
 		if pruned < defaultHandoffPruneLimit {
-			return
+			return false
 		}
 	}
+	return true
 }
 
 func handoffRetryBackoff(attemptCount int) time.Duration {

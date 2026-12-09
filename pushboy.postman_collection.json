@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "pushboy-api-collection",
 		"name": "Pushboy API",
-		"description": "Tenant-scoped users, installation and push registration lifecycle, topics, user and topic notifications, provider routes, and public APNs Live Activity channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
+		"description": "Tenant-scoped users, installation and push registration lifecycle, topics, user and topic notifications, provider routes, and APNs broadcast channels. Set tenantServerKey to a backend key for one tenant. Use the same key and collection variables throughout each flow.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -955,11 +955,11 @@
 			]
 		},
 		{
-			"name": "Public Live Activity Channels",
+			"name": "APNs Broadcast Channels",
 			"description": "Set activityID and providerConfigID for the public activity and APNs route. The route and topicID must belong to the same tenant as the key.",
 			"item": [
 				{
-					"name": "Provision Public Channel",
+					"name": "Provision Broadcast Channel",
 					"request": {
 						"method": "PUT",
 						"header": [
@@ -983,7 +983,7 @@
 					"response": []
 				},
 				{
-					"name": "Get Public Channel",
+					"name": "Get Broadcast Channel",
 					"request": {
 						"method": "GET",
 						"header": [
@@ -999,7 +999,7 @@
 					"response": []
 				},
 				{
-					"name": "Delete Public Channel",
+					"name": "Delete Broadcast Channel",
 					"request": {
 						"method": "DELETE",
 						"header": [
@@ -1010,7 +1010,7 @@
 							"host": ["{{baseUrl}}"],
 							"path": ["v1", "live-activity", "channels", "{{activityID}}"]
 						},
-						"description": "Requires providers:manage scope. Deletes the public APNs channel and its mapping."
+						"description": "Requires providers:manage scope. Deletes the APNs broadcast channel and its mapping."
 					},
 					"response": []
 				}

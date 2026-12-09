@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/openapi.yaml)
 
-Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, normal push and Live Activity registrations, topics, user and topic notifications and receipts, provider routes, private Live Activities, and public APNs Live Activity channels.
+Pushboy is a self-hosted Go service for push notifications over APNs and FCM. The development branch's authenticated `/v1` API manages tenant users, installation enrollment and account changes, normal push and Live Activity registrations, topics, user and topic notifications and receipts, provider routes, Live Activities, and APNs broadcast channels.
 
 For the API that predates tenant authentication, use the [v0.1.0 release and its documentation](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for development endpoints and the [setup guide](docs/setup.md#upgrade-and-rollback) before moving an existing database.
 
@@ -15,7 +15,7 @@ For the API that predates tenant authentication, use the [v0.1.0 release and its
 - [Project Status](#project-status) - current release scope
 - [Quick Start](#quick-start) - run the service locally
 - [Setup Guide](docs/setup.md) - detailed Docker, Postgres, APNS, and FCM setup
-- [Public APNs channel management](docs/setup.md#public-live-activity-channel-recovery) - provision, inspect, and delete channels
+- [APNs broadcast channel management](docs/setup.md#apns-broadcast-channels) - provision, inspect, and delete channels
 - [Docker](#docker) - build and run the container
 - [Configuration](#configuration) - environment variables
 - [API Examples](#api-examples) - common curl flows
@@ -33,7 +33,7 @@ APNS and FCM deliver to devices, but most apps still need a backend layer that o
 
 - Manages users, installations, provider registrations, and topic memberships within each tenant.
 - Schedules user and topic push notifications and records their delivery receipts in PostgreSQL.
-- Dispatches installation-bound Live Activities and manages public APNs broadcast channels.
+- Sends Live Activities to the eligible installations of a user or topic and manages APNs broadcast channels.
 - Runs as a single Go binary or Docker container. The [OpenAPI document](docs/openapi.yaml) describes the HTTP API.
 
 ## Project Status
@@ -141,19 +141,19 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
 | `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |
-| `LA_WORKER_COUNT` | `5` | Private Live Activity fanout workers. |
-| `LA_SENDER_COUNT` | `300` | Private Live Activity sender workers. |
-| `LA_JOB_QUEUE_SIZE` | `1000` | Buffer for pending private Live Activity jobs. |
-| `LA_TASK_QUEUE_SIZE` | `5000` | Buffer between private Live Activity fanout and senders. |
-| `LA_QUEUE_SIZE` | unset | Compatibility fallback for either private Live Activity queue when its dedicated setting is omitted. |
+| `LA_WORKER_COUNT` | `5` | Live Activity fanout workers. |
+| `LA_SENDER_COUNT` | `300` | Live Activity sender workers. |
+| `LA_JOB_QUEUE_SIZE` | `1000` | Buffer for pending Live Activity jobs. |
+| `LA_TASK_QUEUE_SIZE` | `5000` | Buffer between Live Activity fanout and senders. |
+| `LA_QUEUE_SIZE` | unset | Compatibility fallback for either Live Activity queue when its dedicated setting is omitted. |
 | `MAX_RETRY_NOTIFICATION` | `3` | Provider retries after the initial APNs or FCM attempt. |
 | `APNS_CLIENT_POOL` | `8` | Push-lane APNs HTTP/2 transports per provider route. |
 | `APNS_MAX_CONCURRENT` | `0` | Push-lane APNs in-flight cap. A value of `0` derives it from the pool size. |
-| `LA_APNS_CLIENT_POOL` | `APNS_CLIENT_POOL` | APNs transports for private Live Activities and channel management. |
+| `LA_APNS_CLIENT_POOL` | `APNS_CLIENT_POOL` | APNs transports for Live Activities and channel management. |
 | `LA_APNS_MAX_CONCURRENT` | `APNS_MAX_CONCURRENT` | APNs Live Activity in-flight cap. |
 | `FCM_CLIENT_POOL` | `4` | Push-lane FCM HTTP transports per provider route. |
 | `FCM_MAX_CONCURRENT` | `360` | Push-lane FCM in-flight cap. A value of `0` derives it from the pool size. |
-| `LA_FCM_CLIENT_POOL` | `FCM_CLIENT_POOL` | FCM transports per private Live Activity provider route. |
+| `LA_FCM_CLIENT_POOL` | `FCM_CLIENT_POOL` | FCM transports per Live Activity provider route. |
 | `LA_FCM_MAX_CONCURRENT` | `FCM_MAX_CONCURRENT` | FCM Live Activity in-flight cap. |
 | `APNS_ENDPOINT` | empty | Test-only APNs endpoint override. Leave unset for normal operation. |
 
@@ -161,7 +161,7 @@ The installer reads `PUSHBOY_VERSION` when choosing a checkout. It writes `PUSHB
 
 ## API Examples
 
-Examples for the global token, subscription, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints and the [setup guide](docs/setup.md#live-activity-registrations) to register Live Activity endpoints and configure auto-start. The [private Live Activity example](docs/setup.md#private-live-activities) shows how to start an activity, bind its update token, and read dispatch results.
+Examples for the global token, subscription, and Live Activity job routes apply to [v0.1.0](https://github.com/mithileshchellappan/pushboy/tree/v0.1.0). Use the [current OpenAPI specification](docs/openapi.yaml) for tenant endpoints and the [setup guide](docs/setup.md#live-activity-registrations) to register Live Activity endpoints and configure auto-start. The [Live Activity example](docs/setup.md#live-activities) shows how to start an activity, bind its update token, and read dispatch results.
 
 Create, list, fetch, and delete tenant users with a backend bearer key. Pushboy assigns each tenant user a UUID. See the [tenant user API examples](docs/setup.md#tenant-user-api).
 
@@ -318,7 +318,7 @@ flowchart LR
     Activities -->|settle attempts| DB
 ```
 
-PostgreSQL stores jobs, recipients, and receipts. One Pushboy process runs separate queues and worker pools for normal push and private Live Activities. Each send rechecks its provider route and recipient before calling APNs or FCM. The public channel management routes provision and delete APNs channels directly.
+PostgreSQL stores jobs, recipients, and receipts. One Pushboy process runs separate queues and worker pools for normal push and Live Activities. Each send rechecks its provider route and recipient before calling APNs or FCM. The channel management routes provision and delete APNs broadcast channels directly.
 
 ## Comparison
 
@@ -349,7 +349,7 @@ The API spec lives at [docs/openapi.yaml](docs/openapi.yaml).
 ## Documentation
 
 - [Setup guide](docs/setup.md)
-- [Public APNs channel management and recovery](docs/setup.md#public-live-activity-channel-recovery)
+- [APNs broadcast channel management and recovery](docs/setup.md#apns-broadcast-channels)
 - [OpenAPI spec](docs/openapi.yaml)
 - [Postman collection](pushboy.postman_collection.json)
 - [Security policy](SECURITY.md)

@@ -307,13 +307,18 @@ var (
 
 func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
 	return fmt.Sprintf(`
-		WITH recipient AS MATERIALIZED (
+		WITH receipt AS MATERIALIZED (
+			SELECT job_id, tenant_id, device_id, ownership_version, token_id, registration_id, registration_version,
+				provider_config_id, credential_version, normal_membership_id, user_uid, claim_id, status
+			FROM delivery_receipts
+			WHERE tenant_id = $1 AND job_id = $2 AND id = $3
+		), recipient AS MATERIALIZED (
 			SELECT r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
 				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id,
 				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid
-			FROM delivery_receipts r
+			FROM receipt r
 			JOIN publish_jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id
-			WHERE r.tenant_id = $1 AND r.job_id = $2 AND r.id = $3 AND r.claim_id = $4 AND r.status = 'SENDING'
+			WHERE r.claim_id = $4 AND r.status = 'SENDING'
 		), installation AS MATERIALIZED (
 			SELECT r.* FROM recipient r
 			JOIN tenant_devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id AND d.user_uid = r.user_uid

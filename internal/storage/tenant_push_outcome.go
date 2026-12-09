@@ -5,11 +5,93 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
+
+const tenantPushSuccessBatchLimit = 1000
+
+func (s *PostgresStore) applyTenantPushSuccesses(ctx context.Context, receipts []model.DeliveryReceipt) error {
+	type jobKey struct {
+		tenantID uuid.UUID
+		jobID    string
+	}
+	var jobs []jobKey
+	byJob := make(map[jobKey][]model.DeliveryReceipt)
+	for _, receipt := range receipts {
+		if receipt.ClaimID == uuid.Nil {
+			continue
+		}
+		key := jobKey{receipt.TenantID, receipt.JobID}
+		if byJob[key] == nil {
+			jobs = append(jobs, key)
+		}
+		byJob[key] = append(byJob[key], receipt)
+	}
+	for _, job := range jobs {
+		if err := s.applyTenantPushJobSuccesses(ctx, job.tenantID, job.jobID, byJob[job]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *PostgresStore) applyTenantPushJobSuccesses(ctx context.Context, tenantID uuid.UUID, jobID string, receipts []model.DeliveryReceipt) error {
+	receiptIDs := make([]string, 0, len(receipts))
+	claimIDs := make([]uuid.UUID, 0, len(receipts))
+	dispatchedAt := make([]time.Time, 0, len(receipts))
+	for _, receipt := range receipts {
+		receiptIDs = append(receiptIDs, receipt.ID)
+		claimIDs = append(claimIDs, receipt.ClaimID)
+		dispatchedAt = append(dispatchedAt, requiredTime(receipt.DispatchedAt))
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	locked, err := lockTenantPushOutcomeJob(ctx, tx, tenantID, jobID)
+	if !locked || err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		WITH input AS (
+			SELECT DISTINCT ON (receipt_id, claim_id) receipt_id, claim_id, dispatched_at
+			FROM unnest($3::text[], $4::uuid[], $5::timestamptz[])
+				WITH ORDINALITY AS u(receipt_id, claim_id, dispatched_at, position)
+			ORDER BY receipt_id, claim_id, position
+		), succeeded AS (
+			UPDATE delivery_receipts r SET status = 'SUCCESS', status_reason = NULL, dispatched_at = i.dispatched_at
+			FROM input i
+			WHERE r.tenant_id = $1 AND r.job_id = $2 AND r.id = i.receipt_id
+				AND r.claim_id = i.claim_id AND r.status = 'SENDING'
+			RETURNING 1
+		), counts AS (
+			SELECT count(*) AS added FROM succeeded
+		), settlement AS (
+			SELECT c.added, j.completed_at IS NULL AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
+				AND j.total_count - (j.success_count::bigint + j.failure_count + j.skipped_count + j.unknown_count)
+					BETWEEN 1 AND c.added AS complete
+			FROM publish_jobs j CROSS JOIN counts c
+			WHERE j.tenant_id = $1 AND j.id = $2 AND c.added > 0
+		)
+		UPDATE publish_jobs j SET success_count = j.success_count + s.added,
+			status = CASE WHEN s.complete AND j.status <> 'FAILED' THEN 'COMPLETED' ELSE j.status END,
+			completed_at = CASE WHEN s.complete THEN clock_timestamp() ELSE j.completed_at END
+		FROM settlement s WHERE j.tenant_id = $1 AND j.id = $2`,
+		tenantID, jobID, pq.Array(receiptIDs), pq.Array(claimIDs), pq.Array(dispatchedAt))
+	if err != nil {
+		return fmt.Errorf("record tenant push successes: %w", err)
+	}
+	return tx.Commit()
+}
 
 func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt model.DeliveryReceipt) error {
 	status, reason := tenantPushReceiptResult(receipt)
@@ -23,15 +105,9 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 	}
 	defer tx.Rollback()
 
-	var locked int
-	err = tx.QueryRowContext(ctx, `
-		SELECT 1 FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`,
-		receipt.TenantID, receipt.JobID).Scan(&locked)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("lock tenant push job for outcome: %w", err)
+	locked, err := lockTenantPushOutcomeJob(ctx, tx, receipt.TenantID, receipt.JobID)
+	if !locked || err != nil {
+		return err
 	}
 	var tokenID string
 	err = tx.QueryRowContext(ctx, `
@@ -70,7 +146,6 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE publish_jobs SET
-			success_count = success_count + ($3 = 'SUCCESS')::integer,
 			failure_count = failure_count + ($3 = 'FAILED')::integer,
 			skipped_count = skipped_count + ($3 = 'SKIPPED')::integer,
 			unknown_count = unknown_count + ($3 = 'UNKNOWN')::integer
@@ -83,10 +158,22 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 	return tx.Commit()
 }
 
+func lockTenantPushOutcomeJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string) (bool, error) {
+	var locked int
+	err := tx.QueryRowContext(ctx, `
+		SELECT 1 FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`,
+		tenantID, jobID).Scan(&locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock tenant push job for outcome: %w", err)
+	}
+	return true, nil
+}
+
 func tenantPushReceiptResult(receipt model.DeliveryReceipt) (model.DeliveryStatus, string) {
 	switch receipt.Status {
-	case model.DeliveryStatusSuccess:
-		return receipt.Status, ""
 	case model.DeliveryStatusSkipped:
 		return receipt.Status, model.TenantPushReasonRecipientStale
 	case model.DeliveryStatusUnknown:
