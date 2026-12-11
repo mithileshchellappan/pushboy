@@ -62,7 +62,7 @@ The bundled Compose service waits up to `4m15s` for Pushboy to exit. If you chan
 After selecting the new source revision or release tag and completing any required migrations, recreate the service with the command for your installation. With the default 120-second phases, `--timeout 255` gives the outgoing container time to drain. Increase the timeout in seconds if the outgoing process uses longer phases. Follow the [upgrade and rollback procedure](docs/setup.md#upgrade-and-rollback).
 
 - For a source checkout, run `docker compose up -d --build --timeout 255 pushboy`
-- For a release image, run `docker compose up -d --no-build --timeout 255 pushboy`
+- For the release image selected by the installer's `PUSHBOY_IMAGE` in `.env`, run `docker compose up -d --no-build --timeout 255 pushboy`
 
 ## API Examples
 
