@@ -70,12 +70,7 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 	var retryQueue, closedBatches [][]pendingOutcome[O]
 
 	flushBatch := func() {
-		if len(batch) == 0 {
-			return
-		}
-		if o.dlqPipeline.Closed() {
-			closedBatches = append(closedBatches, batch)
-			batch = make([]pendingOutcome[O], 0, o.queueSize)
+		if len(batch) == 0 || o.dlqPipeline.Closed() {
 			return
 		}
 		retries := o.processChunkQueue(ctx, [][]pendingOutcome[O]{batch}, true, maxOutcomeBisectCalls)
@@ -103,6 +98,11 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 				}
 				log.Printf("Outcome receive error: %v", err)
 				continue
+			}
+			// Keep the newest closed-queue batch for its first write at the front of the drain.
+			if len(batch) == o.queueSize {
+				closedBatches = append(closedBatches, batch)
+				batch = make([]pendingOutcome[O], 0, o.queueSize)
 			}
 			batch = append(batch, pendingOutcome[O]{delivery: delivery})
 			if len(batch) >= o.queueSize {
