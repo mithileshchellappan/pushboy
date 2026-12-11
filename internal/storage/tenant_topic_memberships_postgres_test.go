@@ -27,7 +27,7 @@ func TestTenantTopicMembershipRetryOrderAndTopicDeletion(t *testing.T) {
 	}
 	list := func(want int) []TenantTopicMembership {
 		t.Helper()
-		got, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID)
+		got, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID, TopicListQuery{})
 		if err != nil || len(got) != want {
 			t.Fatalf("memberships = %+v, error = %v, want %d memberships", got, err, want)
 		}
@@ -86,7 +86,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		memberships, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID)
+		memberships, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID, TopicListQuery{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,7 +122,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 	if err := store.SetTenantTopicMembership(ctx, tenantID, user.UID, "alerts", TopicMembershipLaneAll, true); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("subscribe deleted user: %v", err)
 	}
-	if _, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID); !errors.Is(err, Errors.NotFound) {
+	if _, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID, TopicListQuery{}); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("list deleted user memberships: %v", err)
 	}
 }

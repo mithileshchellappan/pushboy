@@ -293,7 +293,7 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		s.enqueueImmediateJob(r, jobItem)
 	}
 
-	s.respond(w, r, map[string]string{"status": "queued", "job_id": job.ID}, http.StatusAccepted)
+	s.respond(w, r, map[string]string{"status": "queued", "job_id": job.ID, "job_status": string(job.Status)}, http.StatusAccepted)
 }
 
 func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {

@@ -126,6 +126,40 @@ func TestTenantTopicMembershipHTTP(t *testing.T) {
 
 	request(http.MethodPut, member+"?lane=liveActivity", writeKey, "", http.StatusNoContent)
 	membership(false, true)
+	request(http.MethodPost, "/v1/topics", admin, `{"id":"second","name":"Second"}`, http.StatusCreated)
+	request(http.MethodPut, topics+"/second", writeKey, "", http.StatusNoContent)
+	for _, tc := range []struct{ path, otherPath, idKey string }{
+		{"/v1/topics", "/v1/topics", "ID"}, {topics, otherUser + "/topics", "topicId"},
+	} {
+		t.Run(tc.idKey, func(t *testing.T) {
+			getPage := func(path string) listResponse[map[string]any] {
+				t.Helper()
+				raw := request(http.MethodGet, path, readKey, "", http.StatusOK)
+				var page listResponse[map[string]any]
+				if err := json.Unmarshal([]byte(raw), &page); err != nil {
+					t.Fatal(err)
+				}
+				return page
+			}
+			first := getPage(tc.path + "?limit=1")
+			if len(first.Items) != 1 || first.Items[0][tc.idKey] != topicID || !first.HasMore || first.NextCursor == "" {
+				t.Fatalf("first page = %+v", first)
+			}
+			second := getPage(tc.path + "?limit=1&cursor=" + first.NextCursor)
+			if len(second.Items) != 1 || second.Items[0][tc.idKey] != "second" || second.HasMore || second.NextCursor != "" {
+				t.Fatalf("second page = %+v", second)
+			}
+			request(http.MethodGet, tc.otherPath+"?cursor="+first.NextCursor, otherKey, "", http.StatusBadRequest)
+			request(http.MethodGet, tc.path+"?cursor=invalid!", readKey, "", http.StatusBadRequest)
+			request(http.MethodGet, tc.path+"?limit=201", readKey, "", http.StatusBadRequest)
+			request(http.MethodGet, tc.path+"?limit=1&limit=2", readKey, "", http.StatusBadRequest)
+			var all []map[string]any
+			if err := json.Unmarshal([]byte(request(http.MethodGet, tc.path, readKey, "", http.StatusOK)), &all); err != nil || len(all) != 2 {
+				t.Fatalf("unpaged array: %v, %v", all, err)
+			}
+		})
+	}
+
 	request(http.MethodDelete, user, admin, "", http.StatusNoContent)
 	request(http.MethodGet, topics, readKey, "", http.StatusNotFound)
 	request(http.MethodPut, member, writeKey, "", http.StatusNotFound)
