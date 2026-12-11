@@ -2,7 +2,7 @@
 set -eu
 
 unset COMPOSE_FILE COMPOSE_DISABLE_ENV_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
-unset PUSHBOY_COMPOSE_SERVICE PUSHBOY_IMAGE
+unset PUSHBOY_COMPOSE_SERVICE PUSHBOY_IMAGE SHUTDOWN_TIMEOUT_SECONDS PUSHBOY_STOP_GRACE_PERIOD
 fixture="$(mktemp -d)"
 settings_dir="$fixture/shared"
 mkdir "$settings_dir"
@@ -65,6 +65,7 @@ test "$(git -C "$install" rev-parse HEAD)" = "$release_revision"
 printf 'FCM_KEY_PATH=keys/later.json\n' >> "$settings"
 config | jq -e '.services.pushboy |
   .image == "ghcr.io/mithileshchellappan/pushboy:v0.1.0" and (has("build") | not) and
+  .stop_grace_period == "4m15s" and .environment.SHUTDOWN_TIMEOUT_SECONDS == "120" and
   .environment.FCM_KEY_PATH == "keys/later.json" and .environment.APNS_TEAM_ID == "from-local-override"'
 
 ln "$settings" "$fixture/unmodified.env"
@@ -98,10 +99,11 @@ test "$(git -C "$install" rev-parse HEAD)" = "$main_revision"
 if grep -q '^PUSHBOY_\(IMAGE\|COMPOSE_SERVICE\)=' "$settings"; then
   exit 1
 fi
-printf 'PROVIDER_ENCRYPTION_ACTIVE_KEY_ID=key.later\n' >> "$settings"
+printf 'PROVIDER_ENCRYPTION_ACTIVE_KEY_ID=key.later\nSHUTDOWN_TIMEOUT_SECONDS=180\nPUSHBOY_STOP_GRACE_PERIOD=6m15s\n' >> "$settings"
 chmod 550 "$settings_dir"
 setup main
 config | jq -e '.services.pushboy |
+  .stop_grace_period == "6m15s" and .environment.SHUTDOWN_TIMEOUT_SECONDS == "180" and
   has("build") and .environment.PROVIDER_ENCRYPTION_ACTIVE_KEY_ID == "key.later" and .environment.APNS_TEAM_ID == "from-local-override"'
 
 PUSHBOY_VERSION=v0.1.0 PUSHBOY_HOME="$fixture/fresh" PUSHBOY_REPO_URL="$origin" sh scripts/setup.sh > /dev/null

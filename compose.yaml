@@ -20,6 +20,7 @@ services:
       file: compose.pushboy.yaml
       service: ${PUSHBOY_COMPOSE_SERVICE:-source}
     image: ${PUSHBOY_IMAGE:-${COMPOSE_PROJECT_NAME}-pushboy}
+    stop_grace_period: "${PUSHBOY_STOP_GRACE_PERIOD:-4m15s}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -30,6 +31,7 @@ services:
       DATABASE_MAX_OPEN_CONNS: "${DATABASE_MAX_OPEN_CONNS:-50}"
       PROVIDER_ENCRYPTION_ACTIVE_KEY_ID: "${PROVIDER_ENCRYPTION_ACTIVE_KEY_ID:-}"
       PROVIDER_ENCRYPTION_KEYS: "${PROVIDER_ENCRYPTION_KEYS:-}"
+      SHUTDOWN_TIMEOUT_SECONDS: "${SHUTDOWN_TIMEOUT_SECONDS:-120}"
       WORKER_COUNT: "10"
       SENDER_COUNT: "200"
       JOB_QUEUE_SIZE: "1000"

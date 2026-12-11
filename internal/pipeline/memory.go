@@ -156,6 +156,13 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 	}
 }
 
+// Closed reports when producers have stopped even if Receive still has buffered deliveries.
+func (p *MemoryPipeline[T]) Closed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
+}
+
 func (p *MemoryPipeline[T]) Close(ctx context.Context) error {
 	p.once.Do(func() {
 		p.mu.Lock()
