@@ -106,18 +106,19 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		flushBatch()
 	}
 
-	drainCtx := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		drainCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-	}
 	pending := retryQueue
 	if len(batch) > 0 {
 		pending = append(pending, batch)
 	}
-	for len(pending) > 0 && drainCtx.Err() == nil {
-		pending = o.processChunkQueue(drainCtx, pending)
+	for len(pending) > 0 && ctx.Err() == nil {
+		pending = o.processChunkQueue(ctx, pending)
+	}
+	if len(pending) > 0 {
+		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		for len(pending) > 0 && drainCtx.Err() == nil {
+			pending = o.processChunkQueue(drainCtx, pending)
+		}
 	}
 	for _, chunk := range pending {
 		log.Printf("Outcome drain timed out with %d unsettled deliveries", len(chunk))
@@ -145,6 +146,10 @@ func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pend
 			continue
 		} else {
 			log.Printf("Error processing outcome batch (%d items): %v", len(chunk), err)
+		}
+		if ctx.Err() != nil {
+			remaining = append(remaining, chunk)
+			return append(remaining, queue...)
 		}
 		if len(chunk) == 1 {
 			item := chunk[0]
@@ -178,10 +183,7 @@ func ackPendingOutcomes[O any](ctx context.Context, chunk []pendingOutcome[O]) {
 }
 
 func nackPendingOutcome[O any](ctx context.Context, item pendingOutcome[O]) {
-	if ctx.Err() != nil {
-		return
-	}
-	nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
+	nackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryNackTimeout)
 	defer cancel()
 	requeued, err := item.delivery.Nack(nackCtx, nil)
 	if err != nil {
@@ -201,23 +203,15 @@ func trimRetryQueue[O any](ctx context.Context, queue [][]pendingOutcome[O], max
 	}
 	excess := total - maxItems
 	log.Printf("Outcome retry buffer full; nacking %d oldest outcomes", excess)
-	for excess > 0 && len(queue) > 0 {
-		if len(queue[0]) <= excess {
-			for _, item := range queue[0] {
-				nackPendingOutcome(ctx, item)
-			}
-			excess -= len(queue[0])
-			clear(queue[0])
+	for excess > 0 && ctx.Err() == nil {
+		nackPendingOutcome(ctx, queue[0][0])
+		clear(queue[0][:1])
+		queue[0] = queue[0][1:]
+		excess--
+		if len(queue[0]) == 0 {
 			queue[0] = nil
 			queue = queue[1:]
-			continue
 		}
-		for _, item := range queue[0][:excess] {
-			nackPendingOutcome(ctx, item)
-		}
-		clear(queue[0][:excess])
-		queue[0] = queue[0][excess:]
-		excess = 0
 	}
 	return queue
 }

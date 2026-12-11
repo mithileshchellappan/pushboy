@@ -84,6 +84,34 @@ func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
 	}
 }
 
+func TestPushOutcomeWorkerRetriesCanceledFinalWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+	if err := pipe.Submit(ctx, sendOutcome("final")); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	store := tenantPushOutcomeWriterFunc(func(writeCtx context.Context, _ []model.DeliveryReceipt) error {
+		attempts++
+		switch attempts {
+		case 1, 2:
+			return errors.New("temporary write failure")
+		case 3:
+			cancel()
+		}
+		return writeCtx.Err()
+	})
+	worker := NewPushOutcomeWorker(store, pipe, 10, 60)
+	worker.Start(ctx)
+	if attempts != 4 {
+		t.Fatalf("final batch attempted %d times, want 4 including the canceled write", attempts)
+	}
+}
+
 func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testing.T) {
 	var mu sync.Mutex
 	applied := make([]string, 0)
