@@ -85,7 +85,7 @@ func (c *Client) SendLiveActivityBroadcastWithAdmission(ctx context.Context, cha
 	headers["apns-expiration"] = "0"
 
 	endpoint := fmt.Sprintf("%s/4/broadcasts/apps/%s", c.broadcastEndpoint, url.PathEscape(c.bundleID))
-	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, body, headers, admit, false))
+	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, body, maxBroadcastPayloadBytes, headers, admit, false))
 }
 
 func (c *Client) channelManagementRequest(

@@ -137,7 +137,7 @@ func (s *Server) handleBroadcastLAChannel(w http.ResponseWriter, r *http.Request
 func writeLAChannelError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, model.ErrProviderPayloadTooLarge):
-		http.Error(w, "APNs payload exceeds 4096 bytes", http.StatusRequestEntityTooLarge)
+		http.Error(w, "APNs broadcast payload exceeds 5120 bytes", http.StatusRequestEntityTooLarge)
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		http.Error(w, "Invalid channel request", http.StatusBadRequest)
 	case errors.Is(err, storage.Errors.NotFound):

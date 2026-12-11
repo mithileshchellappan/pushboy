@@ -24,7 +24,8 @@ const (
 	DevelopmentEndpoint = "https://api.sandbox.push.apple.com"
 	ProductionEndpoint  = "https://api.push.apple.com"
 
-	maxPayloadBytes          = 4096
+	maxDevicePayloadBytes    = 4096
+	maxBroadcastPayloadBytes = 5120
 	maxInvalidationClockSkew = time.Second
 	jwtRefreshBuffer         = 5 * time.Minute
 	jwtValidityPeriod        = 1 * time.Hour
@@ -361,7 +362,7 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		headers["apns-expiration"] = strconv.FormatInt(expiration, 10)
 	}
 
-	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, false)
+	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, maxDevicePayloadBytes, headers, admit, false)
 	return safeAdmittedError(err)
 }
 
@@ -382,8 +383,8 @@ func safeAdmittedError(err error) error {
 	return model.SafeProviderError(err)
 }
 
-func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, headers map[string]string, admit model.ProviderAdmission, private bool) error {
-	if len(payloadBytes) > maxPayloadBytes {
+func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, maxBodyBytes int, headers map[string]string, admit model.ProviderAdmission, private bool) error {
+	if len(payloadBytes) > maxBodyBytes {
 		return model.ErrProviderPayloadTooLarge
 	}
 	if len(headers["apns-collapse-id"]) > model.MaxCollapseIDBytes {
