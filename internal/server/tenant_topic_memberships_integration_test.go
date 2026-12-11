@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -167,6 +169,11 @@ func TestTenantTopicMembershipHTTP(t *testing.T) {
 			}
 			request(http.MethodGet, tc.otherPath+"?cursor="+next.Query().Get("cursor"), otherKey, "", http.StatusBadRequest)
 			request(http.MethodGet, tc.path+"?cursor=invalid!", readKey, "", http.StatusBadRequest)
+			for _, idMember := range []string{"", `,"id":null`} {
+				cursorJSON := fmt.Sprintf(`{"v":1,"route":%q%s}`, tc.path+"?tenant="+actor.TenantID.String(), idMember)
+				cursor := base64.RawURLEncoding.EncodeToString([]byte(cursorJSON))
+				request(http.MethodGet, tc.path+"?cursor="+cursor, readKey, "", http.StatusBadRequest)
+			}
 			request(http.MethodGet, tc.path+"?limit=201", readKey, "", http.StatusBadRequest)
 			request(http.MethodGet, tc.path+"?limit=1&limit=2", readKey, "", http.StatusBadRequest)
 			all, next := readTopicPage[map[string]any](t, router, tc.path, readKey)

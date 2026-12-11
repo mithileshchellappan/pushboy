@@ -27,11 +27,11 @@ type listResponse[T any] struct {
 }
 
 type pageCursor struct {
-	Version   int    `json:"v"`
-	Route     string `json:"route"`
-	Status    string `json:"status,omitempty"`
-	SortValue string `json:"sort_value,omitempty"`
-	ID        string `json:"id"`
+	Version   int     `json:"v"`
+	Route     string  `json:"route"`
+	Status    string  `json:"status,omitempty"`
+	SortValue string  `json:"sort_value,omitempty"`
+	ID        *string `json:"id"`
 }
 
 func parseLimit(raw string) (int, error) {
@@ -66,7 +66,7 @@ func parseCursor(raw string, route string, status model.NotificationJobStatus) (
 	if err != nil {
 		return storage.PageCursor{}, err
 	}
-	if cursor.ID == "" {
+	if *cursor.ID == "" {
 		return storage.PageCursor{}, errors.New("invalid cursor")
 	}
 	sortValue, err := time.Parse(time.RFC3339Nano, cursor.SortValue)
@@ -76,7 +76,7 @@ func parseCursor(raw string, route string, status model.NotificationJobStatus) (
 
 	return storage.PageCursor{
 		SortValue: sortValue.UTC(),
-		ID:        cursor.ID,
+		ID:        *cursor.ID,
 	}, nil
 }
 
@@ -91,7 +91,7 @@ func decodeCursor(raw, route string, status model.NotificationJobStatus) (pageCu
 		return pageCursor{}, err
 	}
 
-	if cursor.Version != cursorVersion || cursor.Route != route || cursor.Status != string(status) {
+	if cursor.ID == nil || cursor.Version != cursorVersion || cursor.Route != route || cursor.Status != string(status) {
 		return pageCursor{}, errors.New("invalid cursor")
 	}
 	return cursor, nil
@@ -107,7 +107,7 @@ func encodeCursor(route string, status model.NotificationJobStatus, sortValue ti
 		Route:     route,
 		Status:    string(status),
 		SortValue: formatAPITime(sortValue),
-		ID:        id,
+		ID:        &id,
 	})
 }
 
@@ -138,10 +138,10 @@ func topicPageQuery(r *http.Request, route string) (storage.TopicListQuery, int,
 	query := storage.TopicListQuery{Limit: limit + 1}
 	if raw := params.Get("cursor"); raw != "" {
 		c, err := decodeCursor(raw, route, "")
-		if err != nil || c.SortValue != "" || strings.ContainsRune(c.ID, 0) {
+		if err != nil || c.SortValue != "" || strings.ContainsRune(*c.ID, 0) {
 			return storage.TopicListQuery{}, 0, errors.New("invalid topic cursor")
 		}
-		query.AfterID = &c.ID
+		query.AfterID = c.ID
 	}
 	return query, limit, nil
 }
@@ -151,7 +151,8 @@ func topicPage[T any](w http.ResponseWriter, r *http.Request, items []T, limit i
 		return items
 	}
 	query := r.URL.Query()
-	query.Set("cursor", marshalCursor(pageCursor{Version: cursorVersion, Route: route, ID: id(items[limit-1])}))
+	lastID := id(items[limit-1])
+	query.Set("cursor", marshalCursor(pageCursor{Version: cursorVersion, Route: route, ID: &lastID}))
 	query.Set("limit", strconv.Itoa(limit))
 	// A query-only relative target keeps the public request path, including any proxy prefix.
 	w.Header().Set("Link", "<?"+query.Encode()+`>; rel="next"`)
