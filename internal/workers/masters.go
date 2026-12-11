@@ -50,7 +50,7 @@ func (m *MasterWorker[J, T]) Start(ctx context.Context) {
 	for {
 		delivery, err := m.jobPipeline.Receive(ctx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, pipeline.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, pipeline.ErrClosed) {
 				return
 			}
 			log.Printf("Master receive error: %v", err)

@@ -57,6 +57,13 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 
 The installer reads `PUSHBOY_VERSION` when choosing a checkout. It writes `PUSHBOY_IMAGE` and `PUSHBOY_COMPOSE_SERVICE` for Docker Compose when installing a release. The bundled Compose stack sets its own database URL and worker defaults. Use a Compose override to pass additional runtime settings into that container.
 
+The bundled Compose service waits up to `4m15s` for Pushboy to exit. If you change `SHUTDOWN_TIMEOUT_SECONDS` in `.env`, set `PUSHBOY_STOP_GRACE_PERIOD` to cover two such intervals plus the final five-second wait, with a margin for process exit. For example, use `6m15s` for a 180-second phase timeout. If storage errors outlast the shutdown window, claim recovery can later mark outstanding receipts `UNKNOWN`.
+
+After selecting the new source revision or release tag and completing any required migrations, recreate the service with the command for your installation. With the default 120-second phases, `--timeout 255` gives the outgoing container time to drain. Increase the timeout in seconds if the outgoing process uses longer phases. Follow the [upgrade and rollback procedure](docs/setup.md#upgrade-and-rollback).
+
+- For a source checkout, run `docker compose up -d --build --timeout 255 pushboy`
+- For the release image selected by the installer's `PUSHBOY_IMAGE` in `.env`, run `docker compose up -d --no-build --timeout 255 pushboy`
+
 ## API Examples
 
 Use a tenant server key from a trusted backend. The setup guide covers [creating users](docs/setup.md#tenant-user-api), [registering installations and tokens](docs/setup.md#installation-api), and [starting and updating Live Activities](docs/setup.md#live-activities).

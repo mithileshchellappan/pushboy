@@ -113,7 +113,13 @@ COMMIT;
 - **Scheduled sends.** Let due jobs finish. For each future send you intend to keep, save the legacy job ID, target, `scheduled_at`, and original payload in restricted storage. v0.1.0 has no scheduled-send cancellation endpoint.
 - **Live Activities.** Let pending dispatches finish. If the owner requests an end for a live activity and no end is pending, use the old `POST /v1/live-activity/jobs` with `{"action":"end","activityId":"<legacy-activity-id>"}`. Check its returned `dispatchId` in `live_activity_dispatches` and verify the success and failure counts. After upgrade, the tenant API cannot update or end a legacy activity left active.
 
-Stop all old Pushboy processes, repeat the inventory, and take the cutover backup. Reconcile jobs that became due during shutdown against their final status and `delivery_receipts`. Resolve uncertain or partial sends before creating any replacement.
+Stop all old Pushboy processes. For the bundled Compose deployment with the default 120-second shutdown phases, use the following command in the outgoing installation. Keep PostgreSQL running for the inventory, backup and migration.
+
+```bash
+docker compose stop --timeout 255 pushboy
+```
+
+If the outgoing process uses longer phases, increase the timeout in seconds to cover both phases and allow time for exit. Once Pushboy has stopped, repeat the inventory and take the cutover backup. Reconcile jobs that became due during shutdown against their final status and `delivery_receipts`. Resolve uncertain or partial sends before creating any replacement.
 
 ### Apply the tenant migrations
 
@@ -123,7 +129,7 @@ Run the migration from the directory containing the matching binary and its migr
 ./pushboy migrate
 ```
 
-For a Compose deployment, with the old service stopped, use the target release configuration:
+For Compose, use the target configuration with the old service stopped. If deploying from source, build the selected revision with `docker compose build pushboy` before running the migration.
 
 ```bash
 docker compose run --rm pushboy migrate
