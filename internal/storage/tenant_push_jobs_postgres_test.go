@@ -1232,3 +1232,49 @@ func TestPostgresTenantPushRecoveryMigrationDownUp(t *testing.T) {
 	}
 	requireClaimedAt(true)
 }
+
+func TestPostgresTenantPushReservesPoolCapacity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	store.db.SetMaxOpenConns(2)
+	limited, err := newPostgresStore(store.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, receipt, _ := newPushClaimTarget(t, ctx, limited)
+	blocker, err := tenantKeyManagementStore(t).db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback() }()
+	var pid int
+	if err := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM delivery_receipts WHERE id=$1 FOR UPDATE`, receipt).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	claim := uuid.New()
+	done := make(chan error, 1)
+	go func() {
+		_, err := limited.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receipt, claim)
+		done <- err
+	}()
+	waitForPushClaimLock(t, ctx, limited, pid)
+
+	wait, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	if _, err := limited.CheckTenantPushRecipient(wait, job.TenantID, job.ID, receipt, claim); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("admission bypassed the push query limit: %v", err)
+	}
+	if ids, err := limited.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, "", 1); err != nil || len(ids) != 1 {
+		t.Fatalf("other queries could not use the free connection: %v, %v", ids, err)
+	}
+	if err := blocker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := limited.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, receipt, claim); err != nil {
+		t.Fatal(err)
+	}
+}
