@@ -188,6 +188,11 @@ func main() {
 	}
 	httpShutdownCancel()
 
+	pushStages := []drainStage{
+		{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
+		{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
+		{name: "outcome pipeline", pipe: outcomePipeline, workers: &outcomeWg},
+	}
 	if shutdownWorkers(
 		shutdownTimeout,
 		workerStop,
@@ -196,11 +201,7 @@ func main() {
 			pushScheduler.Stop()
 			stopLAScheduler()
 		},
-		append([]drainStage{
-			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
-			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
-			{name: "outcome pipeline", pipe: outcomePipeline, workers: &outcomeWg},
-		}, laStages...),
+		[][]drainStage{pushStages, laStages},
 		store.Close,
 	) {
 		log.Printf("Gracefully Shutdown all workers.")

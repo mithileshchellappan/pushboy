@@ -57,6 +57,69 @@ func TestPushOutcomeWorkerClampsInvalidSettings(t *testing.T) {
 	}
 }
 
+func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	ids := []string{"a", "b", "c", "d", "e", "f", "g"}
+	pipe := pipeline.NewMemoryPipelineWithOptions(len(ids), pipeline.MemoryOptions[model.DeliveryReceipt]{MaxAttempts: 1})
+	for _, id := range ids {
+		if err := pipe.Submit(ctx, sendOutcome(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pipe.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var availableAt time.Time
+	var persisted []string
+	store := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
+		if availableAt.IsZero() {
+			availableAt = time.Now().Add(350 * time.Millisecond)
+		}
+		if time.Now().Before(availableAt) {
+			return errors.New("temporary write failure")
+		}
+		for _, receipt := range receipts {
+			persisted = append(persisted, receipt.JobID)
+		}
+		return nil
+	})
+	worker := NewPushOutcomeWorker(store, pipe, 2, 60)
+	worker.Start(ctx)
+	slices.Sort(persisted)
+	if !slices.Equal(persisted, ids) || ctx.Err() != nil {
+		t.Fatalf("persisted %v, want %v within the graceful drain", persisted, ids)
+	}
+}
+
+func TestPushOutcomeWorkerRetriesCanceledFinalWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
+	if err := pipe.Submit(ctx, sendOutcome("final")); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	store := tenantPushOutcomeWriterFunc(func(writeCtx context.Context, _ []model.DeliveryReceipt) error {
+		attempts++
+		switch attempts {
+		case 1, 2:
+			return errors.New("temporary write failure")
+		case 3:
+			cancel()
+		}
+		return writeCtx.Err()
+	})
+	worker := NewPushOutcomeWorker(store, pipe, 10, 60)
+	worker.Start(ctx)
+	if attempts != 4 {
+		t.Fatalf("final batch attempted %d times, want 4 including the canceled write", attempts)
+	}
+}
+
 func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testing.T) {
 	var mu sync.Mutex
 	applied := make([]string, 0)
@@ -86,7 +149,7 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("ok-3")}},
 	}
 
-	retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch})
+	retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch}, true)
 	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].delivery.Get().JobID != "poison" || retry[0][0].attempts != 1 {
 		t.Fatalf("retry after first flush = %+v, want single poison item with attempts=1", retry)
 	}
@@ -99,11 +162,11 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 	}
 
 	// Exhaust remaining retry attempts; item must be dropped after maxOutcomeFlushAttempts.
-	retry = worker.processChunkQueue(context.Background(), retry)
+	retry = worker.processChunkQueue(context.Background(), retry, true)
 	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].attempts != 2 {
 		t.Fatalf("retry after second flush = %+v, want attempts=2", retry)
 	}
-	retry = worker.processChunkQueue(context.Background(), retry)
+	retry = worker.processChunkQueue(context.Background(), retry, true)
 	if len(retry) != 0 {
 		t.Fatalf("retry after third flush = %+v, want dropped", retry)
 	}
@@ -113,6 +176,9 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 }
 
 func TestPushOutcomeWorkerStartIsolatesPoisonAndDrainsCleanly(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
 	var mu sync.Mutex
 	applied := make(map[string]int)
 	writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
@@ -135,7 +201,7 @@ func TestPushOutcomeWorkerStartIsolatesPoisonAndDrainsCleanly(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		worker.Start(context.Background())
+		worker.Start(ctx)
 	}()
 
 	for _, id := range []string{"ok-1", "poison", "ok-2", "ok-3", "ok-4", "ok-5"} {
@@ -149,7 +215,7 @@ func TestPushOutcomeWorkerStartIsolatesPoisonAndDrainsCleanly(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("outcome worker did not exit after pipeline close")
 	}
 
@@ -194,7 +260,7 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			if len(queue) == 0 {
 				break
 			}
-			queue = worker.processChunkQueue(context.Background(), queue)
+			queue = worker.processChunkQueue(context.Background(), queue, true)
 		}
 		if len(queue) != 0 {
 			t.Fatalf("unresolved queue chunks remaining = %d, want 0", len(queue))
@@ -218,7 +284,7 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			}
 		}
 
-		retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch})
+		retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch}, true)
 		total := 0
 		for _, chunk := range retry {
 			total += len(chunk)
@@ -233,6 +299,9 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 }
 
 func TestPushOutcomeWorkerCapsRetryBufferOnPersistentFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
 	var mu sync.Mutex
 	maxBatchSeen := 0
 	writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
@@ -250,7 +319,7 @@ func TestPushOutcomeWorkerCapsRetryBufferOnPersistentFailure(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		worker.Start(context.Background())
+		worker.Start(ctx)
 	}()
 
 	for i := 0; i < 12; i++ {
@@ -264,7 +333,7 @@ func TestPushOutcomeWorkerCapsRetryBufferOnPersistentFailure(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("outcome worker did not exit after pipeline close")
 	}
 

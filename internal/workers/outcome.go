@@ -54,93 +54,90 @@ type pendingOutcome[O any] struct {
 }
 
 func (o *OutcomeWorker[O]) Start(ctx context.Context) {
-	deliveryCh := make(chan pipeline.Delivery[O])
+	batch := make([]pendingOutcome[O], 0, o.queueSize)
+	var retryQueue [][]pendingOutcome[O]
 
-	go func() {
-		defer close(deliveryCh)
-		for {
-			d, err := o.outcomePipeline.Receive(ctx)
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		retries := o.processChunkQueue(ctx, [][]pendingOutcome[O]{batch}, true)
+		if len(retries) == 0 {
+			clear(batch)
+			batch = batch[:0]
+			return
+		}
+		retryQueue = trimRetryQueue(ctx, append(retryQueue, retries...), o.queueSize)
+		batch = make([]pendingOutcome[O], 0, o.queueSize)
+	}
+
+	for ctx.Err() == nil {
+		window, cancel := context.WithTimeout(ctx, time.Duration(o.queueFlushTime)*time.Second)
+		closed := false
+		for window.Err() == nil {
+			delivery, err := o.outcomePipeline.Receive(window)
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, pipeline.ErrClosed) {
-					return
+				if window.Err() != nil {
+					break
+				}
+				if errors.Is(err, pipeline.ErrClosed) || errors.Is(err, context.Canceled) {
+					closed = true
+					break
 				}
 				log.Printf("Outcome receive error: %v", err)
 				continue
 			}
-			select {
-			case deliveryCh <- d:
-			case <-ctx.Done():
-				return
+			batch = append(batch, pendingOutcome[O]{delivery: delivery})
+			if len(batch) >= o.queueSize {
+				flushBatch()
 			}
 		}
-	}()
-
-	outcomeBatch := make([]pendingOutcome[O], 0, o.queueSize)
-	var retryQueue [][]pendingOutcome[O]
-	ticker := time.NewTicker(time.Duration(o.queueFlushTime) * time.Second)
-	defer ticker.Stop()
-
-	flushContext := func() (context.Context, context.CancelFunc) {
-		if ctx.Err() != nil {
-			return context.WithTimeout(context.Background(), 5*time.Second)
+		cancel()
+		if closed || ctx.Err() != nil {
+			break
 		}
-		return ctx, func() {}
+		retryQueue = o.processChunkQueue(ctx, retryQueue, true)
+		flushBatch()
 	}
 
-	enqueueRetry := func(chunks [][]pendingOutcome[O]) {
-		if len(chunks) == 0 {
-			return
-		}
-		retryQueue = trimRetryQueue(ctx, append(retryQueue, chunks...), o.queueSize)
+	pending := retryQueue
+	if len(batch) > 0 {
+		pending = append(pending, batch)
 	}
-
-	flushFresh := func() {
-		if len(outcomeBatch) == 0 {
-			return
-		}
-		flushCtx, cancel := flushContext()
-		defer cancel()
-
-		batch := append([]pendingOutcome[O](nil), outcomeBatch...)
-		clear(outcomeBatch)
-		outcomeBatch = outcomeBatch[:0]
-		enqueueRetry(o.processChunkQueue(flushCtx, [][]pendingOutcome[O]{batch}))
+	pending = o.drainPending(ctx, pending)
+	if len(pending) == 0 {
+		return
 	}
-
-	flushRetry := func() {
-		if len(retryQueue) == 0 {
-			return
-		}
-		flushCtx, cancel := flushContext()
-		defer cancel()
-
-		retryQueue = trimRetryQueue(ctx, o.processChunkQueue(flushCtx, retryQueue), o.queueSize)
-	}
-
-	for {
-		select {
-		case delivery, ok := <-deliveryCh:
-			if !ok {
-				flushRetry()
-				flushFresh()
-				return
-			}
-			outcomeBatch = append(outcomeBatch, pendingOutcome[O]{delivery: delivery})
-			if len(outcomeBatch) >= o.queueSize {
-				flushFresh()
-			}
-		case <-ticker.C:
-			flushRetry()
-			flushFresh()
-		case <-ctx.Done():
-			flushRetry()
-			flushFresh()
-			return
-		}
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	pending = o.drainPending(drainCtx, pending)
+	for _, chunk := range pending {
+		log.Printf("Outcome drain timed out with %d unsettled deliveries", len(chunk))
 	}
 }
 
-func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pendingOutcome[O]) [][]pendingOutcome[O] {
+func (o *OutcomeWorker[O]) drainPending(ctx context.Context, pending [][]pendingOutcome[O]) [][]pendingOutcome[O] {
+	for delay := 100 * time.Millisecond; len(pending) > 0 && ctx.Err() == nil; delay = min(2*delay, time.Second) {
+		var failed [][]pendingOutcome[O]
+		for i, chunk := range pending {
+			if ctx.Err() != nil {
+				return append(failed, pending[i:]...)
+			}
+			failed = append(failed, o.processChunkQueue(ctx, [][]pendingOutcome[O]{chunk}, false)...)
+		}
+		pending = failed
+		if len(pending) > 0 {
+			select {
+			case <-ctx.Done():
+				return pending
+			case <-time.After(delay):
+			}
+		}
+	}
+	return pending
+}
+
+func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pendingOutcome[O], allowNack bool) [][]pendingOutcome[O] {
 	budget := maxOutcomeBisectCalls
 	var remaining [][]pendingOutcome[O]
 	dropped := 0
@@ -162,11 +159,14 @@ func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pend
 		} else {
 			log.Printf("Error processing outcome batch (%d items): %v", len(chunk), err)
 		}
+		if ctx.Err() != nil {
+			remaining = append(remaining, chunk)
+			return append(remaining, queue...)
+		}
 		if len(chunk) == 1 {
 			item := chunk[0]
 			item.attempts++
-			if item.attempts >= maxOutcomeFlushAttempts {
-				nackPendingOutcome(ctx, item)
+			if allowNack && item.attempts >= maxOutcomeFlushAttempts && nackPendingOutcome(ctx, item) {
 				dropped++
 				continue
 			}
@@ -193,15 +193,20 @@ func ackPendingOutcomes[O any](ctx context.Context, chunk []pendingOutcome[O]) {
 	}
 }
 
-func nackPendingOutcome[O any](ctx context.Context, item pendingOutcome[O]) {
-	if ctx.Err() != nil {
-		return
-	}
-	nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
+func nackPendingOutcome[O any](ctx context.Context, item pendingOutcome[O]) bool {
+	nackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryNackTimeout)
 	defer cancel()
-	if _, err := item.delivery.Nack(nackCtx, nil); err != nil && !errors.Is(err, pipeline.ErrClosed) {
-		log.Printf("Outcome nack error (delivery=%s): %v", item.delivery.ID(), err)
+	requeued, err := item.delivery.Nack(nackCtx, nil)
+	if err != nil {
+		if !errors.Is(err, pipeline.ErrClosed) {
+			log.Printf("Outcome nack error (delivery=%s): %v", item.delivery.ID(), err)
+		}
+		return false
 	}
+	if !requeued {
+		log.Printf("Outcome delivery exhausted retries (delivery=%s attempt=%d)", item.delivery.ID(), item.delivery.Attempt())
+	}
+	return true
 }
 
 func trimRetryQueue[O any](ctx context.Context, queue [][]pendingOutcome[O], maxItems int) [][]pendingOutcome[O] {
@@ -214,23 +219,17 @@ func trimRetryQueue[O any](ctx context.Context, queue [][]pendingOutcome[O], max
 	}
 	excess := total - maxItems
 	log.Printf("Outcome retry buffer full; nacking %d oldest outcomes", excess)
-	for excess > 0 && len(queue) > 0 {
-		if len(queue[0]) <= excess {
-			for _, item := range queue[0] {
-				nackPendingOutcome(ctx, item)
-			}
-			excess -= len(queue[0])
-			clear(queue[0])
+	for excess > 0 && ctx.Err() == nil {
+		if !nackPendingOutcome(ctx, queue[0][0]) {
+			break
+		}
+		clear(queue[0][:1])
+		queue[0] = queue[0][1:]
+		excess--
+		if len(queue[0]) == 0 {
 			queue[0] = nil
 			queue = queue[1:]
-			continue
 		}
-		for _, item := range queue[0][:excess] {
-			nackPendingOutcome(ctx, item)
-		}
-		clear(queue[0][:excess])
-		queue[0] = queue[0][excess:]
-		excess = 0
 	}
 	return queue
 }
