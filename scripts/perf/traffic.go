@@ -154,10 +154,16 @@ func verify(db *sql.DB, j *campaign) {
 	wantFailed := 0
 	if j.name == "errors" {
 		wantFailed = 10
-		var invalid int
-		check(db.QueryRow("SELECT count(*) FROM tokens WHERE is_deleted AND invalidation_reason='provider_invalid_token'").Scan(&invalid))
-		if invalid != wantFailed || j.retried != (1<<11)-2 {
-			log.Fatalf("retry or invalidation mismatch: invalid=%d retries=%b", invalid, j.retried)
+		var invalid, matched int
+		check(db.QueryRow(`
+			SELECT count(*), count(DISTINCT t.id) FILTER (
+				WHERE r.status = 'FAILED' AND r.status_reason = 'invalid_registration'
+				AND t.token BETWEEN '00000003' || lpad('b', 56, '0') AND '00000003' || lpad('14', 56, '0'))
+			FROM tokens t LEFT JOIN delivery_receipts r
+				ON r.tenant_id = t.tenant_id AND r.token_id = t.id AND r.job_id = $1
+			WHERE t.is_deleted AND t.invalidation_reason = 'provider_invalid_token'`, j.id).Scan(&invalid, &matched))
+		if invalid != wantFailed || matched != wantFailed || j.retried != (1<<11)-2 {
+			log.Fatalf("retry or invalidation mismatch: invalid=%d matched=%d retries=%b", invalid, matched, j.retried)
 		}
 	}
 	when, err := time.Parse(time.RFC3339Nano, job.CompletedAt)
@@ -219,9 +225,11 @@ func run(scenario string) {
 	for _, j := range jobs {
 		verify(db, j)
 	}
+	var ack time.Duration
 	first, last, completed := jobs[0].first, jobs[0].last, jobs[0].completed
 	mu.Lock()
 	for _, j := range jobs {
+		ack = max(ack, j.acknowledged)
 		if j.first.Before(first) {
 			first = j.first
 		}
@@ -241,10 +249,15 @@ func run(scenario string) {
 	verify(db, publish(1, "new", "fresh", len(latencies), time.Time{}))
 	verify(db, publish(3, "all", "errors", 100, time.Time{}))
 	data, err := json.Marshal(map[string]int64{
-		"wave": last.Sub(jobs[0].due).Milliseconds(), "drain": last.Sub(first).Milliseconds(),
-		"completed": completed.Sub(jobs[0].due).Milliseconds(), "late_first": tiny.first.Sub(tiny.due).Milliseconds(),
-		"late_last": tiny.last.Sub(tiny.due).Milliseconds(), "late_completed": tiny.completed.Sub(tiny.due).Milliseconds(),
-		"enrollment_p95": latencies[113].Milliseconds(), "enrollment_p99": latencies[118].Milliseconds(),
+		"publish_ack":    ack.Milliseconds(),
+		"wave":           last.Sub(jobs[0].due).Milliseconds(),
+		"drain":          last.Sub(first).Milliseconds(),
+		"completed":      completed.Sub(jobs[0].due).Milliseconds(),
+		"late_first":     tiny.first.Sub(tiny.due).Milliseconds(),
+		"late_last":      tiny.last.Sub(tiny.due).Milliseconds(),
+		"late_completed": tiny.completed.Sub(tiny.due).Milliseconds(),
+		"enrollment_p95": latencies[113].Milliseconds(),
+		"enrollment_p99": latencies[118].Milliseconds(),
 	})
 	check(err)
 	fmt.Println("metrics", string(data))
