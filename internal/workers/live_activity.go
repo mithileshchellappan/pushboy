@@ -138,13 +138,6 @@ func privateLAReceipt(job *model.LAJobItem, id string, claimID uuid.UUID, err er
 	case errors.Is(err, model.ErrProviderOutcomeUnknown):
 		receipt.Status = model.DeliveryStatusUnknown
 		receipt.StatusReason = model.TenantPushReasonDeliveryUnknown
-	case errors.Is(err, model.ErrProviderInvalidToken):
-		receipt.StatusReason = model.TenantPushReasonInvalidRegistration
-		receipt.InvalidateRegistration = true
-		var dated *model.TokenInvalidSince
-		if errors.As(err, &dated) {
-			receipt.TokenInvalidSince = &dated.Time
-		}
 	case errors.Is(err, model.ErrProviderAuthorization):
 		receipt.StatusReason = model.TenantPushReasonProviderUnavailable
 	case errors.Is(err, model.ErrProviderRouteUnavailable), errors.Is(err, model.ErrProviderAdmissionCheck),
@@ -159,7 +152,7 @@ func privateLAReceipt(job *model.LAJobItem, id string, claimID uuid.UUID, err er
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		receipt.StatusReason = model.TenantPushReasonProviderUnavailable
 	default:
-		receipt.StatusReason = model.TenantPushReasonProviderRejected
+		receipt.SetProviderRejection(err)
 	}
 	return receipt
 }

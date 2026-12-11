@@ -146,6 +146,8 @@ func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 		{"preflight", model.ErrProviderUnavailable, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
 		{"preflight canceled", context.Canceled, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
 		{"transient provider refusal", model.ErrProviderTransientRefusal, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
+		{"third-party credential refusal", model.ErrProviderThirdPartyAuth, model.DeliveryStatusFailed, model.TenantPushReasonThirdPartyAuth},
+		{"invalid collapse ID", model.ErrProviderBadCollapseID, model.DeliveryStatusFailed, model.TenantPushReasonBadCollapseID},
 		{"permanent provider refusal", model.ErrProviderFailed, model.DeliveryStatusFailed, model.TenantPushReasonProviderRejected},
 		{"provider outcome unknown", model.ErrProviderOutcomeUnknown, model.DeliveryStatusUnknown, model.TenantPushReasonDeliveryUnknown},
 	} {

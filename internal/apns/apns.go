@@ -24,8 +24,11 @@ const (
 	DevelopmentEndpoint = "https://api.sandbox.push.apple.com"
 	ProductionEndpoint  = "https://api.push.apple.com"
 
-	jwtRefreshBuffer  = 5 * time.Minute
-	jwtValidityPeriod = 1 * time.Hour
+	maxDevicePayloadBytes    = 4096
+	maxBroadcastPayloadBytes = 5120
+	maxInvalidationClockSkew = time.Second
+	jwtRefreshBuffer         = 5 * time.Minute
+	jwtValidityPeriod        = 1 * time.Hour
 
 	initialBackoff = 100 * time.Millisecond
 	maxBackoff     = 2 * time.Second
@@ -85,6 +88,12 @@ func (e *responseError) Is(target error) bool {
 	case model.ErrProviderInvalidToken:
 		return (e.status == http.StatusBadRequest && e.reason == "BadDeviceToken") ||
 			(e.status == http.StatusGone && (e.reason == "Unregistered" || e.reason == "ExpiredToken"))
+	case model.ErrProviderRegistrationMismatch:
+		return e.status == http.StatusBadRequest && e.reason == "DeviceTokenNotForTopic"
+	case model.ErrProviderPayloadTooLarge:
+		return e.status == http.StatusRequestEntityTooLarge && e.reason == "PayloadTooLarge"
+	case model.ErrProviderBadCollapseID:
+		return e.status == http.StatusBadRequest && e.reason == "BadCollapseId"
 	case model.ErrProviderAuthorization:
 		switch e.reason {
 		case "BadCertificate", "BadCertificateEnvironment", "Forbidden", "InvalidProviderToken", "MissingProviderToken", "TopicMismatch":
@@ -129,7 +138,7 @@ func newResponseError(status int, body []byte) *responseError {
 		return &responseError{status: status}
 	}
 	switch response.Reason {
-	case "BadCertificate", "BadCertificateEnvironment", "BadChannelId", "BadDeviceToken", "BadExpirationDate",
+	case "BadCertificate", "BadCertificateEnvironment", "BadChannelId", "BadCollapseId", "BadDeviceToken", "BadExpirationDate",
 		"BadMessageId", "BadMessageStoragePolicy", "BadPath", "BadPriority", "BadPushType", "BadRequestParams",
 		"BadRequestPayload", "BadTopic", "CannotCreateChannelConfig", "ChannelNotRegistered", "DeviceTokenNotForTopic",
 		"DuplicateHeaders", "ExpiredProviderToken", "ExpiredToken", "FeatureNotEnabled", "Forbidden", "IdleTimeout",
@@ -353,22 +362,34 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		headers["apns-expiration"] = strconv.FormatInt(expiration, 10)
 	}
 
-	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, false)
+	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, maxDevicePayloadBytes, headers, admit, false)
 	return safeAdmittedError(err)
 }
 
 func safeAdmittedError(err error) error {
 	var refusal *responseError
 	if errors.As(err, &refusal) && refusal.status == http.StatusGone && errors.Is(err, model.ErrProviderInvalidToken) {
-		if refusal.timestamp <= 0 || refusal.timestamp > time.Now().UnixMilli() {
+		now := time.Now().UTC()
+		cutoff := time.UnixMilli(refusal.timestamp).UTC()
+		if refusal.timestamp <= 0 || cutoff.After(now.Add(maxInvalidationClockSkew)) {
 			return model.ErrProviderFailed
 		}
-		return &model.TokenInvalidSince{Time: time.UnixMilli(refusal.timestamp).UTC()}
+		if cutoff.After(now) {
+			// Keep registrations confirmed within the clock uncertainty window.
+			cutoff = now.Add(-maxInvalidationClockSkew)
+		}
+		return &model.TokenInvalidSince{Time: cutoff}
 	}
 	return model.SafeProviderError(err)
 }
 
-func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, headers map[string]string, admit model.ProviderAdmission, private bool) error {
+func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, maxBodyBytes int, headers map[string]string, admit model.ProviderAdmission, private bool) error {
+	if len(payloadBytes) > maxBodyBytes {
+		return model.ErrProviderPayloadTooLarge
+	}
+	if len(headers["apns-collapse-id"]) > model.MaxCollapseIDBytes {
+		return model.ErrProviderBadCollapseID
+	}
 	backoff := initialBackoff
 	retriedJWT := false
 	maxRetries := c.maxRetries
@@ -417,6 +438,16 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 			return nil
 		}
 
+		providerErr := newResponseError(resp.StatusCode, body)
+		if resp.StatusCode == http.StatusTooManyRequests && providerErr.reason == "TooManyProviderTokenUpdates" {
+			now := time.Now()
+			retryAt := providerhttp.RetryAfter(resp, now)
+			if minimum := now.Add(20 * time.Minute); retryAt.Before(minimum) {
+				retryAt = minimum
+			}
+			return &model.ProviderRetryAfter{Time: retryAt}
+		}
+
 		if private && providerhttp.IsTransientRefusal(resp.StatusCode) {
 			now := time.Now()
 			retryAt := providerhttp.RetryAfter(resp, now)
@@ -455,7 +486,6 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 			return model.ErrProviderTransientRefusal
 		}
 
-		providerErr := newResponseError(resp.StatusCode, body)
 		if providerErr.status == http.StatusForbidden && providerErr.reason == "ExpiredProviderToken" {
 			c.evictJWT(usedJWT)
 			if !private && !retriedJWT {
