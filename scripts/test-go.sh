@@ -10,7 +10,8 @@ run_go_tests() {
   go test -json -count=1 "$@" ./... | tee "$results" | jq -j '.Output // empty'
   if ! jq -es '. as $events |
       all([
-        ["storage", "TestPostgresLegacyPublishJob"],
+        ["storage", "TestPostgresLegacyPublishJobMigration"],
+        ["storage", "TestPostgresTenantPushBatchSettlesMixedOutcomes"],
         ["storage", "TestPostgresAdminOperatorMigration"],
         ["storage", "TestPostgresLegacyUpgradeToLatest/empty"],
         ["storage", "TestPostgresLegacyUpgradeToLatest/populated"],

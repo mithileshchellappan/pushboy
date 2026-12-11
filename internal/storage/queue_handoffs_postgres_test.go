@@ -138,13 +138,13 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		}
 	}
 
-	// 5. GetTenantPublishJobByID returns the persisted job cleanly and 404s for another tenant.
-	gotJob, err := store.GetTenantPublishJobByID(ctx, tenant, immJob.ID)
+	// 5. GetTenantJob returns the persisted job cleanly and 404s for another tenant.
+	gotJob, err := store.GetTenantJob(ctx, tenant, immJob.ID)
 	if err != nil || gotJob.ID != immJob.ID || gotJob.TenantID != tenant {
-		t.Fatalf("GetTenantPublishJobByID = (%+v, %v), want %s", gotJob, err, immJob.ID)
+		t.Fatalf("GetTenantJob = (%+v, %v), want %s", gotJob, err, immJob.ID)
 	}
-	if _, err := store.GetTenantPublishJobByID(ctx, uuid.New(), immJob.ID); !errors.Is(err, Errors.NotFound) {
-		t.Fatalf("cross-tenant GetTenantPublishJobByID err = %v, want NotFound", err)
+	if _, err := store.GetTenantJob(ctx, uuid.New(), immJob.ID); !errors.Is(err, Errors.NotFound) {
+		t.Fatalf("cross-tenant GetTenantJob err = %v, want NotFound", err)
 	}
 
 	fastJob, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, nil)

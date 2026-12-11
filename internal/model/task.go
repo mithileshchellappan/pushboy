@@ -7,10 +7,6 @@ import (
 	"github.com/google/uuid"
 )
 
-type JobType string
-
-const JobTypePush JobType = "push"
-
 type DeliveryStatus string
 
 const (
@@ -66,35 +62,21 @@ func (r DeliveryReceipt) RejectedRegistration() bool {
 		(r.StatusReason == TenantPushReasonInvalidRegistration || r.StatusReason == TenantPushReasonRegistrationMismatch)
 }
 
-type SendTarget struct {
-	ReceiptID string
-	Token     string
-}
-
 type SendTask struct {
-	Target SendTarget
-	Job    *JobItem
+	ReceiptID string
+	Job       *JobItem
 }
 
 type JobItem struct {
 	ID      string
-	JobType JobType
 	Payload *NotificationPayload
 
 	TenantID uuid.UUID
-	TopicID  string
-	UserID   string
-}
-
-type SendOutcome struct {
-	Task    SendTask
-	Receipt DeliveryReceipt
 }
 
 type DeliveryReceipt struct {
 	ID                          string
 	JobID                       string
-	TokenID                     string
 	Status                      DeliveryStatus
 	StatusReason                string
 	DispatchedAt                time.Time

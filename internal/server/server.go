@@ -282,11 +282,8 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 
 	jobItem := model.JobItem{
 		ID:       job.ID,
-		JobType:  model.JobTypePush,
 		Payload:  &payload,
 		TenantID: tenantID,
-		UserID:   job.UserID,
-		TopicID:  job.TopicID,
 	}
 
 	if job.ScheduledAt == nil {
