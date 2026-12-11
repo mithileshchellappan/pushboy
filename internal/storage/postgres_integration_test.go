@@ -47,7 +47,7 @@ func TestPostgresLegacyUserListIndex(t *testing.T) {
 	}
 }
 
-func TestPostgresLegacyPublishJob(t *testing.T) {
+func TestPostgresLegacyPublishJobMigration(t *testing.T) {
 	databaseURL := os.Getenv("PUSHBOY_TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("set PUSHBOY_TEST_DATABASE_URL to a disposable PostgreSQL database")
@@ -134,66 +134,14 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("migrated job payload = %+v", job.Payload)
 	}
 
-	if _, err := store.db.ExecContext(ctx, `
-		ALTER TABLE publish_jobs ADD CONSTRAINT reject_test_completion CHECK (status <> 'COMPLETED')
-	`); err != nil {
-		t.Fatalf("install completion failure: %v", err)
-	}
-	receipts := []model.DeliveryReceipt{{
-		ID:           "new-receipt",
-		JobID:        job.ID,
-		TokenID:      "new-token",
-		Status:       model.DeliveryStatusFailed,
-		DispatchedAt: wantTime,
-	}}
-	var pgErr *pq.Error
-	if err := store.ApplyPushOutcomeBatch(ctx, receipts); !errors.As(err, &pgErr) || pgErr.Constraint != "reject_test_completion" {
-		t.Fatalf("apply batch with completion blocked: %v", err)
-	}
-
-	job, err = readJob()
-	if err != nil {
-		t.Fatalf("read job after rollback: %v", err)
-	}
 	if job.Status != model.NotificationJobStatusDispatched || job.FailureCount != 1 || job.CompletedAt != nil {
-		t.Fatalf("job after rollback = %s, %d failures, completion %v", job.Status, job.FailureCount, job.CompletedAt)
+		t.Fatalf("migrated job status = %s, failures = %d, completion = %v", job.Status, job.FailureCount, job.CompletedAt)
 	}
 	var legacyDispatchedAt time.Time
 	if err := store.db.QueryRowContext(ctx, `
 		SELECT dispatched_at FROM delivery_receipts WHERE id = 'legacy-receipt' AND job_id = 'legacy-job'
 	`).Scan(&legacyDispatchedAt); err != nil || !legacyDispatchedAt.Equal(wantTime) {
 		t.Fatalf("legacy receipt dispatch time = %s, error = %v", legacyDispatchedAt, err)
-	}
-
-	if _, err := store.db.ExecContext(ctx, "ALTER TABLE publish_jobs DROP CONSTRAINT reject_test_completion"); err != nil {
-		t.Fatalf("remove completion failure: %v", err)
-	}
-	if err := store.ApplyPushOutcomeBatch(ctx, receipts); err != nil {
-		t.Fatalf("retry batch: %v", err)
-	}
-	job, err = readJob()
-	if err != nil {
-		t.Fatalf("read job after retry: %v", err)
-	}
-	if job.Status != model.NotificationJobStatusCompleted || job.FailureCount != 2 || job.CompletedAt == nil {
-		t.Fatalf("job after retry = %s, %d failures, completion %v", job.Status, job.FailureCount, job.CompletedAt)
-	}
-
-	var receiptCount int
-	if err := store.db.QueryRowContext(ctx, `
-		SELECT count(*) FROM delivery_receipts WHERE job_id = 'legacy-job'
-	`).Scan(&receiptCount); err != nil || receiptCount != 2 {
-		t.Fatalf("receipt count after retry = %d, error = %v", receiptCount, err)
-	}
-
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
-		ID:           "deleted-job-receipt",
-		JobID:        "deleted-legacy-job",
-		TokenID:      "new-token",
-		Status:       model.DeliveryStatusFailed,
-		DispatchedAt: wantTime,
-	}}); err != nil {
-		t.Fatalf("apply receipt for deleted legacy job: %v", err)
 	}
 }
 

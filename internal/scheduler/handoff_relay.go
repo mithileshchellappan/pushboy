@@ -61,7 +61,7 @@ type handoffRelayStore interface {
 	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
 	RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error)
 	PrunePublishedQueueHandoffs(ctx context.Context, olderThan time.Duration, limit int) (int64, error)
-	GetTenantPublishJobByID(ctx context.Context, tenantID uuid.UUID, jobID string) (*storage.PublishJob, error)
+	GetTenantJob(ctx context.Context, tenantID uuid.UUID, jobID string) (*storage.PublishJob, error)
 	HasPendingPrivateLADispatch(ctx context.Context, tenantID uuid.UUID, dispatchID string) (bool, error)
 }
 
@@ -228,7 +228,7 @@ func (r *HandoffRelay) relayLiveActivityOnce(ctx context.Context) {
 func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHandoff, owner string) {
 	workCtx, cancel := context.WithTimeout(ctx, handoffAttemptTimeout)
 	defer cancel()
-	job, err := r.store.GetTenantPublishJobByID(workCtx, handoff.TenantID, handoff.DedupeKey)
+	job, err := r.store.GetTenantJob(workCtx, handoff.TenantID, handoff.DedupeKey)
 	if ctx.Err() != nil {
 		return
 	}
@@ -251,10 +251,7 @@ func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHa
 	jobItem := model.JobItem{
 		ID:       job.ID,
 		TenantID: job.TenantID,
-		TopicID:  job.TopicID,
-		UserID:   job.UserID,
 		Payload:  job.Payload,
-		JobType:  model.JobTypePush,
 	}
 
 	if err := workCtx.Err(); err != nil {

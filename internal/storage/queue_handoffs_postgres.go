@@ -48,13 +48,6 @@ func insertQueueHandoffTx(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, l
 	if maxAttempts < 1 {
 		maxAttempts = DefaultQueueHandoffMaxAttempts
 	}
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT to_regclass('queue_handoffs') IS NOT NULL`).Scan(&exists); err != nil {
-		return fmt.Errorf("check queue_handoffs table: %w", err)
-	}
-	if !exists {
-		return nil
-	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO queue_handoffs (id, tenant_id, lane, stage, dedupe_key, payload, status, attempt_count, max_attempts, next_attempt_at)
 		VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 0, $7, clock_timestamp())
@@ -375,24 +368,4 @@ func (s *PostgresStore) PrunePublishedQueueHandoffs(ctx context.Context, olderTh
 		return 0, fmt.Errorf("prune published queue handoffs: %w", err)
 	}
 	return result.RowsAffected()
-}
-
-func (s *PostgresStore) GetTenantPublishJobByID(ctx context.Context, tenantID uuid.UUID, jobID string) (*PublishJob, error) {
-	if tenantID == uuid.Nil || jobID == "" {
-		return nil, ErrInvalidTenantResource
-	}
-	job, err := scanPublishJob(s.db.QueryRowContext(ctx, `
-		SELECT id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload, status,
-			total_count, success_count, failure_count, created_at, completed_at, scheduled_at,
-			tenant_id, skipped_count, unknown_count
-		FROM publish_jobs
-		WHERE tenant_id = $1 AND id = $2`,
-		tenantID, jobID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, Errors.NotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get tenant publish job: %w", err)
-	}
-	return job, nil
 }

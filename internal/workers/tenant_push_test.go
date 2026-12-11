@@ -86,8 +86,8 @@ func (r *fakeTenantPushRoutes) SendPush(ctx context.Context, ref model.ProviderR
 func newTenantPushWorkerFixture() (model.SendTask, *fakeTenantPushStore) {
 	tenant := uuid.New()
 	task := model.SendTask{
-		Job:    &model.JobItem{TenantID: tenant, ID: uuid.NewString()},
-		Target: model.SendTarget{ReceiptID: uuid.NewString()},
+		Job:       &model.JobItem{TenantID: tenant, ID: uuid.NewString()},
+		ReceiptID: uuid.NewString(),
 	}
 	store := &fakeTenantPushStore{attempt: storage.TenantPushAttempt{
 		ProviderRef: model.ProviderRef{TenantID: tenant, RouteID: uuid.New()}, Platform: model.APNS, CredentialVersion: 1,
@@ -112,7 +112,7 @@ func TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite(t *testing.T) {
 			store.claimError = tt.claimError
 			store.writeError = tt.writeError
 			routes := &fakeTenantPushRoutes{}
-			outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+			outcomes := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
 			if err := outcomes.Close(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -154,7 +154,7 @@ func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			task, store := newTenantPushWorkerFixture()
 			routes := &fakeTenantPushRoutes{err: tt.err}
-			outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+			outcomes := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
 			if err := DispatchTenantPush(t.Context(), store, routes, task, outcomes); err != nil {
 				t.Fatal(err)
 			}
@@ -164,7 +164,7 @@ func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if receipt := delivery.Get().Receipt; routes.calls != 1 || receipt.Status != tt.status || receipt.StatusReason != tt.reason || receipt.InvalidateRegistration {
+			if receipt := delivery.Get(); routes.calls != 1 || receipt.Status != tt.status || receipt.StatusReason != tt.reason || receipt.InvalidateRegistration {
 				t.Fatalf("receipt = %+v, want %q %q", receipt, tt.status, tt.reason)
 			}
 		})
@@ -176,7 +176,7 @@ func TestDispatchTenantPushInvalidationUsesAdmissionVersion(t *testing.T) {
 	store.attempt.RegistrationVersion = 2
 	store.admittedVersion = 3
 	routes := &fakeTenantPushRoutes{err: model.ErrProviderInvalidToken}
-	outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+	outcomes := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
@@ -186,7 +186,7 @@ func TestDispatchTenantPushInvalidationUsesAdmissionVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt := delivery.Get().Receipt; routes.calls != 1 || !receipt.InvalidateRegistration ||
+	if receipt := delivery.Get(); routes.calls != 1 || !receipt.InvalidateRegistration ||
 		receipt.AdmittedRegistrationVersion != store.admittedVersion {
 		t.Fatalf("provider rejection for the reconfirmed registration = %+v, %d sends", receipt, routes.calls)
 	}
@@ -195,7 +195,7 @@ func TestDispatchTenantPushInvalidationUsesAdmissionVersion(t *testing.T) {
 func TestPushOutcomeWorkerRetriesScopedResult(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+	outcomes := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
 	stored := make(chan model.DeliveryReceipt, 1)
 	var attempts int
 	store := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
@@ -217,7 +217,7 @@ func TestPushOutcomeWorkerRetriesScopedResult(t *testing.T) {
 		<-done
 	})
 	receipt := model.DeliveryReceipt{ID: uuid.NewString(), TenantID: uuid.New(), ClaimID: uuid.New(), Status: model.DeliveryStatusSuccess}
-	if err := outcomes.Submit(ctx, model.SendOutcome{Receipt: receipt}); err != nil {
+	if err := outcomes.Submit(ctx, receipt); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -251,7 +251,7 @@ func TestDispatchTenantPushRetriesAdmissionBeforeSending(t *testing.T) {
 				wantStatus, wantCalls = model.DeliveryStatusSkipped, 0
 			}
 			routes := &fakeTenantPushRoutes{}
-			outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+			outcomes := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
@@ -261,7 +261,7 @@ func TestDispatchTenantPushRetriesAdmissionBeforeSending(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if receipt := delivery.Get().Receipt; receipt.Status != wantStatus || routes.calls != wantCalls || store.checkCalls != 3 {
+			if receipt := delivery.Get(); receipt.Status != wantStatus || routes.calls != wantCalls || store.checkCalls != 3 {
 				t.Fatalf("receipt %+v, %d sends, %d admission checks", receipt, routes.calls, store.checkCalls)
 			}
 		})
@@ -274,7 +274,7 @@ func TestFanoutTenantPushRetriesCurrentPageAndFinalization(t *testing.T) {
 	store := &fakeTenantPushFanoutStore{}
 	var emitted []string
 	err := FanoutTenantPush(ctx, store, 2, model.JobItem{ID: uuid.NewString()}, func(_ context.Context, task model.SendTask) error {
-		emitted = append(emitted, task.Target.ReceiptID)
+		emitted = append(emitted, task.ReceiptID)
 		return nil
 	})
 	if err != nil {

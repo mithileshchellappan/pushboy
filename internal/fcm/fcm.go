@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -265,7 +264,8 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 			}
 			bearer.SetAuthHeader(req)
 		}
-		resp, retry, err := c.attempt(req, admit)
+		client := c.httpClients[c.next.Add(1)%uint32(len(c.httpClients))]
+		resp, retry, err := providerhttp.Attempt(client, req, admit)
 		<-c.sem
 
 		if err != nil {
@@ -338,28 +338,6 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		}
 		retriedBearer = true
 	}
-}
-
-func (c *Client) attempt(req *http.Request, admit model.ProviderAdmission) (*http.Response, bool, error) {
-	client := c.httpClients[c.next.Add(1)%uint32(len(c.httpClients))]
-	if admit == nil && c.loadToken == nil {
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, isRetryableTransportError(err), model.ErrProviderFailed
-		}
-		return resp, false, nil
-	}
-	return providerhttp.Attempt(client, req, admit)
-}
-
-func isRetryableTransportError(err error) bool {
-	errStr := err.Error()
-	return strings.Contains(errStr, "GOAWAY") ||
-		strings.Contains(errStr, "connection reset") ||
-		strings.Contains(errStr, "connection refused") ||
-		strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "EOF") ||
-		strings.Contains(errStr, "timeout")
 }
 
 type oauthTransport struct {

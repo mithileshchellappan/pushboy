@@ -32,7 +32,7 @@ func TestProcessScheduledJobsEnqueuesReturnedJobs(t *testing.T) {
 
 	want := []model.JobItem{
 
-		{ID: "job-2", TenantID: tid, JobType: model.JobTypePush, UserID: "user-1", Payload: payload},
+		{ID: "job-2", TenantID: tid, Payload: payload},
 	}
 	if !reflect.DeepEqual(jobPipeline.submitted, want) {
 		t.Fatalf("submitted jobs = %#v, want %#v", jobPipeline.submitted, want)

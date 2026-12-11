@@ -177,7 +177,6 @@ type LiveActivityRequest struct {
 	CreatedAt    time.Time
 
 	Private            *PrivateLiveActivityIdentity
-	InputPushChannel   string
 	RequestUpdateToken bool
 }
 

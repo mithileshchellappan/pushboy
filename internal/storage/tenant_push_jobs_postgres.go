@@ -183,8 +183,11 @@ func (s *PostgresStore) redactTenantUserJobs(ctx context.Context, tx *sql.Tx, te
 }
 
 func (s *PostgresStore) GetTenantJob(ctx context.Context, tenantID uuid.UUID, jobID string) (*PublishJob, error) {
+	if tenantID == uuid.Nil || jobID == "" {
+		return nil, ErrInvalidTenantResource
+	}
 	job, err := scanPublishJob(s.db.QueryRowContext(ctx, `
-		SELECT id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), NULLIF(payload, 'null'::jsonb), status, total_count, success_count, failure_count,
+		SELECT id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload, status, total_count, success_count, failure_count,
 			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
 		FROM publish_jobs
 		WHERE tenant_id = $1 AND id = $2`, tenantID, jobID))
