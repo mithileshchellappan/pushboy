@@ -147,8 +147,8 @@ func verify(db *sql.DB, j *campaign) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	var receipts, failed int
-	check(db.QueryRow("SELECT count(*) FILTER (WHERE status='SUCCESS'), count(*) FILTER (WHERE status='FAILED') FROM delivery_receipts WHERE job_id=$1", j.id).Scan(&receipts, &failed))
+	var total, receipts, failed int
+	check(db.QueryRow("SELECT count(*), count(*) FILTER (WHERE status='SUCCESS'), count(*) FILTER (WHERE status='FAILED') FROM delivery_receipts WHERE job_id=$1", j.id).Scan(&total, &receipts, &failed))
 	mu.Lock()
 	defer mu.Unlock()
 	wantFailed := 0
@@ -169,7 +169,7 @@ func verify(db *sql.DB, j *campaign) {
 	when, err := time.Parse(time.RFC3339Nano, job.CompletedAt)
 	check(err)
 	j.completed = when
-	if job.ID != j.id || job.TotalCount != j.expected || job.SuccessCount != j.expected-wantFailed ||
+	if job.ID != j.id || total != j.expected || job.TotalCount != j.expected || job.SuccessCount != j.expected-wantFailed ||
 		job.FailureCount != wantFailed || job.UnknownCount+job.SkippedCount != 0 || receipts != j.count ||
 		failed != j.failed || receipts != job.SuccessCount || failed != job.FailureCount || j.completed.Before(j.due) {
 		log.Fatalf("unreconciled %s db=%d mock=%d failed=%d want=%d", j.name, receipts, j.count, failed, j.expected)
