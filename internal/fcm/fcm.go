@@ -378,8 +378,6 @@ func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
 	if cached := c.oauthToken.Load(); cached.Valid() {
 		return cached, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, oauthTimeout)
-	defer cancel()
 	select {
 	case c.oauthGate <- struct{}{}:
 		defer func() { <-c.oauthGate }()
@@ -392,6 +390,8 @@ func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
 	if cached := c.oauthToken.Load(); cached.Valid() {
 		return cached, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, oauthTimeout)
+	defer cancel()
 	token, err := c.loadToken(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

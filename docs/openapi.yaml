@@ -2265,8 +2265,6 @@ components:
           default: false
         collapse_id:
           type: string
-          maxLength: 64
-          description: Up to 64 UTF-8 bytes.
           example: conversation-c_123
         priority:
           type: string
@@ -2287,6 +2285,10 @@ components:
         - $ref: "#/components/schemas/NotificationPayload"
         - type: object
           properties:
+            collapse_id:
+              type: string
+              maxLength: 64
+              description: Up to 64 UTF-8 bytes on new sends.
             scheduled_at:
               type: string
               minLength: 1
@@ -2597,6 +2599,7 @@ components:
         createdAt: {type: string, format: date-time}
 
     BroadcastLiveActivityChannelRequest:
+      description: Requests over 16 KiB or final APNs payloads over 4096 bytes return HTTP 413.
       type: object
       additionalProperties: false
       required: [payload]
