@@ -380,6 +380,10 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	if claimID == uuid.Nil {
 		return TenantPushAttempt{}, ErrInvalidTenantResource
 	}
+	if err := s.pushSlots.Acquire(ctx, 1); err != nil {
+		return TenantPushAttempt{}, err
+	}
+	defer s.pushSlots.Release(1)
 	// A stale recipient still owns a committed claim so its outcome can be recorded.
 	var token, platform sql.NullString
 	var route uuid.NullUUID
@@ -409,6 +413,10 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 }
 
 func (s *PostgresStore) CheckTenantPushRecipient(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {
+	if err := s.pushSlots.Acquire(ctx, 1); err != nil {
+		return TenantPushAttempt{}, err
+	}
+	defer s.pushSlots.Release(1)
 	return scanTenantPushAttempt(s.pushAdmission.QueryRowContext(ctx, tenantID, jobID, receiptID, claimID), tenantID)
 }
 

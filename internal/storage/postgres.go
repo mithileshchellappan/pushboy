@@ -17,10 +17,12 @@ import (
 	"github.com/google/uuid"
 	pq "github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
+	"golang.org/x/sync/semaphore"
 )
 
 type PostgresStore struct {
 	db            *sql.DB
+	pushSlots     *semaphore.Weighted
 	pushClaim     *sql.Stmt
 	pushAdmission *sql.Stmt
 }
@@ -59,7 +61,9 @@ func newPostgresStore(db *sql.DB) (*PostgresStore, error) {
 		_ = claim.Close()
 		return nil, fmt.Errorf("prepare push admission check: %w", err)
 	}
-	return &PostgresStore{db: db, pushClaim: claim, pushAdmission: admission}, nil
+	// Keep registration, job creation and outcome writes moving during a send burst.
+	limit := max(1, db.Stats().MaxOpenConnections/2)
+	return &PostgresStore{db: db, pushSlots: semaphore.NewWeighted(int64(limit)), pushClaim: claim, pushAdmission: admission}, nil
 }
 
 func prepareSchema(db *sql.DB, upgrade bool) error {
