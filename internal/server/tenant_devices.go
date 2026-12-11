@@ -324,7 +324,7 @@ func validJSONUnicode(body []byte) bool {
 			return false
 		}
 		unit, err := strconv.ParseUint(string(body[1:5]), 16, 16)
-		if err != nil {
+		if err != nil || unit == 0 {
 			return false
 		}
 		body = body[5:]

@@ -34,12 +34,18 @@ func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request, tenan
 }
 
 func (s *Server) handleListTopics(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
-	topics, err := s.store.ListTenantTopics(r.Context(), tenantID)
+	route := "/v1/topics?tenant=" + tenantID.String()
+	query, limit, err := topicPageQuery(r, route)
+	if err != nil {
+		http.Error(w, "Invalid pagination", http.StatusBadRequest)
+		return
+	}
+	topics, err := s.store.ListTenantTopics(r.Context(), tenantID, query)
 	if err != nil {
 		writeAPIError(w, r, "Error listing topics", http.StatusInternalServerError, err)
 		return
 	}
-	s.respond(w, r, topics, http.StatusOK)
+	s.respond(w, r, topicPage(w, r, topics, limit, route, func(t storage.Topic) string { return t.ID }), http.StatusOK)
 }
 
 func (s *Server) handleGetTopicByID(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
@@ -87,14 +93,20 @@ func (s *Server) handleListUserTopics(w http.ResponseWriter, r *http.Request, te
 		return
 	}
 
-	memberships, err := s.store.ListTenantTopicMemberships(r.Context(), tenantID, uid)
+	route := "/v1/users/" + uid.String() + "/topics?tenant=" + tenantID.String()
+	query, limit, err := topicPageQuery(r, route)
+	if err != nil {
+		http.Error(w, "Invalid pagination", http.StatusBadRequest)
+		return
+	}
+	memberships, err := s.store.ListTenantTopicMemberships(r.Context(), tenantID, uid, query)
 	switch {
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "User not found", http.StatusNotFound)
 	case err != nil:
 		writeAPIError(w, r, "Error listing user topics", http.StatusInternalServerError, err)
 	default:
-		s.respond(w, r, memberships, http.StatusOK)
+		s.respond(w, r, topicPage(w, r, memberships, limit, route, func(m storage.TenantTopicMembership) string { return m.TopicID }), http.StatusOK)
 	}
 }
 
