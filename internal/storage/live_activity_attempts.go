@@ -429,10 +429,11 @@ func completePrivateLADispatch(ctx context.Context, tx *sql.Tx, tenantID uuid.UU
 	var action model.LiveActivityAction
 	var jobID string
 	var noPossibleAcceptance bool
+	var completedAt time.Time
 	err := tx.QueryRowContext(ctx, `
-		UPDATE live_activity_dispatches SET status = 'COMPLETED', completed_at = now()
+		UPDATE live_activity_dispatches SET status = 'COMPLETED', completed_at = statement_timestamp()
 		WHERE tenant_id = $1 AND id = $2 AND status = 'DISPATCHED' AND total_count = success_count + failure_count
-		RETURNING action, live_activity_job_id, success_count = 0 AND unknown_count = 0`, tenantID, dispatchID).Scan(&action, &jobID, &noPossibleAcceptance)
+		RETURNING action, live_activity_job_id, success_count = 0 AND unknown_count = 0, completed_at`, tenantID, dispatchID).Scan(&action, &jobID, &noPossibleAcceptance, &completedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -441,19 +442,19 @@ func completePrivateLADispatch(ctx context.Context, tx *sql.Tx, tenantID uuid.UU
 	}
 	if action == model.LiveActivityActionStart && noPossibleAcceptance {
 		_, err = tx.ExecContext(ctx, `
-            UPDATE live_activity_jobs j SET status = CASE WHEN expires_at <= now() THEN 'CLOSED' ELSE 'FAILED' END,
-                closed_at = LEAST(expires_at, now()), updated_at = now()
+            UPDATE live_activity_jobs j SET status = CASE WHEN expires_at <= $3 THEN 'CLOSED' ELSE 'FAILED' END,
+                closed_at = LEAST(expires_at, $3), updated_at = $3
             WHERE tenant_id = $1 AND id = $2 AND status = 'ACTIVE' AND ending_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM live_activity_token_activities i
-                    WHERE i.tenant_id = j.tenant_id AND i.job_id = j.id AND i.state = 'active')`, tenantID, jobID)
+                    WHERE i.tenant_id = j.tenant_id AND i.job_id = j.id AND i.state = 'active')`, tenantID, jobID, completedAt)
 		return err
 	}
 	if action != model.LiveActivityActionEnd {
 		return nil
 	}
 	_, err = tx.ExecContext(ctx, `
-		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = LEAST(expires_at, now()), updated_at = now()
-		WHERE tenant_id = $1 AND id = $2 AND status = 'ACTIVE'`, tenantID, jobID)
+		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = LEAST(expires_at, $3), updated_at = $3
+		WHERE tenant_id = $1 AND id = $2 AND status = 'ACTIVE'`, tenantID, jobID, completedAt)
 	return err
 }
 

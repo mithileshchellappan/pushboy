@@ -771,6 +771,63 @@ func TestPostgresPrivateLAWaitingForStartBinding(t *testing.T) {
 	}
 }
 
+func TestPostgresPrivateLASettlementAcrossExpiry(t *testing.T) {
+	for _, action := range []model.LiveActivityAction{model.LiveActivityActionStart, model.LiveActivityActionEnd} {
+		t.Run(string(action), func(t *testing.T) {
+			store, tenant := privateLAFixture(t)
+			ctx := t.Context()
+			device := privateLADevice(t, store, tenant, nil)
+			route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "project")
+			token := privateLAToken(t, store, tenant, device.ID, route, model.FCM, "update", "endpoint", "match")
+			start := privateLARequest(tenant, "match", model.LiveActivityActionStart)
+			start.UserUID, start.ActivityType = device.UID, "match"
+			dispatch := privateLADispatch(t, store, start, 1)
+			receipt := privateLAClaims(t, store, dispatch)[token]
+			if action == model.LiveActivityActionEnd {
+				if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
+					t.Fatal(err)
+				}
+				dispatch = privateLADispatch(t, store, privateLARequest(tenant, start.ActivityID, action), 1)
+				receipt = privateLAClaims(t, store, dispatch)[token]
+			}
+			receipt.Status = model.DeliveryStatusFailed
+
+			guard, err := store.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = guard.Rollback() }()
+			var pid int
+			if err := guard.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM live_activity_jobs
+				WHERE tenant_id = $1 AND activity_id = $2 FOR UPDATE`, tenant, start.ActivityID).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			settled := make(chan error, 1)
+			go func() { settled <- store.ApplyPrivateLAOutcome(ctx, receipt) }()
+			waitForPrivateLALock(t, ctx, store.db, pid)
+			var expiry time.Time
+			if err := guard.QueryRowContext(ctx, `UPDATE live_activity_jobs SET expires_at = statement_timestamp()
+				WHERE tenant_id = $1 AND activity_id = $2 RETURNING expires_at`, tenant, start.ActivityID).Scan(&expiry); err != nil {
+				t.Fatal(err)
+			}
+			if err := guard.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-settled; err != nil {
+				t.Fatal(err)
+			}
+			job, err := store.GetPrivateLAJob(ctx, tenant, start.ActivityID)
+			if err != nil || job.Status != model.LiveActivityJobStatusClosed || job.ClosedAt == nil || !job.ClosedAt.Equal(expiry) {
+				t.Fatalf("settled job %+v, expiry %v, error %v", job, expiry, err)
+			}
+			done, err := store.GetPrivateLADispatch(ctx, tenant, start.ActivityID, dispatch.ID)
+			if err != nil || done.CompletedAt == nil || done.CompletedAt.Before(expiry) {
+				t.Fatalf("settled dispatch %+v, expiry %v, error %v", done, expiry, err)
+			}
+		})
+	}
+}
+
 func TestPostgresPrivateLAExpiredJobPreventsDeliveryAndBinding(t *testing.T) {
 	store, tenant := privateLAFixture(t)
 	ctx := t.Context()
@@ -951,9 +1008,35 @@ func TestPostgresPrivateLATopicDeleteDuringBinding(t *testing.T) {
 	if err := <-deleted; !errors.As(err, &blocker) || blocker.ActivityID != start.ActivityID {
 		t.Fatalf("delete during binding: %+v, %v", blocker, err)
 	}
-	end := privateLADispatch(t, store, privateLARequest(tenant, start.ActivityID, model.LiveActivityActionEnd), 1)
-	if err := store.DeleteTenantTopic(ctx, tenant, "topic"); !errors.As(err, &blocker) || blocker.EndDispatchID != end.ID {
-		t.Fatalf("delete during end: %+v, %v", blocker, err)
+	endGate, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = endGate.Rollback() }()
+	if _, err := endGate.ExecContext(ctx, `LOCK TABLE live_activity_dispatches IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := endGate.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&guardPID); err != nil {
+		t.Fatal(err)
+	}
+	var end *LiveActivityDispatch
+	accepted := make(chan error, 1)
+	go func() {
+		var err error
+		_, end, err = store.CreatePrivateLADispatch(ctx, privateLARequest(tenant, start.ActivityID, model.LiveActivityActionEnd))
+		accepted <- err
+	}()
+	ending := waitForPrivateLALock(t, ctx, store.db, guardPID)
+	go func() { deleted <- store.DeleteTenantTopic(ctx, tenant, "topic") }()
+	waitForPrivateLALock(t, ctx, store.db, ending)
+	if err := endGate.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-accepted; err != nil || end.TotalCount != 1 {
+		t.Fatalf("end dispatch %+v, %v", end, err)
+	}
+	if err := <-deleted; !errors.As(err, &blocker) || blocker.EndDispatchID != end.ID {
+		t.Fatalf("delete overlapping end %s: %+v, %v", end.ID, blocker, err)
 	}
 	for _, outcome := range privateLAClaims(t, store, end) {
 		if err := store.ApplyPrivateLAOutcome(ctx, outcome); err != nil {
@@ -1270,7 +1353,7 @@ func TestPostgresPrivateLALifecycleMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	route := pushRegistrationTestProvider(t, store, tenantID, model.APNS, "sandbox", "com.example.upgrade")
-	prepare := func(activity, token string, status model.DeliveryStatus, unknown int) string {
+	prepare := func(activity, token string, status model.DeliveryStatus, unknown int) (string, time.Time) {
 		t.Helper()
 		device := privateLADevice(t, store, tenantID, nil)
 		tokenID := privateLAToken(t, store, tenantID, device.ID, route, model.APNS, "start", token, "match")
@@ -1278,7 +1361,8 @@ func TestPostgresPrivateLALifecycleMigration(t *testing.T) {
 		req.UserUID, req.ActivityType = device.UID, "match"
 		req.Options = []byte(`{"alert":{"title":"Match"},"attributesType":"MatchAttributes","attributes":{}}`)
 		d := privateLADispatch(t, store, req, 1)
-		if _, err := db.ExecContext(ctx, `
+		var completedAt time.Time
+		if err := db.QueryRowContext(ctx, `
             WITH expired AS (
                 UPDATE live_activity_jobs SET expires_at = created_at + INTERVAL '30 days'
                 WHERE tenant_id=$1 AND activity_id=$2
@@ -1286,12 +1370,17 @@ func TestPostgresPrivateLALifecycleMigration(t *testing.T) {
                 UPDATE delivery_receipts SET status=$4, dispatched_at=now(), claim_id=gen_random_uuid(), la_attempt_count=1, la_claimed_at=now(), la_admitted_at=now() WHERE tenant_id=$1 AND la_dispatch_id=$3
             )
             UPDATE live_activity_dispatches SET status='COMPLETED',failure_count=1,unknown_count=$5,completed_at=now()
-            WHERE tenant_id=$1 AND id=$3`, tenantID, activity, d.ID, status, unknown); err != nil {
+            WHERE tenant_id=$1 AND id=$3 RETURNING completed_at`, tenantID, activity, d.ID, status, unknown).Scan(&completedAt); err != nil {
 			t.Fatal(err)
 		}
-		return tokenID
+		return tokenID, completedAt
 	}
-	rejected := prepare("rejected", "aabb", model.DeliveryStatusFailed, 0)
+	rejected, completedAt := prepare("rejected", "aabb", model.DeliveryStatusFailed, 0)
+	prepare("expired", "eeff", model.DeliveryStatusFailed, 0)
+	if _, err := db.ExecContext(ctx, `UPDATE live_activity_jobs SET created_at = created_at - INTERVAL '1 day'
+		WHERE tenant_id = $1 AND activity_id = 'expired'`, tenantID); err != nil {
+		t.Fatal(err)
+	}
 	prepare("ambiguous", "ccdd", model.DeliveryStatusUnknown, 1)
 	if _, err := db.ExecContext(ctx, `UPDATE live_activity_tokens SET supports_broadcast_channels=true WHERE id=$1`, rejected); err != nil {
 		t.Fatal(err)
@@ -1300,8 +1389,13 @@ func TestPostgresPrivateLALifecycleMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed, err := store.GetPrivateLAJob(ctx, tenantID, "rejected")
-	if err != nil || failed.Status != model.LiveActivityJobStatusFailed {
+	if err != nil || failed.Status != model.LiveActivityJobStatusFailed || failed.ClosedAt == nil || !failed.ClosedAt.Equal(completedAt) {
 		t.Fatalf("migrated rejection %+v, %v", failed, err)
+	}
+	expired, err := store.GetPrivateLAJob(ctx, tenantID, "expired")
+	if err != nil || expired.Status != model.LiveActivityJobStatusClosed || expired.ClosedAt == nil ||
+		!expired.ClosedAt.Equal(expired.CreatedAt.Add(8*time.Hour)) || !expired.ClosedAt.Equal(*expired.ExpiresAt) {
+		t.Fatalf("migrated expiry %+v, %v", expired, err)
 	}
 	uncertain, err := store.GetPrivateLAJob(ctx, tenantID, "ambiguous")
 	if err != nil || uncertain.Status != model.LiveActivityJobStatusActive || !uncertain.ExpiresAt.Equal(uncertain.CreatedAt.Add(8*time.Hour)) {

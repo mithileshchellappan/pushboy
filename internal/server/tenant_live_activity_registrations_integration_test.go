@@ -167,6 +167,7 @@ func TestTenantLiveActivityRegistrationHTTP(t *testing.T) {
 	request("PUT", registrations, readKey, start, 403, nil)
 	request("PUT", registrations, key, registerBody(foreignRoute, "update", firstToken), 404, nil)
 	request("PUT", registrations, key, registerBody(routeID, "start", firstToken), 400, nil)
+	request("PUT", registrations, key, strings.TrimSuffix(start, "}")+`,"supportsUpdateToken":false}`, 400, nil)
 	var first, replay storage.TenantLiveActivityRegistration
 	request("PUT", registrations, key, start, 200, &first)
 	request("PUT", registrations, key, start, 200, &replay)
