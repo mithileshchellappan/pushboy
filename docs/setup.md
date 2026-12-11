@@ -263,7 +263,7 @@ The 38 → 37 downgrade refuses to run while a retry is pending or in flight (SQ
 
 ### Migration 42
 
-Stop older writers before upgrading. Migration 42 preserves existing APNs start-token capability behavior, caps active APNs-only activity lifetimes at eight hours from acceptance, and marks definitively unsuccessful starts without a bound instance as failed. Historical start receipts and dispatch results are retained. The down migration preserves the recorded expiry and lifecycle changes. It refuses to discard independent update-token capabilities that differ from broadcast capabilities. Use a pre-upgrade backup to restore the previous lifecycle state.
+Stop older writers before upgrading. Migration 42 preserves existing APNs start-token capability behavior and caps active APNs-only activity lifetimes at eight hours from acceptance. For definitively unsuccessful starts without a bound instance, it records FAILED at dispatch completion if the activity was still live, or CLOSED at the effective expiry if the dispatch settled later. Historical start receipts and dispatch results are retained. The down migration preserves the recorded expiry and lifecycle changes. It refuses to discard independent update-token capabilities that differ from broadcast capabilities. Use a pre-upgrade backup to restore the previous lifecycle state.
 
 ## Tenant bootstrap
 
@@ -587,7 +587,7 @@ curl -fsS -X POST "$PUSHBOY_URL/v1/live-activity/activities/order-123/start" \
   }'
 ```
 
-Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`, `pushboyInstallationId`, and the numeric `pushboyOwnershipVersion`. Include these fields in the app's ActivityKit attributes. The app and widget can compare the installation and ownership version with the current session to reconcile stale activities. ActivityKit may display an already-admitted start after logout before the app can dismiss it or the widget can hide its private content. Set `supportsUpdateToken` on APNs start registrations to control whether a private start requests an update token with `input-push-token`. Registrations and clients that omit the new field retain the `supportsBroadcastChannels` behavior.
+Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`, `pushboyInstallationId`, and the numeric `pushboyOwnershipVersion`. Include these fields in the app's ActivityKit attributes. The app and widget can compare the installation and ownership version with the current session to reconcile stale activities. ActivityKit may display an already-admitted start after logout before the app can dismiss it or the widget can hide its private content. Set `supportsUpdateToken` on APNs start registrations to control whether a private start requests an update token with `input-push-token`. APNs registrations that omit the field retain the `supportsBroadcastChannels` behavior. Omit `supportsUpdateToken` on FCM update registrations.
 
 FCM sends `activity_id`, `instance_id`, `installation_id`, `ownership_version`, and `dispatch_version` as top-level data strings. Use these fields for delivery checks and read app content from `payload`. Discard messages for a different installation or ownership version. Within an instance, discard dispatch versions at or below the highest version already processed. Keep that version after an end so a delayed start or update cannot recreate the activity.
 

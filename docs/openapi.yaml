@@ -2440,7 +2440,7 @@ components:
           description: Set true only for APNs start endpoints that support broadcast channels.
         supportsUpdateToken:
           type: boolean
-          description: For APNs start registrations. Controls input-push-token on private starts. Omit to use supportsBroadcastChannels.
+          description: Controls input-push-token on APNs private starts. Omit to use supportsBroadcastChannels. FCM update registrations must omit this field.
         token:
           type: string
           writeOnly: true
@@ -2448,6 +2448,10 @@ components:
           maxLength: 4096
           description: Up to 4096 UTF-8 bytes after decoding. APNs tokens use an even number of hexadecimal digits.
         disable: {type: boolean, default: false}
+      dependentSchemas:
+        supportsUpdateToken:
+          properties: {role: {const: start}}
+          required: [role]
       allOf:
         - oneOf:
             - properties: {expectedRegistrationVersion: {const: 0}, expectedRegistrationId: false}
