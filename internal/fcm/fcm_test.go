@@ -37,8 +37,8 @@ func TestParseFCMError(t *testing.T) {
 		{"typed unregistered", unregisteredBody, http.StatusNotFound, true, "registration-token-not-registered"},
 		{"wrong status", unregisteredBody, http.StatusBadRequest, false, "provider request failed"},
 		{"wrong detail type", `{"error":{"details":[{"errorCode":"UNREGISTERED"}]}}`, http.StatusNotFound, false, "provider request failed"},
-		{"third-party auth rejection", `{"error":{"status":"UNAUTHENTICATED","details":[{` + fcmDetails + `,"errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}`, http.StatusUnauthorized, false, "provider request failed"},
-		{"wrong namespace", `{"error":{"status":"PERMISSION_DENIED","details":[{` + fcmDetails + `,"errorCode":"SENDER_ID_MISMATCH"}]}}`, http.StatusForbidden, false, "provider request failed"},
+		{"third-party auth rejection", `{"error":{"status":"UNAUTHENTICATED","details":[{` + fcmDetails + `,"errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}`, http.StatusUnauthorized, false, "third-party push credentials rejected"},
+		{"wrong namespace", `{"error":{"status":"PERMISSION_DENIED","details":[{` + fcmDetails + `,"errorCode":"SENDER_ID_MISMATCH"}]}}`, http.StatusForbidden, false, "registration does not match provider route"},
 		{"provider message only", `{"error":{"message":"secret-body-sentinel UNREGISTERED","status":"secret-status-sentinel"}}`, http.StatusNotFound, false, "provider request failed"},
 		{"malformed json", `secret-error-sentinel`, http.StatusInternalServerError, false, "provider request failed"},
 	} {
@@ -480,16 +480,12 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 
 	cancelWait, second := sendAsync()
 	defer cancelWait()
-	for len(client.sem) != 2 {
-		select {
-		case <-ctx.Done():
-			t.Fatal("second sender did not acquire capacity before waiting for OAuth")
-		case <-time.After(time.Millisecond):
-		}
+	if len(client.sem) != 0 {
+		t.Fatal("OAuth exchange consumed provider capacity")
 	}
 	cancelWait()
 	waitCanceled(second)
-	if len(client.sem) != 1 || exchanges.Load() != 1 {
+	if len(client.sem) != 0 || exchanges.Load() != 1 {
 		t.Fatalf("waiting sender leaked capacity or started another exchange: capacity=%d exchanges=%d", len(client.sem), exchanges.Load())
 	}
 
@@ -707,5 +703,26 @@ func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 				t.Fatalf("elapsed = %v, want between %v and %v", elapsed, tc.minElapsed, tc.maxElapsed)
 			}
 		})
+	}
+}
+
+func TestFCMCachedBearerSkipsRefreshGate(t *testing.T) {
+	client := &Client{oauthGate: make(chan struct{}, 1), sem: make(chan struct{}, 1), projectID: "project"}
+	client.oauthGate <- struct{}{}
+	client.oauthToken.Store(&oauth2.Token{AccessToken: "cached", Expiry: time.Now().Add(time.Hour)})
+	client.loadToken = func(context.Context) (*oauth2.Token, error) {
+		t.Fatal("cached send started a token refresh")
+		return nil, nil
+	}
+	client.httpClients = []*http.Client{{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Authorization") != "Bearer cached" {
+			t.Fatal("expected cached bearer")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := client.SendWithAdmission(ctx, "token", &model.NotificationPayload{Title: "test"}, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
 	}
 }
