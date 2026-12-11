@@ -374,6 +374,8 @@ Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID
 
 Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
 
+The send response includes `status: "queued"`, the job ID, and the initial `job_status` (`QUEUED` or `SCHEDULED`). Use the returned `job_id` to poll the notification. Omit `scheduled_at` for immediate delivery. Supply a future RFC 3339 timestamp to schedule a send. JSON strings and object keys in the payload must be free of U+0000.
+
 Reconfirming an active endpoint with the same provider route and token keeps its pending deliveries eligible. Pushboy skips recipients after an ownership change, token or route rotation, or registration invalidation, even if the invalidated endpoint is reactivated before delivery. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt.
 
 ## Topic membership
@@ -390,6 +392,8 @@ curl -fsS -X DELETE "$memberships/announcements?lane=liveActivity" -H "Authoriza
 Changing accounts on an installation leaves each account’s subscriptions in place. The per-lane timestamps record when each subscription began. Retrying preserves them.
 
 Topic publishing uses the normal lane. Pushboy snapshots the active registrations of its members at acceptance. A recipient whose normal subscription ends before delivery is skipped. Topic deletions preserve accepted jobs and receipts. See the [publish and scheduling examples](../README.md#api-examples).
+
+To page through topics or a user's memberships, request `GET /v1/topics?limit=50` or `GET /v1/users/{uid}/topics?limit=50`. The response contains `items`, `has_more`, and `next_cursor`. When `has_more` is true, use `?limit=50&cursor={next_cursor}` on the same tenant and route. Page sizes range from 1 to 200. Omitting both parameters returns the existing full array.
 
 ## Installation API
 
@@ -610,7 +614,7 @@ Send changes with `POST /v1/live-activity/activities/{activityID}/update` and an
 
 Send an explicit `POST .../{activityID}/end` with the final payload, or an empty request object to reuse the latest content state. End closes the activity to late starts and bindings and targets the eligible instances already bound. Use a fresh idempotency key for each operation and repeat that key and request if you retry.
 
-With `read` scope, use `GET .../{activityID}` for logical state and `GET .../{activityID}/dispatches/{dispatchID}` with the returned dispatch ID for provider outcomes. `successCount` records provider acceptance. `failureCount` includes all other terminal outcomes. Its `skippedCount` subset changed eligibility before send, and the `unknownCount` subset has an unconfirmed provider outcome. Use client telemetry to confirm presentation or local dismissal.
+With `read` scope, use `GET .../{activityID}` for logical state and `GET .../{activityID}/dispatches/{dispatchID}` with the returned dispatch ID for provider outcomes. `successCount` records provider acceptance. `failedCount` counts definitive failures. Add `successCount`, `failedCount`, `skippedCount`, and `unknownCount` to count terminal recipients once. The existing `failureCount` includes all terminal outcomes without provider acceptance. Its `skippedCount` subset changed eligibility before send, and the `unknownCount` subset has an unconfirmed provider outcome. Use client telemetry to confirm presentation or local dismissal.
 
 Live Activity dispatches retry individual recipients after a definite temporary refusal or a failure before submission, up to `MAX_RETRY_NOTIFICATION` retries. APNs server errors wait at least 15 minutes. FCM uses exponential backoff with jitter starting at 60 seconds for rate limits and 10 seconds for server errors. A longer `Retry-After` delay takes precedence. [APNs retry guidance](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) · [FCM retry guidance](https://firebase.google.com/docs/cloud-messaging/scale-fcm#handling_retries) · [FCM quota guidance](https://firebase.google.com/docs/cloud-messaging/error-codes#quota-exceeded)
 

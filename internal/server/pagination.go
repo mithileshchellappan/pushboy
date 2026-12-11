@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -28,7 +30,7 @@ type pageCursor struct {
 	Version   int    `json:"v"`
 	Route     string `json:"route"`
 	Status    string `json:"status,omitempty"`
-	SortValue string `json:"sort_value"`
+	SortValue string `json:"sort_value,omitempty"`
 	ID        string `json:"id"`
 }
 
@@ -60,17 +62,11 @@ func parseCursor(raw string, route string, status model.NotificationJobStatus) (
 		return storage.PageCursor{}, nil
 	}
 
-	payload, err := base64.RawURLEncoding.DecodeString(raw)
+	cursor, err := decodeCursor(raw, route, status)
 	if err != nil {
 		return storage.PageCursor{}, err
 	}
-
-	var cursor pageCursor
-	if err := json.Unmarshal(payload, &cursor); err != nil {
-		return storage.PageCursor{}, err
-	}
-
-	if cursor.Version != cursorVersion || cursor.Route != route || cursor.Status != string(status) || cursor.SortValue == "" || cursor.ID == "" {
+	if cursor.ID == "" {
 		return storage.PageCursor{}, errors.New("invalid cursor")
 	}
 	sortValue, err := time.Parse(time.RFC3339Nano, cursor.SortValue)
@@ -84,22 +80,83 @@ func parseCursor(raw string, route string, status model.NotificationJobStatus) (
 	}, nil
 }
 
+func decodeCursor(raw, route string, status model.NotificationJobStatus) (pageCursor, error) {
+	payload, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return pageCursor{}, err
+	}
+
+	var cursor pageCursor
+	if err := json.Unmarshal(payload, &cursor); err != nil {
+		return pageCursor{}, err
+	}
+
+	if cursor.Version != cursorVersion || cursor.Route != route || cursor.Status != string(status) {
+		return pageCursor{}, errors.New("invalid cursor")
+	}
+	return cursor, nil
+}
+
 func encodeCursor(route string, status model.NotificationJobStatus, sortValue time.Time, id string) string {
 	if sortValue.IsZero() || id == "" {
 		return ""
 	}
 
-	payload, err := json.Marshal(pageCursor{
+	return marshalCursor(pageCursor{
 		Version:   cursorVersion,
 		Route:     route,
 		Status:    string(status),
 		SortValue: formatAPITime(sortValue),
 		ID:        id,
 	})
+}
+
+func marshalCursor(cursor pageCursor) string {
+	payload, err := json.Marshal(cursor)
 	if err != nil {
 		return ""
 	}
 	return base64.RawURLEncoding.EncodeToString(payload)
+}
+
+// A limit or cursor opts callers into the page envelope. Older callers receive the array.
+func topicPageQuery(r *http.Request, route string) (storage.TopicListQuery, int, error) {
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return storage.TopicListQuery{}, 0, err
+	}
+	if !params.Has("limit") && !params.Has("cursor") {
+		return storage.TopicListQuery{}, 0, nil
+	}
+	if len(params["limit"]) > 1 || len(params["cursor"]) > 1 {
+		return storage.TopicListQuery{}, 0, errors.New("duplicate page parameter")
+	}
+	limit, err := parseLimit(params.Get("limit"))
+	if err != nil {
+		return storage.TopicListQuery{}, 0, err
+	}
+	query := storage.TopicListQuery{Limit: limit + 1}
+	if raw := params.Get("cursor"); raw != "" {
+		c, err := decodeCursor(raw, route, "")
+		if err != nil || c.SortValue != "" || strings.ContainsRune(c.ID, 0) {
+			return storage.TopicListQuery{}, 0, errors.New("invalid topic cursor")
+		}
+		query.AfterID = &c.ID
+	}
+	return query, limit, nil
+}
+
+func topicPageResponse[T any](items []T, limit int, route string, id func(T) string) any {
+	if limit == 0 {
+		return items
+	}
+	page := listResponse[T]{Items: items}
+	if len(items) > limit {
+		page.Items = items[:limit]
+		page.HasMore = true
+		page.NextCursor = marshalCursor(pageCursor{Version: cursorVersion, Route: route, ID: id(items[limit-1])})
+	}
+	return page
 }
 
 func pageQueryFromRequest(r *http.Request, route string) (storage.PageQuery, int, error) {
