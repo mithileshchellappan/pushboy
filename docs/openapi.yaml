@@ -2599,7 +2599,7 @@ components:
         createdAt: {type: string, format: date-time}
 
     BroadcastLiveActivityChannelRequest:
-      description: Requests over 16 KiB or final APNs payloads over 4096 bytes return HTTP 413.
+      description: Requests over 16 KiB or final APNs broadcast payloads over 5120 bytes return HTTP 413.
       type: object
       additionalProperties: false
       required: [payload]
@@ -2611,8 +2611,7 @@ components:
           type: object
           description: |
             Public channels use the APNs No Message Stored policy. Omit expiration and ttl
-            for immediate delivery. Nonzero values return HTTP 400. The final JSON payload,
-            including the ActivityKit envelope, must fit in 4096 bytes.
+            for immediate delivery. Nonzero values return HTTP 400.
           properties:
             expiration:
               enum: [0, "0", null]

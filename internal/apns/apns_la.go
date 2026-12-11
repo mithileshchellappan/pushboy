@@ -39,7 +39,7 @@ func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string
 	}
 
 	endpoint := fmt.Sprintf("%s/3/device/%s", c.endpoint, url.PathEscape(token))
-	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, request.Private != nil))
+	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, maxDevicePayloadBytes, headers, admit, request.Private != nil))
 }
 
 func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options model.ParsedLiveActivityOptions) ([]byte, map[string]string, error) {
