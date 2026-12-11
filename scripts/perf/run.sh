@@ -133,7 +133,8 @@ measure() {
   stop
   sed -n 's/^metrics //p' "$work/pass" >> "$private/$2.jsonl"
   sql -d bench -c "SELECT 'eligibility', sum(calls), sum(plans), round(sum(total_plan_time)::numeric,1),
-    round(sum(total_exec_time)::numeric,1) FROM pg_stat_statements WHERE query LIKE '%WITH receipt AS MATERIALIZED%'
+    round(sum(total_exec_time)::numeric,1) FROM pg_stat_statements
+    WHERE (query LIKE '%WITH receipt AS MATERIALIZED%' OR query LIKE '%WITH locked_job AS MATERIALIZED%UPDATE delivery_receipts%')
     AND query NOT LIKE '%pg_stat_statements%'"
   sql -d bench -c "SELECT 'provider_version', coalesce(sum(calls),0) FROM pg_stat_statements
     WHERE query LIKE '%SELECT pc.credential_version%FROM provider_configs%' AND query NOT LIKE '%pg_stat_statements%'"
