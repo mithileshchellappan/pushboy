@@ -167,16 +167,12 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 
 func TestPostgresTenantPushFanoutFailureSettlesDispatchedPendingReceipts(t *testing.T) {
 	ctx := t.Context()
-	m, db := newTenantMigrationFixture(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	store := &PostgresStore{db: db}
+	store := newIsolatedPushStore(t)
 	tenant := tenantPushJobTestTenant(t, store)
 	otherTenant := tenantPushJobTestTenant(t, store)
 	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
 	secondDevice := enrollPushRegistrationTestDevice(t, store, tenant)
-	if _, err := db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
+	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
 		tenant, secondDevice.ID, firstDevice.UID); err != nil {
 		t.Fatal(err)
 	}

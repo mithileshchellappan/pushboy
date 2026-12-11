@@ -345,18 +345,6 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock)
 }
 
-type tenantPushRecipientReader interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-func readTenantPushRecipient(ctx context.Context, db tenantPushRecipientReader, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID, lockForInvalidation bool) (TenantPushAttempt, error) {
-	query := tenantPushRecipientSelect
-	if lockForInvalidation {
-		query = tenantPushInvalidationSelect
-	}
-	return scanTenantPushAttempt(db.QueryRowContext(ctx, query, tenantID, jobID, receiptID, claimID), tenantID)
-}
-
 func scanTenantPushAttempt(row *sql.Row, tenantID uuid.UUID) (TenantPushAttempt, error) {
 	attempt := TenantPushAttempt{ProviderRef: model.ProviderRef{TenantID: tenantID}}
 	err := row.Scan(&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion, &attempt.RegistrationVersion)
@@ -406,7 +394,8 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 		return TenantPushAttempt{}, ErrTenantPushRecipientDone
 	}
 
-	attempt, attemptErr := readTenantPushRecipient(ctx, tx, tenantID, jobID, receiptID, claimID, false)
+	row := tx.StmtContext(ctx, s.pushRecipient).QueryRowContext(ctx, tenantID, jobID, receiptID, claimID)
+	attempt, attemptErr := scanTenantPushAttempt(row, tenantID)
 	if attemptErr != nil && !errors.Is(attemptErr, ErrTenantPushRecipientStale) {
 		return TenantPushAttempt{}, attemptErr
 	}
@@ -417,7 +406,7 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 }
 
 func (s *PostgresStore) CheckTenantPushRecipient(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {
-	return scanTenantPushAttempt(s.db.QueryRowContext(ctx, tenantPushAdmissionSelect, tenantID, jobID, receiptID, claimID), tenantID)
+	return scanTenantPushAttempt(s.pushAdmission.QueryRowContext(ctx, tenantID, jobID, receiptID, claimID), tenantID)
 }
 
 func (s *PostgresStore) FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error {

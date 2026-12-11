@@ -11,6 +11,19 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
+func newIsolatedPushStore(t *testing.T) *PostgresStore {
+	t.Helper()
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := newPostgresStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 func tenantPushJobTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 	t.Helper()
 	tenant := pushRegistrationTestTenant(t, store)
@@ -425,6 +438,52 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatalf("delayed outcome receipt or enqueue failure changed: %+v, %v", receipts, err)
 	}
 
+}
+
+func TestPostgresTenantPushReusesEligibilityStatements(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	store.db.SetMaxOpenConns(1)
+	tenant := tenantPushJobTestTenant(t, store)
+	device := enrollPushRegistrationTestDevice(t, store, tenant)
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "push-project")
+	if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: "endpoint",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateTenantUserJob(ctx, tenant, device.UID, &model.NotificationPayload{Title: "Hello"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 2)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("recipients: %v, %v", ids, err)
+	}
+
+	claim := uuid.New()
+	for pass := range 2 {
+		if pass == 1 {
+			store.db.SetMaxIdleConns(0)
+			store.db.SetMaxIdleConns(1)
+		}
+		for range 2 {
+			if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var reused int
+		if err := store.db.QueryRowContext(ctx, `
+			SELECT count(DISTINCT statement) FROM pg_prepared_statements
+			WHERE statement IN ($1, $2) AND generic_plans + custom_plans >= 2`,
+			tenantPushRecipientSelect, tenantPushAdmissionSelect).Scan(&reused); err != nil || reused != 2 {
+			t.Fatalf("reused eligibility statements = %d, want 2: %v", reused, err)
+		}
+	}
 }
 
 func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
@@ -851,11 +910,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 
 func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	ctx := t.Context()
-	m, db := newTenantMigrationFixture(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	store := &PostgresStore{db: db}
+	store := newIsolatedPushStore(t)
 
 	tenant := tenantPushJobTestTenant(t, store)
 	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
@@ -998,7 +1053,7 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].ID != schedJob.ID {
 		t.Fatalf("GetScheduledJobs = %+v, %v", due, err)
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM queue_handoffs WHERE lane = 'push' AND stage = 'job' AND dedupe_key = $1`, schedJob.ID); err != nil {
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM queue_handoffs WHERE lane = 'push' AND stage = 'job' AND dedupe_key = $1`, schedJob.ID); err != nil {
 		t.Fatal(err)
 	}
 	recovered, err = store.GetRecoverableTenantPushJobs(ctx, 0, 10)

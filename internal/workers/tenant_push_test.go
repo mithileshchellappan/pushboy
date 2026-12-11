@@ -75,8 +75,8 @@ type fakeTenantPushRoutes struct {
 	err   error
 }
 
-func (r *fakeTenantPushRoutes) SendPush(ctx context.Context, ref model.ProviderRef, _ model.Platform, _ string, _ *model.NotificationPayload, admit dispatch.TenantAdmission) error {
-	if err := admit(ctx, ref, 1); err != nil {
+func (r *fakeTenantPushRoutes) SendPush(ctx context.Context, attempt storage.TenantPushAttempt, _ *model.NotificationPayload, admit dispatch.TenantAdmission) error {
+	if err := admit(ctx, attempt.ProviderRef, attempt.CredentialVersion); err != nil {
 		return err
 	}
 	r.calls++
