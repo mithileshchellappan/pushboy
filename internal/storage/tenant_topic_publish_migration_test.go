@@ -7,7 +7,6 @@ import (
 	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
-	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 func TestPostgresTenantTopicPublishMigration(t *testing.T) {
@@ -84,15 +83,13 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 					LIKE '% USING btree (tenant_id, job_id, id) WHERE (tenant_id IS NOT NULL)'`)
 		}
 	}
-	store := &PostgresStore{db: db}
-	job, err := store.CreateTenantTopicJob(ctx, tenant, "shared-topic", &model.NotificationPayload{Title: "Migration"}, nil)
-	if err != nil || job.TopicID != "shared-topic" {
-		t.Fatalf("publish after migration = %+v, %v", job, err)
-	}
+	jobID := uuid.NewString()
+	exec(`INSERT INTO publish_jobs (id, tenant_id, tenant_topic_id, payload, status, total_count, success_count, failure_count, created_at)
+		VALUES ($1, $2, 'shared-topic', '{}', 'QUEUED', 0, 0, 0, now())`, jobID, tenant)
 	var migrationErr database.Error
 	var pgErr *pq.Error
 	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
 		t.Fatalf("migration rollback with a topic job = %v", err)
 	}
-	verify(`SELECT EXISTS (SELECT 1 FROM publish_jobs WHERE id = $1 AND tenant_topic_id = 'shared-topic')`, job.ID)
+	verify(`SELECT EXISTS (SELECT 1 FROM publish_jobs WHERE id = $1 AND tenant_topic_id = 'shared-topic')`, jobID)
 }

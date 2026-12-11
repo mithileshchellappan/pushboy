@@ -17,25 +17,19 @@ type pushOutcomeWriter interface {
 type OutcomeApplyFunc[O any] func(ctx context.Context, outcomes []O) error
 
 type OutcomeWorker[O any] struct {
-	dlqPipeline    pipeline.Pipeline[O]
-	apply          OutcomeApplyFunc[O]
-	queueSize      int
-	queueFlushTime int
+	outcomePipeline pipeline.Pipeline[O]
+	apply           OutcomeApplyFunc[O]
+	queueSize       int
+	queueFlushTime  int
 }
 
-func NewPushOutcomeWorker(store pushOutcomeWriter, dlqPipeline pipeline.Pipeline[model.SendOutcome], queueSize int, queueFlushTime int) OutcomeWorker[model.SendOutcome] {
+func NewPushOutcomeWorker(store pushOutcomeWriter, outcomePipeline pipeline.Pipeline[model.DeliveryReceipt], queueSize int, queueFlushTime int) OutcomeWorker[model.DeliveryReceipt] {
 	queueSize, queueFlushTime = normalizeOutcomeSettings(queueSize, queueFlushTime)
-	return OutcomeWorker[model.SendOutcome]{
-		dlqPipeline:    dlqPipeline,
-		queueSize:      queueSize,
-		queueFlushTime: queueFlushTime,
-		apply: func(ctx context.Context, outcomes []model.SendOutcome) error {
-			receipts := make([]model.DeliveryReceipt, 0, len(outcomes))
-			for _, outcome := range outcomes {
-				receipts = append(receipts, outcome.Receipt)
-			}
-			return store.ApplyPushOutcomeBatch(ctx, receipts)
-		},
+	return OutcomeWorker[model.DeliveryReceipt]{
+		outcomePipeline: outcomePipeline,
+		queueSize:       queueSize,
+		queueFlushTime:  queueFlushTime,
+		apply:           store.ApplyPushOutcomeBatch,
 	}
 }
 
@@ -81,7 +75,7 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		window, cancel := context.WithTimeout(ctx, time.Duration(o.queueFlushTime)*time.Second)
 		closed := false
 		for window.Err() == nil {
-			delivery, err := o.dlqPipeline.Receive(window)
+			delivery, err := o.outcomePipeline.Receive(window)
 			if err != nil {
 				if window.Err() != nil {
 					break

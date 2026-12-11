@@ -164,13 +164,11 @@ type privateLAAttemptReader interface {
 func readPrivateLAAttempt(ctx context.Context, db privateLAAttemptReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, startOutcome bool) (PrivateLAAttempt, error) {
 	var attempt PrivateLAAttempt
 	attempt.ProviderRef.TenantID = tenantID
-	attempt.Job.TenantID = tenantID
-	attempt.Job.DispatchID = dispatchID
 	var payload, options []byte
 	err := db.QueryRowContext(ctx, readPrivateLAAttemptSQL, tenantID, dispatchID, receiptID, claimID, startOutcome).Scan(
 		&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion,
 		&attempt.TokenID, &attempt.InstanceID, &attempt.InstallationID, &attempt.OwnershipVersion, &attempt.DispatchVersion,
-		&attempt.SupportsUpdateToken, &attempt.Job.JobID, &attempt.Job.ActivityID, &attempt.Job.Activity,
+		&attempt.SupportsUpdateToken, &attempt.Job.ActivityID, &attempt.Job.Activity,
 		&attempt.Job.Action, &payload, &options, &attempt.Job.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PrivateLAAttempt{}, ErrPrivateLAAttemptStale
@@ -253,7 +251,7 @@ const readPrivateLAAttemptSQL = `
 	)
 	SELECT r.token, r.platform, r.provider_config_id, r.credential_version, r.token_id, r.la_instance_id,
 	       r.device_id, r.ownership_version, r.private_version,
-	       r.supports_update_token, r.id, r.activity_id, r.activity_type, r.action, r.payload, r.options, r.created_at
+	       r.supports_update_token, r.activity_id, r.activity_type, r.action, r.payload, r.options, r.created_at
 	FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
 	FOR SHARE OF a`
 

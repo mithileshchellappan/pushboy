@@ -23,7 +23,16 @@ func runAdminOperatorCommand(ctx context.Context, store *storage.PostgresStore, 
 		return errors.New("tenant must be a nonzero lowercase hyphenated UUID")
 	}
 	if args[0] == "revoke-operator-membership" {
-		return store.RevokeAdminMembership(ctx, args[1], tenantID)
+		removed, err := store.RevokeAdminMembership(ctx, args[1], tenantID)
+		if err != nil {
+			return err
+		}
+		if removed {
+			_, err = fmt.Fprintln(output, "membership revoked")
+		} else {
+			_, err = fmt.Fprintln(output, "membership already absent")
+		}
+		return err
 	}
 	return store.BootstrapAdminOperator(ctx, args[1], tenantID, args[3], handoff)
 }

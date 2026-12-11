@@ -277,7 +277,7 @@ func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 
 func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Migrate(37); err != nil {
+	if err := migration.Migrate(40); err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
@@ -292,6 +292,9 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	start := privateLARequest(tenant, "in-flight", model.LiveActivityActionStart)
 	start.UserUID, start.ActivityType = device.UID, "match"
 	dispatch := privateLADispatch(t, store, start, 1)
+	if err := migration.Migrate(37); err != nil {
+		t.Fatal(err)
+	}
 	claim := uuid.New()
 	var id string
 	if err := db.QueryRowContext(ctx, `
@@ -321,9 +324,15 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 		t.Fatalf("in-flight receipt after migration and restart = %+v, %v", result, err)
 	}
 
+	if err := migration.Migrate(40); err != nil {
+		t.Fatal(err)
+	}
 	privateLADispatch(t, store, privateLARequest(tenant, start.ActivityID, model.LiveActivityActionEnd), 0)
 	start.ActivityID, start.OperationID = "retry", uuid.New()
 	retried := privateLADispatch(t, store, start, 1)
+	if err := migration.Migrate(38); err != nil {
+		t.Fatal(err)
+	}
 	receipt := privateLAClaims(t, store, retried)[token]
 	receipt.Status = model.DeliveryStatusFailed
 	receipt.StatusReason = model.TenantPushReasonProviderUnavailable

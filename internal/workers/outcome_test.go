@@ -28,8 +28,8 @@ func TestPushOutcomeWorkerProcessOutcomeAppliesReceipts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			store := &fakePushOutcomeWriter{err: tt.err}
 			worker := NewPushOutcomeWorker(store, nil, 10, 10)
-			batch := []pendingOutcome[model.SendOutcome]{
-				{delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome("push-job")}},
+			batch := []pendingOutcome[model.DeliveryReceipt]{
+				{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("push-job")}},
 			}
 
 			err := worker.processPending(context.Background(), batch)
@@ -59,7 +59,7 @@ func TestPushOutcomeWorkerClampsInvalidSettings(t *testing.T) {
 
 func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
 	ctx := t.Context()
-	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+	pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
 	if err := pipe.Submit(ctx, sendOutcome("final")); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
 func TestPushOutcomeWorkerRetriesCanceledFinalWrite(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+	pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](1)
 	if err := pipe.Submit(ctx, sendOutcome("final")); err != nil {
 		t.Fatal(err)
 	}
@@ -134,15 +134,15 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 	})
 
 	worker := NewPushOutcomeWorker(writer, nil, 4, 10)
-	batch := []pendingOutcome[model.SendOutcome]{
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome("ok-1")}},
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome("poison")}},
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome("ok-2")}},
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome("ok-3")}},
+	batch := []pendingOutcome[model.DeliveryReceipt]{
+		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("ok-1")}},
+		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("poison")}},
+		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("ok-2")}},
+		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("ok-3")}},
 	}
 
-	retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.SendOutcome]{batch})
-	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].delivery.Get().Receipt.JobID != "poison" || retry[0][0].attempts != 1 {
+	retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch})
+	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].delivery.Get().JobID != "poison" || retry[0][0].attempts != 1 {
 		t.Fatalf("retry after first flush = %+v, want single poison item with attempts=1", retry)
 	}
 	mu.Lock()
@@ -184,7 +184,7 @@ func TestPushOutcomeWorkerStartIsolatesPoisonAndDrainsCleanly(t *testing.T) {
 		return nil
 	})
 
-	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](16)
+	pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](16)
 	worker := NewPushOutcomeWorker(writer, pipe, 2, 10)
 
 	done := make(chan struct{})
@@ -233,18 +233,18 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			return nil
 		})
 		worker := NewPushOutcomeWorker(writer, nil, 1000, 10)
-		batch := make([]pendingOutcome[model.SendOutcome], 1000)
+		batch := make([]pendingOutcome[model.DeliveryReceipt], 1000)
 		for i := range batch {
 			id := "healthy"
 			if i%50 == 0 {
 				id = "poison"
 			}
-			batch[i] = pendingOutcome[model.SendOutcome]{
-				delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome(id)},
+			batch[i] = pendingOutcome[model.DeliveryReceipt]{
+				delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome(id)},
 			}
 		}
 
-		queue := [][]pendingOutcome[model.SendOutcome]{batch}
+		queue := [][]pendingOutcome[model.DeliveryReceipt]{batch}
 		for range 20 {
 			if len(queue) == 0 {
 				break
@@ -266,14 +266,14 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			return errors.New("db down")
 		})
 		worker := NewPushOutcomeWorker(writer, nil, 64, 10)
-		batch := make([]pendingOutcome[model.SendOutcome], 64)
+		batch := make([]pendingOutcome[model.DeliveryReceipt], 64)
 		for i := range batch {
-			batch[i] = pendingOutcome[model.SendOutcome]{
-				delivery: fakeOutcomeDelivery[model.SendOutcome]{outcome: sendOutcome("job")},
+			batch[i] = pendingOutcome[model.DeliveryReceipt]{
+				delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("job")},
 			}
 		}
 
-		retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.SendOutcome]{batch})
+		retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch})
 		total := 0
 		for _, chunk := range retry {
 			total += len(chunk)
@@ -299,7 +299,7 @@ func TestPushOutcomeWorkerCapsRetryBufferOnPersistentFailure(t *testing.T) {
 		return errors.New("db offline")
 	})
 
-	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](32)
+	pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](32)
 	worker := NewPushOutcomeWorker(writer, pipe, 3, 10)
 
 	done := make(chan struct{})
@@ -377,15 +377,6 @@ func (f fakeOutcomeDelivery[T]) Nack(context.Context, error) (bool, error) {
 	return false, nil
 }
 
-func sendOutcome(jobID string) model.SendOutcome {
-	return model.SendOutcome{
-		Task: model.SendTask{
-			Job: &model.JobItem{ID: jobID, JobType: model.JobTypePush},
-		},
-		Receipt: model.DeliveryReceipt{
-			JobID:   jobID,
-			TokenID: jobID + "-token",
-			Status:  model.DeliveryStatusFailed,
-		},
-	}
+func sendOutcome(jobID string) model.DeliveryReceipt {
+	return model.DeliveryReceipt{JobID: jobID, Status: model.DeliveryStatusFailed}
 }

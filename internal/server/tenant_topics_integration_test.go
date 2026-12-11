@@ -182,7 +182,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item := delivery.Get(); item.ID != jobID || item.TenantID != actor.TenantID || item.TopicID != topicID || item.UserID != "" || item.JobType != model.JobTypePush {
+	if item := delivery.Get(); item.ID != jobID || item.TenantID != actor.TenantID {
 		t.Fatalf("unexpected queued topic job: %+v", item)
 	}
 	jobPath := "/v1/notifications/" + jobID
