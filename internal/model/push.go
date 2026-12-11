@@ -20,6 +20,8 @@ const (
 	NotificationJobStatusFailed     NotificationJobStatus = "FAILED"
 )
 
+const MaxCollapseIDBytes = 64
+
 type NotificationPayload struct {
 	Title string `json:"title"`
 	Body  string `json:"body"`
