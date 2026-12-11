@@ -372,7 +372,7 @@ paths:
       description: Requires read scope. A membership appears while either lane is subscribed.
       security: [{TenantKey: []}]
       parameters:
-        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/TopicPageLimit"
         - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
@@ -1140,7 +1140,7 @@ paths:
       security:
         - TenantKey: []
       parameters:
-        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/TopicPageLimit"
         - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
@@ -1995,6 +1995,12 @@ components:
         minimum: 1
         maximum: 200
         default: 50
+    TopicPageLimit:
+      name: limit
+      in: query
+      required: false
+      description: Supplying a limit opts into a paginated response. A cursor without a limit uses a page size of 50. Omit both to receive the full array.
+      schema: {type: integer, minimum: 1, maximum: 200}
     NotificationStatus:
       name: status
       in: query
