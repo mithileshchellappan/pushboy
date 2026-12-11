@@ -59,7 +59,10 @@ The installer reads `PUSHBOY_VERSION` when choosing a checkout. It writes `PUSHB
 
 The bundled Compose service waits up to `4m15s` for Pushboy to exit. If you change `SHUTDOWN_TIMEOUT_SECONDS` in `.env`, set `PUSHBOY_STOP_GRACE_PERIOD` to cover two such intervals plus the final five-second wait, with a margin for process exit. For example, use `6m15s` for a 180-second phase timeout. If storage errors outlast the shutdown window, claim recovery can later mark outstanding receipts `UNKNOWN`.
 
-When upgrading an older container with the default 120-second phases, run `docker compose up -d --timeout 255 pushboy` so the outgoing process has time to drain during recreation. If the outgoing process uses longer phases, increase `--timeout` in seconds to cover them.
+After selecting the new source revision or release tag and completing any required migrations, recreate the service with the command for your installation. With the default 120-second phases, `--timeout 255` gives the outgoing container time to drain. Increase the timeout in seconds if the outgoing process uses longer phases. Follow the [upgrade and rollback procedure](docs/setup.md#upgrade-and-rollback).
+
+- For a source checkout, run `docker compose up -d --build --timeout 255 pushboy`
+- For a release image, run `docker compose up -d --no-build --timeout 255 pushboy`
 
 ## API Examples
 
