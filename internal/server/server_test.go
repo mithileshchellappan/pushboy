@@ -116,6 +116,8 @@ func TestNotificationRequestJSON(t *testing.T) {
 				{"invalid schedule", `{"title":"Sale","scheduled_at":"tomorrow"}`, "invalid scheduled_at format"},
 				{"offset hour out of range", `{"title":"Sale","scheduled_at":"2035-01-02T03:04:05+24:00"}`, "invalid scheduled_at format"},
 				{"offset minute out of range", `{"title":"Sale","scheduled_at":"2035-01-02T03:04:05-01:60"}`, "invalid scheduled_at format"},
+				{"NUL in data key", `{"title":"x","data":{"a\u0000b":"value"}}`, "Bad request"},
+				{"NUL in title", `{"title":"a\u0000b"}`, "Bad request"},
 				{"past schedule", `{"title":"Sale","scheduled_at":"2000-01-01T00:00:00Z"}`, "scheduled_at must be in the future"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -125,7 +127,7 @@ func TestNotificationRequestJSON(t *testing.T) {
 					}
 				})
 			}
-			res := request(`{"title":"Sale"}`)
+			res := request(`{"title":"Sale","data":{"literal":"\\u0000"}}`)
 			if res.Code != http.StatusAccepted || store.job.ID == "" || store.job.ScheduledAt != nil {
 				t.Fatalf("got %d %q and job %+v, want an immediate job when scheduled_at is omitted", res.Code, res.Body.String(), store.job)
 			}
