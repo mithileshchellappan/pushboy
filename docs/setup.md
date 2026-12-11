@@ -635,7 +635,7 @@ Account changes stop delivery to the activity under the previous ownership versi
 
 ## APNs broadcast channels
 
-Use APNs broadcast channels for public event data. One broadcast request targets all subscribers to the channel. Pushboy creates channels with Apple's No Message Stored policy. Omit `ttl` and `expiration` from broadcasts. Nonzero values return HTTP 400, and an encoded payload over 4,096 bytes returns HTTP 413.
+Use APNs broadcast channels for public event data. One broadcast request targets all subscribers to the channel. Pushboy creates channels with Apple's No Message Stored policy. Omit `ttl` and `expiration` from broadcasts. Nonzero values return HTTP 400. Broadcast update and end return HTTP 413 if the HTTP request exceeds 16 KiB or the encoded APNs payload exceeds 4,096 bytes.
 
 On `/v1/live-activity/channels/{activityID}`, the tenant key needs `providers:manage` for `PUT` and `DELETE`, `read` for `GET`, and `send` for `POST /update` and `POST /end`. Broadcast requests require a JSON object `payload` (`content-state`) and optional `options`, validate the active channel and APNs route in PostgreSQL before sending, and publish to Apple's broadcast hosts (`https://api-broadcast.push.apple.com` for production and `https://api-broadcast.sandbox.push.apple.com` for sandbox; channel management uses `api-manage-broadcast.*`). Repeating `PUT` for the same mapping returns its state without sending another create request to APNs. A new active mapping returns 201, an existing active mapping returns 200, and an unfinished or uncertain creation returns 202. Only an active mapping exposes `channelId`.
 

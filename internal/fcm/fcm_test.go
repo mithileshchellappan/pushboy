@@ -726,3 +726,31 @@ func TestFCMCachedBearerSkipsRefreshGate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFCMQueuedRefreshGetsFullExchangeTimeout(t *testing.T) {
+	client := newClient("project", 1, 1, 0)
+	client.oauthGate = make(chan struct{}, 1)
+	client.oauthGate <- struct{}{}
+	released := make(chan time.Time, 1)
+	timer := time.AfterFunc(50*time.Millisecond, func() {
+		released <- time.Now()
+		<-client.oauthGate
+	})
+	defer timer.Stop()
+	client.loadToken = func(ctx context.Context) (*oauth2.Token, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok || deadline.Before((<-released).Add(oauthTimeout)) {
+			t.Error("time waiting for the refresh gate reduced the OAuth exchange timeout")
+		}
+		return &oauth2.Token{AccessToken: "refreshed"}, nil
+	}
+	client.httpClients[0].Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Authorization") != "Bearer refreshed" {
+			t.Error("queued send did not use the refreshed bearer")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	if err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
