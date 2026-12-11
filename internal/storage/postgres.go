@@ -160,27 +160,19 @@ func scanPublishJob(scanner interface{ Scan(dest ...any) error }) (*PublishJob, 
 func (s *PostgresStore) ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error {
 	legacy := make([]model.DeliveryReceipt, 0, len(receipts))
 	for len(receipts) > 0 {
-		receipt := receipts[0]
-		switch {
-		case receipt.TenantID == uuid.Nil:
-			legacy = append(legacy, receipt)
-		case receipt.Status == model.DeliveryStatusSuccess:
-			n := 1
-			for n < min(len(receipts), tenantPushSuccessBatchLimit) &&
-				receipts[n].TenantID != uuid.Nil && receipts[n].Status == model.DeliveryStatusSuccess {
-				n++
-			}
-			if err := s.applyTenantPushSuccesses(ctx, receipts[:n]); err != nil {
-				return err
-			}
-			receipts = receipts[n:]
-			continue
-		default:
-			if err := s.applyTenantPushOutcome(ctx, receipt); err != nil {
-				return err
+		n := min(len(receipts), tenantPushOutcomeBatchLimit)
+		tenantReceipts := make([]model.DeliveryReceipt, 0, n)
+		for _, receipt := range receipts[:n] {
+			if receipt.TenantID == uuid.Nil {
+				legacy = append(legacy, receipt)
+			} else {
+				tenantReceipts = append(tenantReceipts, receipt)
 			}
 		}
-		receipts = receipts[1:]
+		if err := s.applyTenantPushOutcomes(ctx, tenantReceipts); err != nil {
+			return err
+		}
+		receipts = receipts[n:]
 	}
 	if len(legacy) == 0 {
 		return nil
