@@ -68,7 +68,10 @@ func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request, tenan
 	}
 
 	err = s.store.DeleteTenantTopic(r.Context(), tenantID, id)
+	var blocker *storage.TopicActivityConflict
 	switch {
+	case errors.As(err, &blocker):
+		s.respond(w, r, blocker, http.StatusConflict)
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "Topic not found", http.StatusNotFound)
 	case errors.Is(err, storage.Errors.Conflict):

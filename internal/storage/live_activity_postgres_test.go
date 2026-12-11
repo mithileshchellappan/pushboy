@@ -258,6 +258,11 @@ func TestPostgresPrivateLAFCMTopicMembershipAndEndpointReuse(t *testing.T) {
 
 	privateLADispatch(t, store, privateLARequest(tenant, "activity-first", model.LiveActivityActionUpdate), 0)
 	privateLADispatch(t, store, privateLARequest(tenant, "activity-second", model.LiveActivityActionUpdate), 1)
+	var blocker *TopicActivityConflict
+	if err := store.DeleteTenantTopic(ctx, tenant, "first"); !errors.As(err, &blocker) || blocker.ActivityID != "activity-first" || blocker.EndDispatchID != "" {
+		t.Fatalf("delete active topic: %+v, %v", blocker, err)
+	}
+	privateLADispatch(t, store, privateLARequest(tenant, "activity-first", model.LiveActivityActionEnd), 0)
 	if err := store.DeleteTenantTopic(ctx, tenant, "first"); err != nil {
 		t.Fatal(err)
 	}
@@ -789,6 +794,10 @@ func TestPostgresPrivateLAExpiredJobPreventsDeliveryAndBinding(t *testing.T) {
 	if _, err := store.CheckPrivateLAAttempt(ctx, tenant, d.ID, receipt.ID, receipt.ClaimID); !errors.Is(err, ErrPrivateLAAttemptStale) {
 		t.Fatalf("admission after expiration = %v", err)
 	}
+	expired, err := store.GetPrivateLAJob(ctx, tenant, start.ActivityID)
+	if err != nil || expired.Status != model.LiveActivityJobStatusClosed || expired.ClosedAt == nil || !expired.ClosedAt.Equal(*expired.ExpiresAt) {
+		t.Fatalf("expired activity %+v, %v", expired, err)
+	}
 	for _, action := range []model.LiveActivityAction{model.LiveActivityActionUpdate, model.LiveActivityActionEnd} {
 		if _, _, err := store.CreatePrivateLADispatch(ctx, privateLARequest(tenant, start.ActivityID, action)); !errors.Is(err, Errors.NotFound) {
 			t.Fatalf("%s after expiration = %v", action, err)
@@ -807,6 +816,13 @@ func TestPostgresPrivateLAExpiredJobPreventsDeliveryAndBinding(t *testing.T) {
 		SELECT update_token_id IS NULL FROM live_activity_token_activities WHERE tenant_id = $1 AND instance_id = $2`,
 		tenant, attempt.InstanceID).Scan(&noBinding); err != nil || !noBinding {
 		t.Fatalf("late start outcome after expiration = %t, %v", noBinding, err)
+	}
+	replacement := start
+	replacement.ActivityID, replacement.OperationID = "replacement", uuid.New()
+	privateLADispatch(t, store, replacement, 1)
+	previous, err := store.GetPrivateLAJob(ctx, tenant, start.ActivityID)
+	if err != nil || previous.ClosedAt == nil || !previous.ClosedAt.Equal(*expired.ClosedAt) {
+		t.Fatalf("historical closedAt changed after replacement: %+v, %v", previous, err)
 	}
 }
 
@@ -931,7 +947,20 @@ func TestPostgresPrivateLATopicDeleteDuringBinding(t *testing.T) {
 	if err := <-bound; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-deleted; err != nil {
+	var blocker *TopicActivityConflict
+	if err := <-deleted; !errors.As(err, &blocker) || blocker.ActivityID != start.ActivityID {
+		t.Fatalf("delete during binding: %+v, %v", blocker, err)
+	}
+	end := privateLADispatch(t, store, privateLARequest(tenant, start.ActivityID, model.LiveActivityActionEnd), 1)
+	if err := store.DeleteTenantTopic(ctx, tenant, "topic"); !errors.As(err, &blocker) || blocker.EndDispatchID != end.ID {
+		t.Fatalf("delete during end: %+v, %v", blocker, err)
+	}
+	for _, outcome := range privateLAClaims(t, store, end) {
+		if err := store.ApplyPrivateLAOutcome(ctx, outcome); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.DeleteTenantTopic(ctx, tenant, "topic"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.GetTenantTopic(ctx, tenant, "topic"); !errors.Is(err, Errors.NotFound) {
@@ -1152,5 +1181,146 @@ func TestPostgresPrivateLAReplacementPreservesAcceptedEnd(t *testing.T) {
 				t.Fatalf("replacement start after old end completes = %+v, %v", attempt, err)
 			}
 		})
+	}
+}
+
+func TestPostgresPrivateLAStartLifetimeAndAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		platforms              []model.Platform
+		outcome                model.DeliveryStatus
+		wantActive, wantCapped bool
+	}{
+		{"APNs failed", []model.Platform{model.APNS}, model.DeliveryStatusFailed, false, true},
+		{"APNs ambiguous", []model.Platform{model.APNS}, model.DeliveryStatusUnknown, true, true},
+		{"FCM skipped", []model.Platform{model.FCM}, model.DeliveryStatusSkipped, false, false},
+		{"FCM accepted", []model.Platform{model.FCM}, model.DeliveryStatusSuccess, true, false},
+		{"mixed accepted", []model.Platform{model.APNS, model.FCM}, model.DeliveryStatusSuccess, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, tenant := privateLAFixture(t)
+			ctx := t.Context()
+			owner, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "account", ExternalID: "owner"}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstDevice := privateLADevice(t, store, tenant, &owner.UID)
+			start := privateLARequest(tenant, "order", model.LiveActivityActionStart)
+			expiry := time.Now().UTC().Truncate(time.Second).Add(72 * time.Hour)
+			start.UserUID, start.ActivityType, start.ExpiresAt = firstDevice.UID, "Order", &expiry
+			start.Options = []byte(`{"alert":{"title":"Order"},"attributesType":"OrderAttributes","attributes":{}}`)
+			for n, platform := range tc.platforms {
+				device := firstDevice
+				if n != 0 {
+					device = privateLADevice(t, store, tenant, &firstDevice.UID)
+				}
+				role := "start"
+				if platform == model.FCM {
+					role = "update"
+				}
+				route := pushRegistrationTestProvider(t, store, tenant, platform, "production", "order-project")
+				privateLAToken(t, store, tenant, device.ID, route, platform, role, "aabb", "Order")
+			}
+			job, dispatch, err := store.CreatePrivateLADispatch(ctx, start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantExpiry := expiry
+			if tc.wantCapped {
+				wantExpiry = job.CreatedAt.Add(8 * time.Hour)
+			}
+			if !job.ExpiresAt.Equal(wantExpiry) {
+				t.Fatalf("expiry %v, want %v", job.ExpiresAt, wantExpiry)
+			}
+			for _, receipt := range privateLAClaims(t, store, dispatch) {
+				receipt.Status = tc.outcome
+				if tc.outcome == model.DeliveryStatusFailed {
+					receipt.StatusReason, receipt.InvalidateRegistration = model.TenantPushReasonInvalidRegistration, true
+				}
+				if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			job, err = store.GetPrivateLAJob(ctx, tenant, start.ActivityID)
+			if err != nil || (job.Status == model.LiveActivityJobStatusActive) != tc.wantActive {
+				t.Fatalf("settled job %+v, %v", job, err)
+			}
+			setting, err := store.GetLiveActivitySetting(ctx, tenant, firstDevice.ID, "Order")
+			if err != nil || !setting.AutoStartEnabled || setting.AutoStartAvailable != (tc.outcome != model.DeliveryStatusFailed) {
+				t.Fatalf("effective preference %+v, %v", setting, err)
+			}
+			start.ActivityID, start.OperationID = "replacement", uuid.New()
+			_, _, err = store.CreatePrivateLADispatch(ctx, start)
+			if tc.wantActive && !errors.Is(err, Errors.Conflict) || !tc.wantActive && err != nil {
+				t.Fatalf("replacement after %s: %v", tc.outcome, err)
+			}
+		})
+	}
+}
+
+func TestPostgresPrivateLALifecycleMigration(t *testing.T) {
+	migration, db := newTenantMigrationFixture(t)
+	ctx := t.Context()
+	if err := migration.Migrate(41); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
+	var tenantID uuid.UUID
+	if err := store.BootstrapTenant(ctx, "lifecycle upgrade", func(tenant Tenant, _ string) error { tenantID = tenant.ID; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenantID, model.APNS, "sandbox", "com.example.upgrade")
+	prepare := func(activity, token string, status model.DeliveryStatus, unknown int) string {
+		t.Helper()
+		device := privateLADevice(t, store, tenantID, nil)
+		tokenID := privateLAToken(t, store, tenantID, device.ID, route, model.APNS, "start", token, "match")
+		req := privateLARequest(tenantID, activity, model.LiveActivityActionStart)
+		req.UserUID, req.ActivityType = device.UID, "match"
+		req.Options = []byte(`{"alert":{"title":"Match"},"attributesType":"MatchAttributes","attributes":{}}`)
+		d := privateLADispatch(t, store, req, 1)
+		if _, err := db.ExecContext(ctx, `
+            WITH expired AS (
+                UPDATE live_activity_jobs SET expires_at = created_at + INTERVAL '30 days'
+                WHERE tenant_id=$1 AND activity_id=$2
+            ), settled AS (
+                UPDATE delivery_receipts SET status=$4, dispatched_at=now(), claim_id=gen_random_uuid(), la_attempt_count=1, la_claimed_at=now(), la_admitted_at=now() WHERE tenant_id=$1 AND la_dispatch_id=$3
+            )
+            UPDATE live_activity_dispatches SET status='COMPLETED',failure_count=1,unknown_count=$5,completed_at=now()
+            WHERE tenant_id=$1 AND id=$3`, tenantID, activity, d.ID, status, unknown); err != nil {
+			t.Fatal(err)
+		}
+		return tokenID
+	}
+	rejected := prepare("rejected", "aabb", model.DeliveryStatusFailed, 0)
+	prepare("ambiguous", "ccdd", model.DeliveryStatusUnknown, 1)
+	if _, err := db.ExecContext(ctx, `UPDATE live_activity_tokens SET supports_broadcast_channels=true WHERE id=$1`, rejected); err != nil {
+		t.Fatal(err)
+	}
+	if err := migration.Up(); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := store.GetPrivateLAJob(ctx, tenantID, "rejected")
+	if err != nil || failed.Status != model.LiveActivityJobStatusFailed {
+		t.Fatalf("migrated rejection %+v, %v", failed, err)
+	}
+	uncertain, err := store.GetPrivateLAJob(ctx, tenantID, "ambiguous")
+	if err != nil || uncertain.Status != model.LiveActivityJobStatusActive || !uncertain.ExpiresAt.Equal(uncertain.CreatedAt.Add(8*time.Hour)) {
+		t.Fatalf("migrated ambiguous start %+v, %v", uncertain, err)
+	}
+	var compatible bool
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(supports_update_token,supports_broadcast_channels) FROM live_activity_tokens WHERE id=$1`, rejected).Scan(&compatible); err != nil || !compatible {
+		t.Fatalf("migrated broadcast capability %t, %v", compatible, err)
+	}
+	if err := migration.Steps(-1); err != nil {
+		t.Fatalf("rollback with legacy capabilities: %v", err)
+	}
+	if err := migration.Up(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE live_activity_tokens SET supports_update_token=false WHERE id=$1`, rejected); err != nil {
+		t.Fatal(err)
+	}
+	if err := migration.Steps(-1); err == nil {
+		t.Fatal("discarded an explicit update-token capability")
 	}
 }

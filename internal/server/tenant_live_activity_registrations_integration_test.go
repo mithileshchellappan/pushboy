@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -146,6 +147,19 @@ func TestTenantLiveActivityRegistrationHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("PUT", registrations, key, registerBody(apns.ID, "update", "deadbeef"), 400, nil)
+	apnsBody := strings.TrimSuffix(registerBody(apns.ID, "start", "aabb"), "}") + `,"supportsUpdateToken":true}`
+	var apnsStart storage.TenantLiveActivityRegistration
+	request("PUT", siblingRegistrations, key, apnsBody, 200, &apnsStart)
+	if !apnsStart.SupportsUpdateToken || apnsStart.SupportsBroadcastChannels {
+		t.Fatalf("private APNs capability: %+v", apnsStart)
+	}
+	var apnsReplay storage.TenantLiveActivityRegistration
+	request("PUT", siblingRegistrations, key, apnsBody, 200, &apnsReplay)
+	if apnsReplay != apnsStart {
+		t.Fatalf("APNs capability replay: %+v", apnsReplay)
+	}
+	request("PUT", siblingRegistrations, key, strings.Replace(apnsBody, `"supportsUpdateToken":true`, `"supportsUpdateToken":false`, 1), 409, nil)
+
 	start := registerBody(routeID, "update", firstToken)
 	request("GET", registrations, "", "", 401, nil)
 	request("GET", firstType, foreignKey, "", 404, nil)
@@ -276,7 +290,7 @@ func TestTenantLiveActivityRegistrationHTTP(t *testing.T) {
 	request("GET", firstType, key, "", 410, nil)
 	active = nil
 	request("GET", siblingRegistrations, key, "", 200, &active)
-	if len(active) != 1 || active[0] != sibling {
+	if len(active) != 2 || !slices.Contains(active, sibling) || !slices.Contains(active, apnsStart) {
 		t.Fatalf("sibling registration changed: %+v", active)
 	}
 	request("POST", claimTarget+"/claim", key, withSource(bound.Source), 200, &claimReplay)
