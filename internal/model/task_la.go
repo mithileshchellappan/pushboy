@@ -10,7 +10,6 @@ import (
 type LAJobItem struct {
 	TenantID   uuid.UUID
 	Action     LiveActivityAction
-	JobID      string
 	DispatchID string
 	ActivityID string
 	Activity   string
@@ -21,8 +20,6 @@ type LAJobItem struct {
 }
 
 type LASendTask struct {
-	Target SendTarget
-	LAJob  *LAJobItem
-
-	ChannelID string
+	ReceiptID string
+	LAJob     *LAJobItem
 }
