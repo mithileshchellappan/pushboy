@@ -299,27 +299,46 @@ const tenantPushMembershipFilter = `WHERE d.tenant_topic_id IS NULL OR EXISTS (
 				%s
 			)`
 
-var (
-	tenantPushRecipientSelect    = tenantPushRecipientQuery("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "")
-	tenantPushAdmissionSelect    = tenantPushRecipientQuery("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
-	tenantPushInvalidationSelect = tenantPushRecipientQuery("FOR SHARE OF d", "", "FOR NO KEY UPDATE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
-)
+const tenantPushRecipientColumns = `r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
+				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id,
+				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid`
 
-func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
-	return fmt.Sprintf(`
+const tenantPushReadReceipt = `
 		WITH receipt AS MATERIALIZED (
 			SELECT job_id, tenant_id, device_id, ownership_version, token_id, registration_id, registration_version,
 				provider_config_id, credential_version, normal_membership_id, user_uid, claim_id, status
 			FROM delivery_receipts
 			WHERE tenant_id = $1 AND job_id = $2 AND id = $3
 		), recipient AS MATERIALIZED (
-			SELECT r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
-				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id,
-				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid
+			SELECT ` + tenantPushRecipientColumns + `
 			FROM receipt r
 			JOIN publish_jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id
 			WHERE r.claim_id = $4 AND r.status = 'SENDING'
-		), installation AS MATERIALIZED (
+		), `
+
+var (
+	tenantPushClaim = `
+		WITH locked_job AS MATERIALIZED (
+			SELECT tenant_id, id, status, user_uid, tenant_topic_id FROM publish_jobs
+			WHERE tenant_id = $1 AND id = $2 FOR SHARE
+		), recipient AS (
+			UPDATE delivery_receipts r SET status = 'SENDING', claim_id = $4,
+				claimed_at = COALESCE(r.claimed_at, clock_timestamp())
+			FROM locked_job j
+			WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.id = $3
+				AND ((r.status = 'PENDING' AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED'))
+					OR (r.status = 'SENDING' AND r.claim_id = $4))
+			RETURNING ` + tenantPushRecipientColumns + `
+		), eligible AS (
+			WITH ` + tenantPushEligibility("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "") + `
+		)
+		SELECT e.* FROM recipient LEFT JOIN eligible e ON true`
+	tenantPushAdmissionSelect    = tenantPushReadReceipt + tenantPushEligibility("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
+	tenantPushInvalidationSelect = tenantPushReadReceipt + tenantPushEligibility("FOR SHARE OF d", "", "FOR NO KEY UPDATE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
+)
+
+func tenantPushEligibility(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
+	return fmt.Sprintf(`installation AS MATERIALIZED (
 			SELECT r.* FROM recipient r
 			JOIN tenant_devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id AND d.user_uid = r.user_uid
 				AND d.ownership_version = r.ownership_version AND d.retired_at IS NULL
@@ -361,48 +380,26 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	if claimID == uuid.Nil {
 		return TenantPushAttempt{}, ErrInvalidTenantResource
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return TenantPushAttempt{}, err
-	}
-	defer tx.Rollback()
-
-	var status model.NotificationJobStatus
-	err = tx.QueryRowContext(ctx, `
-		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE`, tenantID, jobID).Scan(&status)
+	// A stale recipient still owns a committed claim so its outcome can be recorded.
+	var token, platform sql.NullString
+	var route uuid.NullUUID
+	var credentialVersion, registrationVersion sql.NullInt64
+	err := s.pushClaim.QueryRowContext(ctx, tenantID, jobID, receiptID, claimID).
+		Scan(&token, &platform, &route, &credentialVersion, &registrationVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantPushAttempt{}, ErrTenantPushRecipientDone
 	}
 	if err != nil {
-		return TenantPushAttempt{}, fmt.Errorf("lock tenant push job: %w", err)
-	}
-	claimable := status == model.NotificationJobStatusQueued || status == model.NotificationJobStatusInProgress ||
-		status == model.NotificationJobStatusDispatched
-	result, err := tx.ExecContext(ctx, `
-		UPDATE delivery_receipts SET status = 'SENDING', claim_id = $4, claimed_at = COALESCE(claimed_at, clock_timestamp())
-		WHERE tenant_id = $1 AND job_id = $2 AND id = $3
-			AND ((status = 'PENDING' AND $5) OR (status = 'SENDING' AND claim_id = $4))`,
-		tenantID, jobID, receiptID, claimID, claimable)
-	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("claim tenant push recipient: %w", err)
 	}
-	claimed, err := result.RowsAffected()
-	if err != nil {
-		return TenantPushAttempt{}, err
+	if !route.Valid {
+		return TenantPushAttempt{}, ErrTenantPushRecipientStale
 	}
-	if claimed == 0 {
-		return TenantPushAttempt{}, ErrTenantPushRecipientDone
-	}
-
-	row := tx.StmtContext(ctx, s.pushRecipient).QueryRowContext(ctx, tenantID, jobID, receiptID, claimID)
-	attempt, attemptErr := scanTenantPushAttempt(row, tenantID)
-	if attemptErr != nil && !errors.Is(attemptErr, ErrTenantPushRecipientStale) {
-		return TenantPushAttempt{}, attemptErr
-	}
-	if err := tx.Commit(); err != nil {
-		return TenantPushAttempt{}, fmt.Errorf("commit tenant push recipient claim: %w", err)
-	}
-	return attempt, attemptErr
+	return TenantPushAttempt{
+		Token: token.String, Platform: model.Platform(platform.String),
+		ProviderRef:       model.ProviderRef{TenantID: tenantID, RouteID: route.UUID},
+		CredentialVersion: credentialVersion.Int64, RegistrationVersion: registrationVersion.Int64,
+	}, nil
 }
 
 func (s *PostgresStore) CheckTenantPushRecipient(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {

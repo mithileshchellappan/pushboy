@@ -21,7 +21,7 @@ import (
 
 type PostgresStore struct {
 	db            *sql.DB
-	pushRecipient *sql.Stmt
+	pushClaim     *sql.Stmt
 	pushAdmission *sql.Stmt
 }
 
@@ -50,16 +50,16 @@ func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*Pos
 }
 
 func newPostgresStore(db *sql.DB) (*PostgresStore, error) {
-	recipient, err := db.Prepare(tenantPushRecipientSelect)
+	claim, err := db.Prepare(tenantPushClaim)
 	if err != nil {
-		return nil, fmt.Errorf("prepare push recipient lookup: %w", err)
+		return nil, fmt.Errorf("prepare push claim: %w", err)
 	}
 	admission, err := db.Prepare(tenantPushAdmissionSelect)
 	if err != nil {
-		_ = recipient.Close()
+		_ = claim.Close()
 		return nil, fmt.Errorf("prepare push admission check: %w", err)
 	}
-	return &PostgresStore{db: db, pushRecipient: recipient, pushAdmission: admission}, nil
+	return &PostgresStore{db: db, pushClaim: claim, pushAdmission: admission}, nil
 }
 
 func prepareSchema(db *sql.DB, upgrade bool) error {
