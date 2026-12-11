@@ -113,7 +113,13 @@ COMMIT;
 - **Scheduled sends.** Let due jobs finish. For each future send you intend to keep, save the legacy job ID, target, `scheduled_at`, and original payload in restricted storage. v0.1.0 has no scheduled-send cancellation endpoint.
 - **Live Activities.** Let pending dispatches finish. If the owner requests an end for a live activity and no end is pending, use the old `POST /v1/live-activity/jobs` with `{"action":"end","activityId":"<legacy-activity-id>"}`. Check its returned `dispatchId` in `live_activity_dispatches` and verify the success and failure counts. After upgrade, the tenant API cannot update or end a legacy activity left active.
 
-Stop all old Pushboy processes, repeat the inventory, and take the cutover backup. Reconcile jobs that became due during shutdown against their final status and `delivery_receipts`. Resolve uncertain or partial sends before creating any replacement.
+Stop all old Pushboy processes. For the bundled Compose deployment with the default 120-second shutdown phases, use the following command in the outgoing installation. Keep PostgreSQL running for the inventory, backup and migration.
+
+```bash
+docker compose stop --timeout 255 pushboy
+```
+
+If the outgoing process uses longer phases, increase the timeout in seconds to cover both phases and allow time for exit. Once Pushboy has stopped, repeat the inventory and take the cutover backup. Reconcile jobs that became due during shutdown against their final status and `delivery_receipts`. Resolve uncertain or partial sends before creating any replacement.
 
 ### Apply the tenant migrations
 
@@ -123,7 +129,7 @@ Run the migration from the directory containing the matching binary and its migr
 ./pushboy migrate
 ```
 
-For a Compose deployment, with the old service stopped, use the target release configuration:
+For Compose, use the target configuration with the old service stopped. If deploying from source, build the selected revision with `docker compose build pushboy` before running the migration.
 
 ```bash
 docker compose run --rm pushboy migrate
@@ -286,7 +292,7 @@ pushboy bootstrap-operator alice "$TENANT_ID" admin
 pushboy bootstrap-operator alice "$OTHER_TENANT_ID" viewer
 ```
 
-Run these commands where `DATABASE_URL` targets the Pushboy database. For Compose, use `docker compose exec pushboy /app/pushboy` in place of `pushboy`. Save the generated login credential in the operator’s password manager. The command displays it only when it creates the operator. Repeating the grant applies the specified role for that tenant. Use `pushboy rotate-operator-credential alice` to generate a replacement and revoke the existing session. Use `pushboy revoke-operator-membership alice "$OTHER_TENANT_ID"` to remove access to that tenant. Membership changes apply on the next request.
+Run these commands where `DATABASE_URL` targets the Pushboy database. For Compose, use `docker compose exec pushboy /app/pushboy` in place of `pushboy`. Save the generated login credential in the operator’s password manager. The command displays it only when it creates the operator. Repeating the grant applies the specified role for that tenant. Use `pushboy rotate-operator-credential alice` to generate a replacement and revoke the existing session. Use `pushboy revoke-operator-membership alice "$OTHER_TENANT_ID"` to remove access to that tenant. The command reports whether it revoked a membership or the membership was already absent. Membership changes apply on the next request.
 
 Set `ADMIN_ORIGIN=https://admin.example.com` to enable the API. For Compose, set it in `.env` and run `docker compose up -d --no-deps pushboy` to apply the environment change. For a local process, restart Pushboy with the updated environment. Serve the browser and `/admin/v1` on that origin. Terminate TLS at the reverse proxy, preserve the original `Host`, and keep the upstream listener private. An empty `ADMIN_ORIGIN` disables the admin routes. Loopback HTTP origins are accepted for local checks.
 

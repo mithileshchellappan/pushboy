@@ -162,13 +162,13 @@ func TestOutcomeWorkerAcksSucceededAndNacksPoisonItems(t *testing.T) {
 		return nil
 	})
 	worker := NewPushOutcomeWorker(writer, nil, 4, 10)
-	queue := [][]pendingOutcome[model.SendOutcome]{{
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{id: "d-ok", outcome: sendOutcome("ok"), acked: &ackedOK, nacked: &nackedOK}},
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{id: "d-poison", outcome: sendOutcome("poison"), acked: &ackedPoison, nacked: &nackedPoison}},
+	queue := [][]pendingOutcome[model.DeliveryReceipt]{{
+		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{id: "d-ok", outcome: sendOutcome("ok"), acked: &ackedOK, nacked: &nackedOK}},
+		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{id: "d-poison", outcome: sendOutcome("poison"), acked: &ackedPoison, nacked: &nackedPoison}},
 	}}
 
 	for range maxOutcomeFlushAttempts + 1 {
-		queue = worker.processChunkQueue(context.Background(), queue)
+		queue = worker.processChunkQueue(context.Background(), queue, true, maxOutcomeBisectCalls)
 	}
 	if len(queue) != 0 {
 		t.Fatalf("remaining queue = %d, want 0", len(queue))

@@ -27,7 +27,7 @@ func shutdownWorkers(
 	timeout time.Duration,
 	cancelWorkers func(),
 	stopProducers func(),
-	stages []drainStage,
+	lanes [][]drainStage,
 	closeStore func() error,
 ) bool {
 	shutdownCtx, cancel := newShutdownPhaseContext(timeout)
@@ -38,7 +38,15 @@ func shutdownWorkers(
 		if stopProducers != nil {
 			stopProducers()
 		}
-		drainChain(shutdownCtx, stages)
+		var drains sync.WaitGroup
+		for _, stages := range lanes {
+			drains.Add(1)
+			go func() {
+				defer drains.Done()
+				drainChain(shutdownCtx, stages)
+			}()
+		}
+		drains.Wait()
 		if closeStore != nil {
 			if err := closeStore(); err != nil {
 				log.Printf("Error closing database: %v", err)

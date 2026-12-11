@@ -212,6 +212,11 @@ func TestMemoryPipelineNackRetriesAndDeadLetters(t *testing.T) {
 		if d.ID() != "msg-1" || d.Attempt() != wantAttempt {
 			t.Fatalf("got (%q, %d), want (msg-1, %d)", d.ID(), d.Attempt(), wantAttempt)
 		}
+		if wantAttempt == 3 {
+			if err := p.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
 		requeued, err := d.Nack(context.Background(), nil)
 		if err != nil {
 			t.Fatalf("Nack attempt %d error = %v", wantAttempt, err)

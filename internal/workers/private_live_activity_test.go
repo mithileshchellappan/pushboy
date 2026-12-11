@@ -130,7 +130,7 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			calls := 0
 			routes := privateLARouteFunc(func(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, req *model.LiveActivityRequest, admit dispatch.TenantAdmission) error {
 				if req.ActivityID != "order" || req.Action != model.LiveActivityActionStart || string(req.Payload) != `{"private":true}` ||
-					req.InputPushChannel != "" || !req.RequestUpdateToken || req.Private == nil || *req.Private != identity ||
+					!req.RequestUpdateToken || req.Private == nil || *req.Private != identity ||
 					ref.TenantID != tenantID || ref.RouteID != routeID || platform != model.APNS || token != "token-secret" {
 					t.Fatalf("sender prepared the wrong private provider request: %+v", req)
 				}
@@ -145,8 +145,7 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 			})
 			task := model.LASendTask{
 				LAJob:     &model.LAJobItem{TenantID: tenantID, DispatchID: "dispatch", Action: model.LiveActivityActionEnd},
-				Target:    model.SendTarget{ReceiptID: "receipt", Token: "untrusted"},
-				ChannelID: "untrusted-channel",
+				ReceiptID: "receipt",
 			}
 			maxRetries := 3
 			if tc.noRetries {

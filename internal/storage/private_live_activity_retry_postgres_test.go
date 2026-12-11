@@ -277,7 +277,7 @@ func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 
 func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Migrate(37); err != nil {
+	if err := migration.Up(); err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
@@ -292,6 +292,9 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	start := privateLARequest(tenant, "in-flight", model.LiveActivityActionStart)
 	start.UserUID, start.ActivityType = device.UID, "match"
 	dispatch := privateLADispatch(t, store, start, 1)
+	if err := migration.Migrate(37); err != nil {
+		t.Fatal(err)
+	}
 	claim := uuid.New()
 	var id string
 	if err := db.QueryRowContext(ctx, `
@@ -300,7 +303,7 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 		WHERE tenant_id = $1 AND la_dispatch_id = $2 RETURNING id`, tenant, dispatch.ID, claim).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	if err := migration.Migrate(38); err != nil {
+	if err := migration.Up(); err != nil {
 		t.Fatal(err)
 	}
 	var migratedClaim uuid.UUID
@@ -334,13 +337,19 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	}
 	checkBlocked := func(state string) {
 		t.Helper()
-		err := migration.Steps(-1)
+		if err := migration.Migrate(38); err != nil {
+			t.Fatal(err)
+		}
+		err := migration.Migrate(37)
 		var migrationErr database.Error
 		var postgresErr *pq.Error
 		if !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &postgresErr) || postgresErr.Code != "55000" {
 			t.Fatalf("downgrade with %s retry = %v", state, err)
 		}
 		if err := migration.Force(38); err != nil {
+			t.Fatal(err)
+		}
+		if err := migration.Up(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -354,7 +363,7 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	if err := store.ApplyPrivateLAOutcome(ctx, receipt); err != nil {
 		t.Fatal(err)
 	}
-	if err := migration.Steps(-1); err != nil {
+	if err := migration.Migrate(37); err != nil {
 		t.Fatalf("downgrade after retry settles: %v", err)
 	}
 	for _, row := range []struct {

@@ -36,7 +36,7 @@ func (s *SenderWorker[T]) Start(ctx context.Context) {
 		delivery, err := s.taskPipeline.Receive(ctx)
 
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, pipeline.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, pipeline.ErrClosed) {
 				return
 			}
 

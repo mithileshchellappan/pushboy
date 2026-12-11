@@ -103,7 +103,7 @@ func main() {
 
 	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, store.RecordTenantPushFanoutFailure)
 	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](cfg.TaskQueueSize)
-	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
+	outcomePipeline := pipeline.NewMemoryPipeline[model.DeliveryReceipt](cfg.OutcomeQueueSize)
 
 	pushScheduler := scheduler.New(store, jobPipeline, 10)
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
@@ -146,7 +146,7 @@ func main() {
 	for range cfg.SenderCount {
 		senderWg.Add(1)
 		sender := workers.NewSender(taskPipeline, func(ctx context.Context, task model.SendTask) error {
-			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, dlqPipeline)
+			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, outcomePipeline)
 		})
 		sender.SetOnSettled(func(task model.SendTask) {
 			if task.Job != nil {
@@ -159,10 +159,10 @@ func main() {
 		}(sender)
 	}
 
-	outcomeWorker := workers.NewPushOutcomeWorker(store, dlqPipeline, cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds)
+	outcomeWorker := workers.NewPushOutcomeWorker(store, outcomePipeline, cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds)
 	var outcomeWg sync.WaitGroup
 	outcomeWg.Add(1)
-	go func(o workers.OutcomeWorker[model.SendOutcome]) {
+	go func(o workers.OutcomeWorker[model.DeliveryReceipt]) {
 		defer outcomeWg.Done()
 		o.Start(workerCtx)
 	}(outcomeWorker)
@@ -188,6 +188,11 @@ func main() {
 	}
 	httpShutdownCancel()
 
+	pushStages := []drainStage{
+		{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
+		{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
+		{name: "outcome pipeline", pipe: outcomePipeline, workers: &outcomeWg},
+	}
 	if shutdownWorkers(
 		shutdownTimeout,
 		workerStop,
@@ -196,11 +201,7 @@ func main() {
 			pushScheduler.Stop()
 			stopLAScheduler()
 		},
-		append([]drainStage{
-			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
-			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
-			{name: "outcome pipeline", pipe: dlqPipeline, workers: &outcomeWg},
-		}, laStages...),
+		[][]drainStage{pushStages, laStages},
 		store.Close,
 	) {
 		log.Printf("Gracefully Shutdown all workers.")

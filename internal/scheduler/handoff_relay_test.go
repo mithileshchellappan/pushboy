@@ -50,7 +50,7 @@ func (f *fakeHandoffStore) PrunePublishedQueueHandoffs(_ context.Context, _ time
 	return 1, nil
 }
 
-func (f *fakeHandoffStore) GetTenantPublishJobByID(_ context.Context, _ uuid.UUID, jobID string) (*storage.PublishJob, error) {
+func (f *fakeHandoffStore) GetTenantJob(_ context.Context, _ uuid.UUID, jobID string) (*storage.PublishJob, error) {
 	job, ok := f.jobs[jobID]
 	if !ok {
 		return nil, storage.Errors.NotFound

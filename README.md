@@ -27,14 +27,15 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `SERVER_PORT` | `:8080` | HTTP bind address. |
 | `ADMIN_ORIGIN` | empty | Enables the [operator admin API](docs/setup.md#operator-admin-api) at this exact HTTPS origin. |
 | `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by migration, bootstrap, operator, and backfill commands. Set it explicitly for backfill. |
-| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. |
+| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server, migrations, tenant bootstrap and operator commands. |
 | `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
 | `WORKER_COUNT` | `10` | Push workers that fan out jobs into token batches. |
 | `SENDER_COUNT` | `2000` | Push sender workers. |
 | `JOB_QUEUE_SIZE` | `1000` | Buffer for pending push jobs. |
 | `TASK_QUEUE_SIZE` | `10000` | Buffer between push fanout and senders. |
-| `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
+| `OUTCOME_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
+| `DLQ_QUEUE_SIZE` | unset | Compatibility fallback for `OUTCOME_QUEUE_SIZE`. |
 | `BATCH_SIZE` | `5000` | Token batch size read from PostgreSQL. |
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
 | `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
@@ -56,6 +57,13 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `APNS_ENDPOINT` | empty | Test-only APNs endpoint override. Leave unset for normal operation. |
 
 The installer reads `PUSHBOY_VERSION` when choosing a checkout. It writes `PUSHBOY_IMAGE` and `PUSHBOY_COMPOSE_SERVICE` for Docker Compose when installing a release. The bundled Compose stack sets its own database URL and worker defaults. Use a Compose override to pass additional runtime settings into that container.
+
+The bundled Compose service waits up to `4m15s` for Pushboy to exit. If you change `SHUTDOWN_TIMEOUT_SECONDS` in `.env`, set `PUSHBOY_STOP_GRACE_PERIOD` to cover two such intervals plus the final five-second wait, with a margin for process exit. For example, use `6m15s` for a 180-second phase timeout. If storage errors outlast the shutdown window, claim recovery can later mark outstanding receipts `UNKNOWN`.
+
+After selecting the new source revision or release tag and completing any required migrations, recreate the service with the command for your installation. With the default 120-second phases, `--timeout 255` gives the outgoing container time to drain. Increase the timeout in seconds if the outgoing process uses longer phases. Follow the [upgrade and rollback procedure](docs/setup.md#upgrade-and-rollback).
+
+- For a source checkout, run `docker compose up -d --build --timeout 255 pushboy`
+- For the release image selected by the installer's `PUSHBOY_IMAGE` in `.env`, run `docker compose up -d --no-build --timeout 255 pushboy`
 
 ## API Examples
 

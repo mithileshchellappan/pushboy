@@ -20,6 +20,8 @@ Pushboy persists accepted work, queue handoff instructions, recipient claims, an
   - `MemoryPipeline` retries `Nack`ed deliveries on a non-blocking retry queue up to `MaxAttempts` before invoking `OnDeadLetter`.
 - The relay prunes published handoffs older than 24 hours in the background. After a full pass of 10,000 rows it checks again in five seconds. Otherwise it checks every five minutes. Pending and dead-lettered handoffs stay available for recovery.
 
+On shutdown the outcome worker drains received results and their pending database retries before it exits. Failed writes to PostgreSQL remain with the worker once the outcome queue closes. It retries with backoff through the configured worker shutdown deadline and uses a final five-second write window after cancellation. Any receipts still unsettled at the deadline are logged and can later settle as `UNKNOWN`.
+
 ## Delivery Semantics & Ambiguous Crash Window
 
 - **Ownership admission before provider HTTP:** Before each provider request, including retries, Pushboy checks the tenant and route in PostgreSQL. Push notifications and Live Activities also check each recipient’s eligibility. APNs broadcasts check the channel.

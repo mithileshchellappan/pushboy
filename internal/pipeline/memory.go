@@ -124,8 +124,8 @@ func (p *MemoryPipeline[T]) popRequeue() (memoryMessage[T], bool) {
 
 func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 	for {
-		if ctx.Err() != nil {
-			return nil, ErrClosed
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if msg, ok := p.popRequeue(); ok {
 			return &memoryDelivery[T]{pipeline: p, msg: msg}, nil
@@ -133,7 +133,7 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 
 		select {
 		case <-ctx.Done():
-			return nil, ErrClosed
+			return nil, ctx.Err()
 		case <-p.requeueNotify:
 			continue
 		case <-p.done:
@@ -156,6 +156,13 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 	}
 }
 
+// Closed reports when producers have stopped even if Receive still has buffered deliveries.
+func (p *MemoryPipeline[T]) Closed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
+}
+
 func (p *MemoryPipeline[T]) Close(ctx context.Context) error {
 	p.once.Do(func() {
 		p.mu.Lock()
@@ -165,12 +172,6 @@ func (p *MemoryPipeline[T]) Close(ctx context.Context) error {
 	})
 
 	return nil
-}
-
-func (p *MemoryPipeline[T]) recordDeadLetter(ctx context.Context, dl DeadLetter[T]) {
-	if p.onDeadLetter != nil {
-		p.onDeadLetter(ctx, dl)
-	}
 }
 
 type memoryDelivery[T any] struct {
@@ -201,12 +202,21 @@ func (md *memoryDelivery[T]) Nack(ctx context.Context, cause error) (bool, error
 		return false, nil
 	}
 	if md.msg.attempt >= md.pipeline.maxAttempts {
-		md.pipeline.recordDeadLetter(ctx, DeadLetter[T]{
-			ID:       md.msg.id,
-			Item:     md.msg.item,
-			Attempts: md.msg.attempt,
-			Cause:    cause,
-		})
+		if md.pipeline.onDeadLetter != nil {
+			md.pipeline.onDeadLetter(ctx, DeadLetter[T]{
+				ID:       md.msg.id,
+				Item:     md.msg.item,
+				Attempts: md.msg.attempt,
+				Cause:    cause,
+			})
+		} else {
+			select {
+			case <-md.pipeline.done:
+				md.settled.Store(false)
+				return false, ErrClosed
+			default:
+			}
+		}
 		return false, nil
 	}
 	next := memoryMessage[T]{

@@ -64,7 +64,7 @@ func TestShutdownWorkersClosesStoreAfterDrainingStagesInOrder(t *testing.T) {
 	graceful := shutdownWorkers(5*time.Second,
 		func() { log.add("cancel-workers") },
 		func() { log.add("stop-producers") },
-		stages,
+		[][]drainStage{stages},
 		func() error {
 			log.add("close-store")
 			return nil
@@ -82,6 +82,31 @@ func TestShutdownWorkersClosesStoreAfterDrainingStagesInOrder(t *testing.T) {
 	}
 	if got := log.snapshot(); !slices.Equal(got, want) {
 		t.Fatalf("shutdown events = %v, want %v", got, want)
+	}
+}
+
+func TestShutdownWorkersDrainsIndependentLanesTogether(t *testing.T) {
+	push := pipeline.NewMemoryPipeline[int](1)
+	activity := pipeline.NewMemoryPipeline[int](1)
+	var pushWorkers, activityWorkers sync.WaitGroup
+	pushWorkers.Add(1)
+	done := make(chan bool, 1)
+	go func() {
+		done <- shutdownWorkers(3*time.Second, nil, nil, [][]drainStage{
+			{{name: "push", pipe: push, workers: &pushWorkers}},
+			{{name: "activities", pipe: activity, workers: &activityWorkers}},
+		}, nil)
+	}()
+	defer func() {
+		pushWorkers.Done()
+		if !<-done {
+			t.Error("shutdown exceeded its timeout")
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := activity.Receive(ctx); !errors.Is(err, pipeline.ErrClosed) {
+		t.Fatalf("activity lane did not close while push workers were draining: %v", err)
 	}
 }
 
@@ -156,7 +181,7 @@ func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
 		100*time.Millisecond,
 		workerCancel,
 		sched.Stop,
-		[]drainStage{{name: "job pipeline", pipe: fullPipe, workers: &emptyWg}},
+		[][]drainStage{{{name: "job pipeline", pipe: fullPipe, workers: &emptyWg}}},
 		nil,
 	)
 	if graceful {

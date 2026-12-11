@@ -518,7 +518,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		job := d.Get()
-		if _, err := uuid.Parse(queue.ID); err != nil || job.ID != queue.ID || job.TenantID != f.id || job.UserID != f.uid.String() {
+		if _, err := uuid.Parse(queue.ID); err != nil || job.ID != queue.ID || job.TenantID != f.id {
 			t.Fatal("HTTP response and queued tenant job disagree")
 		}
 		status := diagnoseJob(job.ID, f.bearer)
@@ -544,7 +544,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	dispatchTasks := func(tasks []model.SendTask) {
 		t.Helper()
-		outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](len(tasks))
+		outcomes := pipeline.NewMemoryPipeline[model.DeliveryReceipt](len(tasks))
 		for _, task := range tasks {
 			if err := workers.DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
 				t.Fatal(err)
@@ -556,7 +556,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			receipts = append(receipts, d.Get().Receipt)
+			receipts = append(receipts, d.Get())
 		}
 		if err := store.ApplyPushOutcomeBatch(ctx, receipts); err != nil {
 			t.Fatal(err)
@@ -615,15 +615,15 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	var pendingID string
 	queueUnavailable := errors.New("task queue unavailable")
 	err = workers.FanoutTenantPush(ctx, store, 1, bJob, func(_ context.Context, task model.SendTask) error {
-		pendingID = task.Target.ReceiptID
+		pendingID = task.ReceiptID
 		return queueUnavailable
 	})
 	if !errors.Is(err, queueUnavailable) || pendingID == "" {
 		t.Fatalf("first fanout did not reach a pending recipient: id=%q err=%v", pendingID, err)
 	}
 	retried := fanout(bJob, 1)
-	if retried[0].Target.ReceiptID != pendingID {
-		t.Fatalf("retry selected receipt %q, want %q", retried[0].Target.ReceiptID, pendingID)
+	if retried[0].ReceiptID != pendingID {
+		t.Fatalf("retry selected receipt %q, want %q", retried[0].ReceiptID, pendingID)
 	}
 	dispatchTasks(append(fanout(aJob, 2), retried...))
 	confirmedPhone := replaceRegistration(a, phoneID, aPhoneToken, aPhoneReg)
