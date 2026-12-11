@@ -153,7 +153,7 @@ Migration 33 supports tenant topic jobs. Before the first such job is accepted, 
 
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 41. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 42. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 
@@ -260,6 +260,10 @@ Migration 36 adds a nullable activation version to normal push registrations. It
 Stop and drain all older Live Activity workers before upgrading. Older workers can claim a pending receipt before its retry is due. Migration 38 adds the retry count and due time with defaults that satisfy the new check for existing rows. PostgreSQL enforces the check on writes without scanning receipt history during the upgrade.
 
 The 38 → 37 downgrade refuses to run while a retry is pending or in flight (SQLSTATE `55000`). A refused downgrade can leave a dirty version 37 marker with schema 38 intact. With Pushboy stopped, verify that the intended database still has both retry columns and the retry data. Restore the migration marker to clean 38 with the matching release, restart it to drain retries, then stop it before downgrading again.
+
+### Migration 42
+
+Stop older writers before upgrading. Migration 42 preserves existing APNs start-token capability behavior, caps active APNs-only activity lifetimes at eight hours from acceptance, and marks definitively unsuccessful starts without a bound instance as failed. Historical start receipts and dispatch results are retained. The down migration preserves the recorded expiry and lifecycle changes. It refuses to discard independent update-token capabilities that differ from broadcast capabilities. Use a pre-upgrade backup to restore the previous lifecycle state.
 
 ## Tenant bootstrap
 
@@ -392,7 +396,7 @@ curl -fsS -X DELETE "$memberships/announcements?lane=liveActivity" -H "Authoriza
 
 Changing accounts on an installation leaves each account’s subscriptions in place. The per-lane timestamps record when each subscription began. Retrying preserves them.
 
-Topic publishing uses the normal lane. Pushboy snapshots the active registrations of its members at acceptance. A recipient whose normal subscription ends before delivery is skipped. Topic deletions preserve accepted jobs and receipts. See the [publish and scheduling examples](../README.md#api-examples).
+Topic publishing uses the normal lane. Pushboy snapshots the active registrations of its members at acceptance. A recipient whose normal subscription ends before delivery is skipped. Topic deletions preserve accepted jobs and receipts. Deleting a topic with an active private Live Activity returns HTTP 409 with one blocking `activityId`. Send an explicit end to that activity. If the response includes `endDispatchId`, poll its dispatch instead of sending another end. Retry deletion after settlement. An expired activity does not block deletion. A referenced APNs broadcast channel must be deleted separately. See the [publish and scheduling examples](../README.md#api-examples).
 
 ## Installation API
 
@@ -499,7 +503,7 @@ jq -n --arg operationId "$PUSHBOY_OPERATION_ID" --arg selectedStartRegistrationI
     -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" -H "Content-Type: application/json" --data-binary @-
 ```
 
-GET the setting with `read`. To opt out of this type, send `"autoStartEnabled":false` and omit the selected registration ID. The same FCM update endpoint can be selected independently by several types. Same-route rotation moves existing selections to the replacement. Disabling an endpoint or changing its provider route clears those selections. These changes advance the affected binding versions. Auto-start preferences belong to the installation. Topic membership belongs to the account and is managed through the [membership API](#topic-membership).
+GET the setting with `read`. To opt out of this type, send `"autoStartEnabled":false` and omit the selected registration ID. The same FCM update endpoint can be selected independently by several types. Same-route rotation moves existing selections to the replacement. Disabling an endpoint or changing its provider route clears those selections. These changes advance the affected binding versions. `autoStartEnabled` is the installation's preference. `autoStartAvailable` includes the current registration, provider route, and notification permission. Provider invalidation can make availability false while preserving the preference for a replacement token. Topic membership belongs to the account and is managed through the [membership API](#topic-membership).
 
 ## Tenant provider credentials
 
@@ -586,7 +590,7 @@ curl -fsS -X POST "$PUSHBOY_URL/v1/live-activity/activities/order-123/start" \
   }'
 ```
 
-Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`, `pushboyInstallationId`, and the numeric `pushboyOwnershipVersion`. Include these fields in the app's ActivityKit attributes. The app and widget can compare the installation and ownership version with the current session to reconcile stale activities. ActivityKit may display an already-admitted start after logout before the app can dismiss it or the widget can hide its private content. APNs starts set `input-push-token` when the start registration reports `supportsBroadcastChannels`.
+Pushboy sets the APNs start attributes `pushboyActivityId`, `pushboyInstanceId`, `pushboyInstallationId`, and the numeric `pushboyOwnershipVersion`. Include these fields in the app's ActivityKit attributes. The app and widget can compare the installation and ownership version with the current session to reconcile stale activities. ActivityKit may display an already-admitted start after logout before the app can dismiss it or the widget can hide its private content. Set `supportsUpdateToken` on APNs start registrations to control whether a private start requests an update token with `input-push-token`. Registrations and clients that omit the new field retain the `supportsBroadcastChannels` behavior.
 
 FCM sends `activity_id`, `instance_id`, `installation_id`, `ownership_version`, and `dispatch_version` as top-level data strings. Use these fields for delivery checks and read app content from `payload`. Discard messages for a different installation or ownership version. Within an instance, discard dispatch versions at or below the highest version already processed. Keep that version after an end so a delayed start or update cannot recreate the activity.
 
@@ -607,7 +611,9 @@ The response returns `registrationId` and `bindingVersion`. The first binding us
 
 An accepted start returns HTTP 202. If it finds no eligible installation, both the activity and the dispatch have status `FAILED`. Replaying the same start returns the same dispatch. Use a new logical activity ID for a new run.
 
-A distinct start for the same tenant, user or topic, and activity type returns HTTP 409 while the existing activity is active, unexpired, and has no accepted end. After Pushboy accepts an explicit end, you can start a new activity of that type with a new logical activity ID.
+A distinct start for the same tenant, user or topic, and activity type returns HTTP 409 while the existing activity is active, unexpired, and has no accepted end. Starts default to eight hours from acceptance. An APNs-only start caps a later `expiresAt` at eight hours. A start with an FCM recipient keeps its requested lifetime. When every start recipient has definitively failed or been skipped and no device has confirmed a binding, the activity becomes `FAILED` and releases the slot. An unknown outcome keeps the slot until end or expiry.
+
+After Pushboy accepts an explicit end, you can start a new activity of that type with a new logical activity ID.
 
 Send changes with `POST /v1/live-activity/activities/{activityID}/update` and an object `payload`. Each update uses the bindings eligible at submission time. If no binding is ready and at least one current start is awaiting its update token, Pushboy returns HTTP 409. Retry the same update and key after a binding is ready. An activity with no remaining eligible starts or bindings completes an empty update. A device that binds later participates in future updates.
 
