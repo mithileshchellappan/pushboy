@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"sync"
 
 	"github.com/google/uuid"
 
@@ -70,35 +69,50 @@ func (d *PushDispatcher) Start(ctx context.Context, jobs pipeline.Pipeline[model
 	master := NewMaster(jobs, tasks, d.runJob)
 	master.SetOnStart(func(j model.JobItem) { d.tracker.FanoutStarted(j.ID) })
 	master.SetOnSettled(func(j model.JobItem) { d.tracker.FanoutComplete(j.ID) })
-	go func() {
-		defer close(d.ready)
-		var wg sync.WaitGroup
-		defer wg.Wait()
-		active := make(chan struct{}, max(maxJobs, 2*cap(d.fanout.readers)))
-		for {
-			select {
-			case active <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			delivery, err := jobs.Receive(ctx)
-			if err != nil {
-				<-active
-				if ctx.Err() != nil || errors.Is(err, pipeline.ErrClosed) {
-					return
-				}
-				log.Printf("Receive push job: %v", err)
-				continue
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() { <-active }()
-				master.handle(ctx, delivery)
-			}()
-		}
-	}()
+	go d.admit(ctx, &master, max(maxJobs, 2*cap(d.fanout.readers)))
 	d.dispatch(ctx)
+}
+
+func (d *PushDispatcher) admit(ctx context.Context, master *MasterWorker[model.JobItem, model.SendTask], limit int) {
+	defer close(d.ready)
+	finished := make(chan uuid.UUID, limit+1)
+	tenants := make(map[uuid.UUID]int)
+	active := 0
+	wait := func() {
+		id := <-finished
+		active--
+		tenants[id]--
+		if tenants[id] == 0 {
+			delete(tenants, id)
+		}
+	}
+	for {
+		if active > limit {
+			wait()
+		}
+		delivery, err := master.jobPipeline.Receive(ctx)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, pipeline.ErrClosed) {
+				break
+			}
+			log.Printf("Receive push job: %v", err)
+			continue
+		}
+		id := delivery.Get().TenantID
+		// Only a tenant without an active job can borrow the extra fanout slot.
+		if active == limit && tenants[id] != 0 {
+			wait()
+		}
+		active++
+		tenants[id]++
+		go func() {
+			master.handle(ctx, delivery)
+			finished <- id
+		}()
+	}
+	for active > 0 {
+		wait()
+	}
 }
 
 func (d *PushDispatcher) dispatch(ctx context.Context) {

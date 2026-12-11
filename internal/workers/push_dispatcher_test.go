@@ -186,3 +186,37 @@ func TestPushDispatcherCancelsBusyJob(t *testing.T) {
 		t.Fatal("unbalanced shutdown accounting")
 	}
 }
+
+func TestPushDispatcherAdmitsNewTenantAtJobLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	store := &pushPageStore{reads: make(chan string, 3)}
+	tracker := &pushTracking{}
+	d := NewPushDispatcher(NewPushFanout(store, 1, 16), tracker, 1)
+	jobs := pipeline.NewMemoryPipeline[model.JobItem](1)
+	tasks := pipeline.NewMemoryPipeline[model.SendTask](1)
+	stopped := make(chan struct{})
+	go func() { d.Start(ctx, jobs, tasks, 1); close(stopped) }()
+	defer func() { cancel(); <-stopped }()
+
+	tenant := uuid.New()
+	for _, job := range []model.JobItem{
+		{ID: "a1", TenantID: tenant},
+		{ID: "a2", TenantID: tenant},
+		{ID: "b", TenantID: uuid.New()},
+	} {
+		if err := jobs.Submit(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case id := <-store.reads:
+			if id != job.ID {
+				t.Fatalf("read %q, want %q", id, job.ID)
+			}
+		case <-ctx.Done():
+			t.Fatalf("job %q stalled behind two unfinished jobs", job.ID)
+		}
+	}
+	if tracker.finished.Load() != 0 || tracker.queued.Load() > 1 {
+		t.Fatal("late tenant admission required finishing another job or overfilling the sender")
+	}
+}
