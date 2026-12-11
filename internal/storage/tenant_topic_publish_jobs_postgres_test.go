@@ -292,3 +292,63 @@ func TestPostgresTenantTopicInvalidRegistrationAfterUnsubscribe(t *testing.T) {
 		t.Fatalf("direct job still targets definitively invalid registration: %+v, %v", direct, err)
 	}
 }
+
+func TestPostgresTenantTopicPublishBeforeAnalyze(t *testing.T) {
+	migrations, db := newTenantMigrationFixture(t)
+	if err := migrations.Up(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	store := &PostgresStore{db: db}
+	tenantID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'publisher')`, tenantID); err != nil {
+		t.Fatal(err)
+	}
+	const topicID = "news"
+	if _, err := store.CreateTenantTopic(ctx, tenantID, topicID, topicID); err != nil {
+		t.Fatal(err)
+	}
+	routeID := pushRegistrationTestProvider(t, store, tenantID, model.FCM, "production", "test-project")
+
+	if _, err := db.ExecContext(ctx, `
+		ALTER TABLE users SET (autovacuum_enabled = false);
+		ALTER TABLE tenant_devices SET (autovacuum_enabled = false);
+		ALTER TABLE tokens SET (autovacuum_enabled = false);
+		ALTER TABLE user_topic_subscriptions SET (autovacuum_enabled = false);`); err != nil {
+		t.Fatal(err)
+	}
+	const recipients = 2000
+	if _, err := db.ExecContext(ctx, `
+		WITH subscribers AS (
+			INSERT INTO users (tenant_id, uid, kind)
+			SELECT $1, gen_random_uuid(), 'anonymous' FROM generate_series(1, $4::int)
+			RETURNING tenant_id, uid
+		), memberships AS (
+			INSERT INTO user_topic_subscriptions (tenant_id, user_uid, topic_id, normal_subscribed_at, normal_membership_id)
+			SELECT tenant_id, uid, $2, now(), gen_random_uuid() FROM subscribers
+		), devices AS (
+			INSERT INTO tenant_devices (tenant_id, id, user_uid, origin)
+			SELECT tenant_id, gen_random_uuid(), uid, 'registered' FROM subscribers
+			RETURNING tenant_id, id
+		), operations AS (
+			INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+			SELECT tenant_id, id, gen_random_uuid(), sha256(uuid_send(id)) FROM devices
+			RETURNING tenant_id, device_id, operation_id
+		)
+		INSERT INTO tokens (id, platform, token, created_at, tenant_id, device_id, provider_config_id, registration_id,
+			token_fingerprint, registration_version, registration_operation_id, registration_confirmed_at)
+		SELECT gen_random_uuid()::text, 'fcm', device_id::text, now(), tenant_id, device_id, $3, gen_random_uuid(),
+			sha256(uuid_send(device_id)), 1, operation_id, now() FROM operations`, tenantID, topicID, routeID, recipients); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshotCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	job, err := store.CreateTenantTopicJob(snapshotCtx, tenantID, topicID, &model.NotificationPayload{Title: "News"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.TotalCount != recipients || job.SkippedCount != 0 {
+		t.Fatalf("snapshot counts = %d total, %d skipped", job.TotalCount, job.SkippedCount)
+	}
+}
