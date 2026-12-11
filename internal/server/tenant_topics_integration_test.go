@@ -92,6 +92,21 @@ func TestTenantTopicCRUD(t *testing.T) {
 	if err := json.Unmarshal([]byte(got), &list); err != nil || len(list) != 1 || list[0].ID != "release/%notes" {
 		t.Fatalf("first tenant topics = %s, err = %v", got, err)
 	}
+	// The pre-cutover tables allow topic IDs outside the current write API's limits.
+	oldID := strings.Repeat("a", 129)
+	if _, err := db.ExecContext(ctx, `INSERT INTO topics (tenant_id, id, name) VALUES ($1, '', 'Imported empty'), ($1, $2, 'Imported long')`, actor.TenantID, oldID); err != nil {
+		t.Fatal(err)
+	}
+	path := topics + "?limit=1"
+	for i, wantID := range []string{"", oldID, "release/%notes"} {
+		page, next := readTopicPage[storage.Topic](t, router, path, readKey)
+		if len(page) != 1 || page[0].ID != wantID || (next != nil) != (i < 2) {
+			t.Fatalf("imported topic page = %+v, next = %v, expected %q", page, next, wantID)
+		}
+		if next != nil {
+			path = next.RequestURI()
+		}
+	}
 	request(http.MethodDelete, topic, readKey, "", http.StatusForbidden)
 	request(http.MethodDelete, topic, a, "", http.StatusNoContent)
 	request(http.MethodGet, topic, a, "", http.StatusNotFound)
@@ -179,7 +194,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	var accepted map[string]string
 	request(http.MethodPost, publishPath, sender, body, http.StatusAccepted, &accepted)
 	jobID := accepted["job_id"]
-	if _, err := uuid.Parse(jobID); err != nil || accepted["status"] != "queued" {
+	if _, err := uuid.Parse(jobID); err != nil || accepted["status"] != "queued" || accepted["job_status"] != "QUEUED" {
 		t.Fatalf("unexpected acceptance response: %+v", accepted)
 	}
 	delivery, err := jobs.Receive(ctx)
@@ -206,7 +221,7 @@ func TestTenantTopicPublish(t *testing.T) {
 
 	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 	request(http.MethodPost, publishPath, sender, `{"silent":true,"scheduled_at":"`+future+`"}`, http.StatusAccepted, &accepted)
-	if accepted["job_id"] == "" || accepted["job_id"] == jobID {
+	if accepted["job_id"] == "" || accepted["job_id"] == jobID || accepted["status"] != "queued" || accepted["job_status"] != "SCHEDULED" {
 		t.Fatalf("unexpected scheduled job id: %+v", accepted)
 	}
 	var scheduled publishJobResponse
