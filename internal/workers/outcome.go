@@ -14,16 +14,21 @@ type pushOutcomeWriter interface {
 	ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error
 }
 
+type outcomeReceiver[O any] interface {
+	Receive(context.Context) (pipeline.Delivery[O], error)
+	Closed() bool
+}
+
 type OutcomeApplyFunc[O any] func(ctx context.Context, outcomes []O) error
 
 type OutcomeWorker[O any] struct {
-	dlqPipeline    pipeline.Pipeline[O]
+	dlqPipeline    outcomeReceiver[O]
 	apply          OutcomeApplyFunc[O]
 	queueSize      int
 	queueFlushTime int
 }
 
-func NewPushOutcomeWorker(store pushOutcomeWriter, dlqPipeline pipeline.Pipeline[model.SendOutcome], queueSize int, queueFlushTime int) OutcomeWorker[model.SendOutcome] {
+func NewPushOutcomeWorker(store pushOutcomeWriter, dlqPipeline outcomeReceiver[model.SendOutcome], queueSize int, queueFlushTime int) OutcomeWorker[model.SendOutcome] {
 	queueSize, queueFlushTime = normalizeOutcomeSettings(queueSize, queueFlushTime)
 	return OutcomeWorker[model.SendOutcome]{
 		dlqPipeline:    dlqPipeline,
@@ -62,10 +67,15 @@ type pendingOutcome[O any] struct {
 
 func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 	batch := make([]pendingOutcome[O], 0, o.queueSize)
-	var retryQueue [][]pendingOutcome[O]
+	var retryQueue, closedBatches [][]pendingOutcome[O]
 
 	flushBatch := func() {
 		if len(batch) == 0 {
+			return
+		}
+		if o.dlqPipeline.Closed() {
+			closedBatches = append(closedBatches, batch)
+			batch = make([]pendingOutcome[O], 0, o.queueSize)
 			return
 		}
 		retries := o.processChunkQueue(ctx, [][]pendingOutcome[O]{batch}, true, maxOutcomeBisectCalls)
@@ -103,15 +113,16 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		if closed || ctx.Err() != nil {
 			break
 		}
-		retryQueue = o.processChunkQueue(ctx, retryQueue, true, maxOutcomeBisectCalls)
-		flushBatch()
+		if !o.dlqPipeline.Closed() {
+			retryQueue = o.processChunkQueue(ctx, retryQueue, true, maxOutcomeBisectCalls)
+			flushBatch()
+		}
 	}
 
-	pending := retryQueue
 	if len(batch) > 0 {
-		pending = append(pending, batch)
+		closedBatches = append([][]pendingOutcome[O]{batch}, closedBatches...)
 	}
-	pending = o.drainPending(ctx, pending)
+	pending := o.drainPending(ctx, append(closedBatches, retryQueue...))
 	if len(pending) == 0 {
 		return
 	}

@@ -93,49 +93,93 @@ func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
 	}
 }
 
-func TestPushOutcomeWorkerBoundsDrainWritesDuringOutage(t *testing.T) {
+func TestPushOutcomeWorkerDrainsFreshBatchBeforeFailedBacklog(t *testing.T) {
 	t.Parallel()
-	const count = 500
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](count)
-	for i := range count {
-		if err := pipe.Submit(ctx, sendOutcome(strconv.Itoa(i))); err != nil {
+	const backlog = 50
+	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](backlog + 1)
+	for range backlog {
+		if err := pipe.Submit(ctx, sendOutcome("backlog")); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := pipe.Submit(ctx, sendOutcome("fresh")); err != nil {
+		t.Fatal(err)
 	}
 	if err := pipe.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	var availableAt time.Time
-	var failedSizes []int
-	applied := make(map[string]int, count)
+	var fresh, recovered, failuresAfterFresh int
 	writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
-		if availableAt.IsZero() {
-			availableAt = time.Now().Add(time.Second)
+		if receipts[0].JobID == "fresh" {
+			fresh++
+			return nil
 		}
-		if time.Now().Before(availableAt) {
-			failedSizes = append(failedSizes, len(receipts))
-			return errors.New("temporary write failure")
+		if fresh == 0 {
+			return errors.New("temporary write failure on backlogged job")
 		}
-		for _, receipt := range receipts {
-			applied[receipt.JobID]++
+		if failuresAfterFresh < 5 {
+			failuresAfterFresh++
+			return errors.New("backlogged job still unavailable")
 		}
+		recovered += len(receipts)
 		return nil
 	})
-	worker := NewPushOutcomeWorker(writer, pipe, count+1, 60)
+	worker := NewPushOutcomeWorker(writer, pipe, 2, 60)
 	worker.Start(ctx)
-	if len(failedSizes) > 13 {
-		t.Fatalf("%d failed writes during a one-second outage, want at most 13", len(failedSizes))
+	if fresh != 1 || recovered != backlog || ctx.Err() != nil {
+		t.Fatalf("fresh=%d, recovered=%d, context=%v; want 1 and %d within the drain deadline", fresh, recovered, ctx.Err(), backlog)
 	}
-	if len(failedSizes) >= 2 && (failedSizes[0] != count || failedSizes[1] != count) {
-		t.Fatalf("first two write sizes = %v, want the whole batch for both", failedSizes[:2])
-	}
-	for i := range count {
-		if got := applied[strconv.Itoa(i)]; got != 1 {
-			t.Fatalf("receipt %d applied %d times, want 1", i, got)
-		}
+}
+
+func TestPushOutcomeWorkerBoundsDrainWritesDuringOutage(t *testing.T) {
+	for _, batchSize := range []int{501, 500, 250} {
+		t.Run(strconv.Itoa(batchSize), func(t *testing.T) {
+			t.Parallel()
+			const count = 500
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			pipe := pipeline.NewMemoryPipeline[model.SendOutcome](count)
+			for i := range count {
+				if err := pipe.Submit(ctx, sendOutcome(strconv.Itoa(i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := pipe.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			var availableAt time.Time
+			var failedSizes []int
+			applied := make(map[string]int, count)
+			writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
+				if availableAt.IsZero() {
+					availableAt = time.Now().Add(time.Second)
+				}
+				if time.Now().Before(availableAt) {
+					failedSizes = append(failedSizes, len(receipts))
+					return errors.New("temporary write failure")
+				}
+				for _, receipt := range receipts {
+					applied[receipt.JobID]++
+				}
+				return nil
+			})
+			worker := NewPushOutcomeWorker(writer, pipe, batchSize, 60)
+			worker.Start(ctx)
+			if len(failedSizes) > 13 {
+				t.Fatalf("%d failed writes during a one-second outage, want at most 13", len(failedSizes))
+			}
+			if len(failedSizes) >= 2 && (failedSizes[0] != min(count, batchSize) || failedSizes[1] != min(count, batchSize)) {
+				t.Fatalf("first two write sizes = %v, want the whole batch for both", failedSizes[:2])
+			}
+			for i := range count {
+				if got := applied[strconv.Itoa(i)]; got != 1 {
+					t.Fatalf("receipt %d applied %d times, want 1", i, got)
+				}
+			}
+		})
 	}
 }
 
