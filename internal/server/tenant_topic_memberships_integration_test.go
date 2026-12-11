@@ -4,11 +4,35 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
+
+func readTopicPage[T any](t *testing.T, handler http.Handler, path, key string) ([]T, *url.URL) {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	var items []T
+	if err := json.Unmarshal(res.Body.Bytes(), &items); err != nil || items == nil || res.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %q: %v", path, res.Code, res.Body, err)
+	}
+	link := res.Header().Get("Link")
+	if link == "" {
+		return items, nil
+	}
+	target, ok := strings.CutPrefix(link, "<")
+	target, next := strings.CutSuffix(target, `>; rel="next"`)
+	ref, err := url.Parse(target)
+	if !ok || !next || err != nil || ref.IsAbs() || ref.Host != "" || ref.Query().Get("cursor") == "" {
+		t.Fatalf("invalid next link %q", link)
+	}
+	return items, req.URL.ResolveReference(ref)
+}
 
 func TestTenantTopicMembershipHTTP(t *testing.T) {
 	ctx := t.Context()
@@ -132,30 +156,22 @@ func TestTenantTopicMembershipHTTP(t *testing.T) {
 		{"/v1/topics", "/v1/topics", "ID"}, {topics, otherUser + "/topics", "topicId"},
 	} {
 		t.Run(tc.idKey, func(t *testing.T) {
-			getPage := func(path string) listResponse[map[string]any] {
-				t.Helper()
-				raw := request(http.MethodGet, path, readKey, "", http.StatusOK)
-				var page listResponse[map[string]any]
-				if err := json.Unmarshal([]byte(raw), &page); err != nil {
-					t.Fatal(err)
-				}
-				return page
+			first, next := readTopicPage[map[string]any](t, router, tc.path+"?limit=1&marker=%2F", readKey)
+			if len(first) != 1 || first[0][tc.idKey] != topicID || next == nil || next.Path != tc.path ||
+				next.Query().Get("limit") != "1" || next.Query().Get("marker") != "/" {
+				t.Fatalf("first page = %+v, next = %v", first, next)
 			}
-			first := getPage(tc.path + "?limit=1")
-			if len(first.Items) != 1 || first.Items[0][tc.idKey] != topicID || !first.HasMore || first.NextCursor == "" {
-				t.Fatalf("first page = %+v", first)
+			second, last := readTopicPage[map[string]any](t, router, next.RequestURI(), readKey)
+			if len(second) != 1 || second[0][tc.idKey] != "second" || last != nil {
+				t.Fatalf("second page = %+v, next = %v", second, last)
 			}
-			second := getPage(tc.path + "?limit=1&cursor=" + first.NextCursor)
-			if len(second.Items) != 1 || second.Items[0][tc.idKey] != "second" || second.HasMore || second.NextCursor != "" {
-				t.Fatalf("second page = %+v", second)
-			}
-			request(http.MethodGet, tc.otherPath+"?cursor="+first.NextCursor, otherKey, "", http.StatusBadRequest)
+			request(http.MethodGet, tc.otherPath+"?cursor="+next.Query().Get("cursor"), otherKey, "", http.StatusBadRequest)
 			request(http.MethodGet, tc.path+"?cursor=invalid!", readKey, "", http.StatusBadRequest)
 			request(http.MethodGet, tc.path+"?limit=201", readKey, "", http.StatusBadRequest)
 			request(http.MethodGet, tc.path+"?limit=1&limit=2", readKey, "", http.StatusBadRequest)
-			var all []map[string]any
-			if err := json.Unmarshal([]byte(request(http.MethodGet, tc.path, readKey, "", http.StatusOK)), &all); err != nil || len(all) != 2 {
-				t.Fatalf("unpaged array: %v, %v", all, err)
+			all, next := readTopicPage[map[string]any](t, router, tc.path, readKey)
+			if len(all) != 2 || next != nil {
+				t.Fatalf("unpaged array = %v, next = %v", all, next)
 			}
 		})
 	}

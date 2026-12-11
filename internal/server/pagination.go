@@ -119,7 +119,7 @@ func marshalCursor(cursor pageCursor) string {
 	return base64.RawURLEncoding.EncodeToString(payload)
 }
 
-// A limit or cursor opts callers into the page envelope. Older callers receive the array.
+// A limit or cursor opts callers into bounded reads. Omit both to list all items.
 func topicPageQuery(r *http.Request, route string) (storage.TopicListQuery, int, error) {
 	params, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -146,17 +146,16 @@ func topicPageQuery(r *http.Request, route string) (storage.TopicListQuery, int,
 	return query, limit, nil
 }
 
-func topicPageResponse[T any](items []T, limit int, route string, id func(T) string) any {
-	if limit == 0 {
+func topicPage[T any](w http.ResponseWriter, r *http.Request, items []T, limit int, route string, id func(T) string) []T {
+	if limit == 0 || len(items) <= limit {
 		return items
 	}
-	page := listResponse[T]{Items: items}
-	if len(items) > limit {
-		page.Items = items[:limit]
-		page.HasMore = true
-		page.NextCursor = marshalCursor(pageCursor{Version: cursorVersion, Route: route, ID: id(items[limit-1])})
-	}
-	return page
+	query := r.URL.Query()
+	query.Set("cursor", marshalCursor(pageCursor{Version: cursorVersion, Route: route, ID: id(items[limit-1])}))
+	query.Set("limit", strconv.Itoa(limit))
+	// A query-only relative target keeps the public request path, including any proxy prefix.
+	w.Header().Set("Link", "<?"+query.Encode()+`>; rel="next"`)
+	return items[:limit]
 }
 
 func pageQueryFromRequest(r *http.Request, route string) (storage.PageQuery, int, error) {
