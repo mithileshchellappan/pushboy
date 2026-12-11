@@ -232,7 +232,12 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		request(http.MethodPost, path+"/end", a.key, invalid, http.StatusBadRequest)
 	}
 
-	request(http.MethodPost, path+"/update", a.key, fmt.Sprintf(`{"payload":{"text":%q}}`, strings.Repeat("x", 4095)), http.StatusRequestEntityTooLarge)
+	for _, action := range []string{"/update", "/end"} {
+		for _, size := range []int{4095, maxTenantObjectRequestBytes} {
+			body := fmt.Sprintf(`{"payload":{"text":%q}}`, strings.Repeat("x", size))
+			request(http.MethodPost, path+action, a.key, body, http.StatusRequestEntityTooLarge)
+		}
+	}
 	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"expiration":null,"ttl":0,"timestamp":"","staleDate":" ","dismissalDate":"\t"}}`, http.StatusOK)
 	if !strings.Contains(updateResp, `"channelId":"channel-a"`) || !strings.Contains(updateResp, `"action":"update"`) || !strings.Contains(updateResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast update response: %s", updateResp)
