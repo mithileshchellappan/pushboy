@@ -27,6 +27,7 @@ type TenantLiveActivityRegistration struct {
 	RegistrationVersion       int64                       `json:"registrationVersion"`
 	Valid                     bool                        `json:"valid"`
 	SupportsBroadcastChannels bool                        `json:"supportsBroadcastChannels"`
+	SupportsUpdateToken       bool                        `json:"supportsUpdateToken"`
 	ConfirmedAt               time.Time                   `json:"confirmedAt"`
 	InvalidatedAt             time.Time                   `json:"invalidatedAt,omitzero"`
 }
@@ -37,11 +38,13 @@ type TenantLiveActivityRegistrationChange struct {
 	Role                      model.LiveActivityTokenType
 	Disable                   bool
 	SupportsBroadcastChannels bool
+	SupportsUpdateToken       *bool
 }
 
 type TenantLiveActivitySetting struct {
 	ActivityType                string     `json:"activityType"`
 	AutoStartEnabled            bool       `json:"autoStartEnabled"`
+	AutoStartAvailable          bool       `json:"autoStartAvailable"`
 	BindingVersion              int64      `json:"bindingVersion"`
 	SelectedStartRegistrationID *uuid.UUID `json:"selectedStartRegistrationId,omitempty"`
 }
@@ -59,7 +62,7 @@ func (s *PostgresStore) ListLiveActivityRegistrations(ctx context.Context, tenan
 		SELECT d.origin, d.retired_at IS NOT NULL, t.id, t.provider_config_id,
 		       COALESCE(t.platform, ''), COALESCE(t.token_type, ''), COALESCE(t.registration_version, 0),
 		       t.invalidated_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp()),
-		       COALESCE(t.supports_broadcast_channels, false), t.last_seen_at, t.invalidated_at
+		       COALESCE(t.supports_broadcast_channels, false), COALESCE(t.supports_update_token, t.supports_broadcast_channels, false), t.last_seen_at, t.invalidated_at
 		FROM tenant_devices d
 		LEFT JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 		    AND t.superseded_at IS NULL AND d.origin = 'registered'
@@ -81,7 +84,7 @@ func (s *PostgresStore) ListLiveActivityRegistrations(ctx context.Context, tenan
 		var confirmedAt, invalidatedAt sql.NullTime
 		var registration TenantLiveActivityRegistration
 		err := rows.Scan(&origin, &retired, &id, &providerID, &registration.Provider, &registration.Role,
-			&registration.RegistrationVersion, &registration.Valid, &registration.SupportsBroadcastChannels,
+			&registration.RegistrationVersion, &registration.Valid, &registration.SupportsBroadcastChannels, &registration.SupportsUpdateToken,
 			&confirmedAt, &invalidatedAt)
 		if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
 			return nil, err
@@ -118,7 +121,7 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 	}
 	if change.Disable {
 		if expectedID == uuid.Nil || change.ProviderConfigID != uuid.Nil || change.Role != "" ||
-			change.Token != "" || change.SupportsBroadcastChannels {
+			change.Token != "" || change.SupportsBroadcastChannels || change.SupportsUpdateToken != nil {
 			return registration, ErrInvalidTenantResource
 		}
 	} else if change.ProviderConfigID == uuid.Nil || len(change.Token) == 0 ||
@@ -156,7 +159,7 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 				return registration, ErrInvalidTenantResource
 			}
 			token = strings.ToLower(token)
-		} else if registration.Provider != model.FCM || change.Role != model.LiveActivityTokenTypeUpdate || change.SupportsBroadcastChannels {
+		} else if registration.Provider != model.FCM || change.Role != model.LiveActivityTokenTypeUpdate || change.SupportsBroadcastChannels || change.SupportsUpdateToken != nil {
 			return registration, ErrInvalidTenantResource
 		}
 	}
@@ -172,6 +175,9 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 	digest := sha256.Sum256(fmt.Appendf(nil, "live-activity-registration\x00%d\x00%s\x00%d\x00%t\x00%s\x00%s\x00%t\x00%s",
 		change.ExpectedOwnershipVersion, expectedID, change.ExpectedRegistrationVersion, change.Disable,
 		change.ProviderConfigID, change.Role, change.SupportsBroadcastChannels, token))
+	if change.SupportsUpdateToken != nil {
+		digest = sha256.Sum256(fmt.Appendf(nil, "private-update-token\x00%x\x00%t", digest, *change.SupportsUpdateToken))
+	}
 	if source != nil {
 		digest = sha256.Sum256(fmt.Appendf(nil, "claim\x00%x\x00%s\x00%d\x00%d", digest,
 			source.RegistrationID, source.RegistrationVersion, source.OwnershipVersion))
@@ -191,12 +197,12 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, provider_config_id, platform, token_type, registration_version,
 		       invalidated_at IS NULL AND (expires_at IS NULL OR expires_at > statement_timestamp()),
-		       supports_broadcast_channels, last_seen_at, invalidated_at, token
+		       supports_broadcast_channels, COALESCE(supports_update_token, supports_broadcast_channels), last_seen_at, invalidated_at, token
 		FROM live_activity_tokens WHERE tenant_id = $1 AND device_id = $2 AND superseded_at IS NULL
 		  AND (($4::uuid IS NULL AND id = $3) OR registration_operation_id = $4)
 		FOR UPDATE
 	`, tenantID, deviceID, expectedID.String(), replayOperation).Scan(&current.ID, &current.ProviderConfigID, &current.Provider, &current.Role,
-		&current.RegistrationVersion, &current.Valid, &current.SupportsBroadcastChannels, &current.ConfirmedAt, &invalidatedAt, &currentToken)
+		&current.RegistrationVersion, &current.Valid, &current.SupportsBroadcastChannels, &current.SupportsUpdateToken, &current.ConfirmedAt, &invalidatedAt, &currentToken)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return registration, fmt.Errorf("read current live activity registration: %w", err)
 	}
@@ -234,14 +240,14 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 		}
 		registration = current
 		registration.Valid = true
-		registration.SupportsBroadcastChannels = change.SupportsBroadcastChannels
+
 		err = tx.QueryRowContext(ctx, `
 			UPDATE live_activity_tokens
 			SET last_seen_at = statement_timestamp(), invalidated_at = NULL, expires_at = NULL,
-			    registration_version = $4, registration_operation_id = $5, supports_broadcast_channels = $6
+			    registration_version = $4, registration_operation_id = $5, supports_broadcast_channels = $6, supports_update_token = $7
 			WHERE tenant_id = $1 AND device_id = $2 AND id = $3
 			RETURNING last_seen_at
-		`, tenantID, deviceID, current.ID.String(), nextVersion, change.OperationID, change.SupportsBroadcastChannels).
+		`, tenantID, deviceID, current.ID.String(), nextVersion, change.OperationID, change.SupportsBroadcastChannels, change.SupportsUpdateToken).
 			Scan(&registration.ConfirmedAt)
 	default:
 		registration.ProviderConfigID = change.ProviderConfigID
@@ -268,21 +274,28 @@ func (s *PostgresStore) updateLiveActivityRegistration(ctx context.Context, tena
 			return registration, fmt.Errorf("generate live activity registration ID: %w", err)
 		}
 		registration.Valid = true
-		registration.SupportsBroadcastChannels = change.SupportsBroadcastChannels
+
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO live_activity_tokens (
 				id, tenant_id, device_id, provider_config_id, platform, token_type, token, token_fingerprint,
-				registration_version, registration_operation_id, supports_broadcast_channels, created_at, last_seen_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, statement_timestamp(), statement_timestamp())
+				registration_version, registration_operation_id, supports_broadcast_channels, supports_update_token, created_at, last_seen_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, statement_timestamp(), statement_timestamp())
 			RETURNING last_seen_at
 		`, registration.ID.String(), tenantID, deviceID, registration.ProviderConfigID, registration.Provider, registration.Role,
-			token, fingerprint[:], nextVersion, change.OperationID, change.SupportsBroadcastChannels).Scan(&registration.ConfirmedAt)
+			token, fingerprint[:], nextVersion, change.OperationID, change.SupportsBroadcastChannels, change.SupportsUpdateToken).Scan(&registration.ConfirmedAt)
 	}
 	if err != nil {
 		if constraint := laConstraint(err); constraint == "live_activity_tokens_current_endpoint_idx" || constraint == "live_activity_tokens_current_fcm_idx" {
 			return TenantLiveActivityRegistration{}, ErrLiveActivityRegistrationConflict
 		}
 		return TenantLiveActivityRegistration{}, fmt.Errorf("write live activity registration: %w", err)
+	}
+	if !change.Disable {
+		registration.SupportsBroadcastChannels = change.SupportsBroadcastChannels
+		registration.SupportsUpdateToken = change.SupportsBroadcastChannels
+		if change.SupportsUpdateToken != nil {
+			registration.SupportsUpdateToken = *change.SupportsUpdateToken
+		}
 	}
 	if rotating || change.Disable {
 		var selectedID any

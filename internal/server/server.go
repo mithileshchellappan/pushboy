@@ -120,7 +120,7 @@ func (s *Server) setupRouter() chi.Router {
 			r.Get("/", s.tenantRoute("read", s.handleListTopics))
 			r.Post("/", s.tenantRoute("topics:write", s.handleCreateTopic))
 			r.Get("/{topicID}", s.tenantRoute("read", s.handleGetTopicByID))
-			r.Delete("/{topicID}", s.tenantRoute("topics:write", s.handleDeleteTopic))
+			r.Delete("/{topicID}", s.actorRoute("topics:write", s.handleDeleteTopic))
 			r.Post("/{topicID}/publish", s.tenantRoute("send", s.handlePublishToTopic))
 		})
 
