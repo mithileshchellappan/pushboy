@@ -1240,7 +1240,7 @@ paths:
         "404":
           $ref: "#/components/responses/TextError"
         "409":
-          description: A private activity is active or ending, or a broadcast channel still references the topic. End the returned activity and wait for its dispatch to settle before retrying. Delete referenced broadcast channels separately.
+          description: A private activity is active or ending, or a broadcast channel still references the topic. Keys with read scope receive a private activity conflict as JSON with the blocking activity ID. Other topic writers receive a generic text conflict. End the blocking activity and wait for its dispatch to settle before retrying. Delete referenced broadcast channels separately.
           content:
             application/json:
               schema:
