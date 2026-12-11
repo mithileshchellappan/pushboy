@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
@@ -60,17 +61,17 @@ func (s *Server) handleGetTopicByID(w http.ResponseWriter, r *http.Request, tena
 	}
 }
 
-func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
+func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request, actor storage.ServerKeyAccess) {
 	id, err := decodedPathParam(r, "topicID")
 	if err != nil || id == "" {
 		http.Error(w, "Topic not found", http.StatusNotFound)
 		return
 	}
 
-	err = s.store.DeleteTenantTopic(r.Context(), tenantID, id)
+	err = s.store.DeleteTenantTopic(r.Context(), actor.TenantID, id)
 	var blocker *storage.TopicActivityConflict
 	switch {
-	case errors.As(err, &blocker):
+	case errors.As(err, &blocker) && slices.Contains(actor.Scopes, "read"):
 		s.respond(w, r, blocker, http.StatusConflict)
 	case errors.Is(err, storage.Errors.NotFound):
 		http.Error(w, "Topic not found", http.StatusNotFound)
