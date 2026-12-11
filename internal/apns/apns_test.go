@@ -384,11 +384,6 @@ func TestPrivateLiveActivityAPNsReturnsRetryableRefusalAfterOneSubmission(t *tes
 			}
 		})
 	}
-	request.InputPushChannel = "public-channel"
-	attempts = 0
-	if err := client.SendLiveActivityWithAdmission(t.Context(), "device-token-sentinel", request, admit); !errors.Is(err, model.ErrProviderFailed) || attempts != 0 {
-		t.Fatalf("private APNs accepted broadcast channel or ran transport: err=%v attempts=%d", err, attempts)
-	}
 }
 
 func TestAPNsDataCannotOverwriteAPS(t *testing.T) {

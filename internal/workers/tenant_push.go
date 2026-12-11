@@ -43,7 +43,7 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 			return err
 		}
 		for _, id := range ids {
-			if err := emit(ctx, model.SendTask{Job: &job, Target: model.SendTarget{ReceiptID: id}}); err != nil {
+			if err := emit(ctx, model.SendTask{Job: &job, ReceiptID: id}); err != nil {
 				return err
 			}
 		}
@@ -67,9 +67,9 @@ type tenantPushDispatchRoutes interface {
 	SendPush(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, payload *model.NotificationPayload, admit dispatch.TenantAdmission) error
 }
 
-func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, routes tenantPushDispatchRoutes, task model.SendTask, outcomes pipeline.Pipeline[model.SendOutcome]) error {
+func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, routes tenantPushDispatchRoutes, task model.SendTask, outcomes pipeline.Pipeline[model.DeliveryReceipt]) error {
 	job := task.Job
-	id := task.Target.ReceiptID
+	id := task.ReceiptID
 	claimID := uuid.New()
 	var attempt storage.TenantPushAttempt
 	err := storage.RetryTenantPushClaimOrOutcome(ctx, func(attemptCtx context.Context) error {
@@ -129,7 +129,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 		}
 	}
 	submitCtx, cancelSubmit := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	err = outcomes.Submit(submitCtx, model.SendOutcome{Task: task, Receipt: receipt})
+	err = outcomes.Submit(submitCtx, receipt)
 	cancelSubmit()
 	if err == nil {
 		return nil
