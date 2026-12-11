@@ -95,7 +95,7 @@ func sendPrivateLA(ctx context.Context, store privateLADispatchStore, routes pri
 		Action: attempt.Job.Action, ActivityID: attempt.Job.ActivityID, ActivityType: attempt.Job.Activity,
 		Payload: attempt.Job.Payload, Options: attempt.Job.Options, CreatedAt: attempt.Job.CreatedAt,
 		Private:            &attempt.PrivateLiveActivityIdentity,
-		RequestUpdateToken: attempt.Platform == model.APNS && attempt.Job.Action == model.LiveActivityActionStart && attempt.SupportsBroadcastChannels,
+		RequestUpdateToken: attempt.Platform == model.APNS && attempt.Job.Action == model.LiveActivityActionStart && attempt.SupportsUpdateToken,
 	}
 	err := routes.SendPrivateLiveActivity(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, request, func(ctx context.Context, ref model.ProviderRef, version int64) error {
 		if ref != attempt.ProviderRef || version != attempt.CredentialVersion {
