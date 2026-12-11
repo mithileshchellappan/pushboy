@@ -94,42 +94,48 @@ func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
 }
 
 func TestPushOutcomeWorkerDrainsFreshBatchBeforeFailedBacklog(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	const backlog = 50
-	pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](backlog + 1)
-	for range backlog {
-		if err := pipe.Submit(ctx, sendOutcome("backlog")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := pipe.Submit(ctx, sendOutcome("fresh")); err != nil {
-		t.Fatal(err)
-	}
-	if err := pipe.Close(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var fresh, recovered, failuresAfterFresh int
-	writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
-		if receipts[0].JobID == "fresh" {
-			fresh++
-			return nil
-		}
-		if fresh == 0 {
-			return errors.New("temporary write failure on backlogged job")
-		}
-		if failuresAfterFresh < 5 {
-			failuresAfterFresh++
-			return errors.New("backlogged job still unavailable")
-		}
-		recovered += len(receipts)
-		return nil
-	})
-	worker := NewPushOutcomeWorker(writer, pipe, 2, 60)
-	worker.Start(ctx)
-	if fresh != 1 || recovered != backlog || ctx.Err() != nil {
-		t.Fatalf("fresh=%d, recovered=%d, context=%v; want 1 and %d within the drain deadline", fresh, recovered, ctx.Err(), backlog)
+	for _, freshCount := range []int{1, 2} {
+		t.Run(strconv.Itoa(freshCount), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			const backlog = 100
+			pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](backlog + freshCount)
+			for range backlog {
+				if err := pipe.Submit(ctx, sendOutcome("backlog")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range freshCount {
+				if err := pipe.Submit(ctx, sendOutcome("fresh")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := pipe.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var fresh, recovered, failuresAfterFresh int
+			writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
+				if receipts[0].JobID == "fresh" {
+					fresh += len(receipts)
+					return nil
+				}
+				if fresh == 0 {
+					return errors.New("temporary write failure on backlogged job")
+				}
+				if failuresAfterFresh < 5 {
+					failuresAfterFresh++
+					return errors.New("backlogged job still unavailable")
+				}
+				recovered += len(receipts)
+				return nil
+			})
+			worker := NewPushOutcomeWorker(writer, pipe, 2, 60)
+			worker.Start(ctx)
+			if fresh != freshCount || recovered != backlog || ctx.Err() != nil {
+				t.Fatalf("fresh=%d, recovered=%d, context=%v; want %d and %d within the drain deadline", fresh, recovered, ctx.Err(), freshCount, backlog)
+			}
+		})
 	}
 }
 
