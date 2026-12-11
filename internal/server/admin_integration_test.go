@@ -192,8 +192,11 @@ func TestOperatorAdminHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	get(keysPath(second), cookie, 200)
-	if err := store.RevokeAdminMembership(ctx, name, first); err != nil {
-		t.Fatal(err)
+	if removed, err := store.RevokeAdminMembership(ctx, name, first); err != nil || !removed {
+		t.Fatalf("revoke membership = %t, %v", removed, err)
+	}
+	if removed, err := store.RevokeAdminMembership(ctx, name, first); err != nil || removed {
+		t.Fatalf("repeat revocation = %t, %v", removed, err)
 	}
 	get(providerPath(first), cookie, 404)
 	get(providerPath(second), cookie, 200)

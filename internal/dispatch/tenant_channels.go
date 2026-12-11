@@ -133,7 +133,7 @@ func (r *TenantChannelRouter) SendPrivateLiveActivity(ctx context.Context, ref m
 	if admit == nil {
 		return model.ErrProviderAdmissionCheck
 	}
-	if request == nil || request.InputPushChannel != "" || !request.Private.Valid() {
+	if request == nil || !request.Private.Valid() {
 		return model.ErrProviderFailed
 	}
 	client, err := r.resolveDelivery(ctx, ref, platform, true)

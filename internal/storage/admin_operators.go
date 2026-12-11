@@ -76,9 +76,13 @@ func (s *PostgresStore) BootstrapAdminOperator(ctx context.Context, name string,
 	return tx.Commit()
 }
 
-func (s *PostgresStore) RevokeAdminMembership(ctx context.Context, name string, tenantID uuid.UUID) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM admin_tenant_memberships WHERE operator_name = $1 AND tenant_id = $2`, name, tenantID)
-	return err
+func (s *PostgresStore) RevokeAdminMembership(ctx context.Context, name string, tenantID uuid.UUID) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM admin_tenant_memberships WHERE operator_name = $1 AND tenant_id = $2`, name, tenantID)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	return rows > 0, err
 }
 
 func (s *PostgresStore) RotateAdminLogin(ctx context.Context, name string, handoff func(string) error) error {

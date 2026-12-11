@@ -18,7 +18,7 @@ func (c *Client) SendLiveActivityWithAdmission(ctx context.Context, token string
 	if admit == nil {
 		return model.ErrProviderAdmissionCheck
 	}
-	if token == "" || request == nil || request.InputPushChannel != "" {
+	if token == "" || request == nil {
 		return model.ErrProviderFailed
 	}
 	if request.Private != nil && !request.Private.Valid() {

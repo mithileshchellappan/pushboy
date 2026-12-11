@@ -291,10 +291,7 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 			jobItem := model.JobItem{
 				ID:       job.ID,
 				TenantID: job.TenantID,
-				JobType:  model.JobTypePush,
 				Payload:  job.Payload,
-				TopicID:  job.TopicID,
-				UserID:   job.UserID,
 			}
 
 			if err := PublishPushJob(ctx, s.store, s.jobPipeline, jobItem, s.submitTimeout); err != nil {
@@ -346,10 +343,7 @@ func (s *Scheduler) recoverTenantPushJobs(ctx context.Context, minAge time.Durat
 		jobItem := model.JobItem{
 			ID:       job.ID,
 			TenantID: job.TenantID,
-			JobType:  model.JobTypePush,
 			Payload:  job.Payload,
-			TopicID:  job.TopicID,
-			UserID:   job.UserID,
 		}
 		submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
 		err := s.jobPipeline.Submit(submitCtx, jobItem)

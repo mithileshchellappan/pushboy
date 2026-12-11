@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,15 @@ import (
 
 const tenantPushOutcomeBatchLimit = 1000
 
+func (s *PostgresStore) ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error {
+	for batch := range slices.Chunk(receipts, tenantPushOutcomeBatchLimit) {
+		if err := s.applyTenantPushOutcomes(ctx, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *PostgresStore) applyTenantPushOutcomes(ctx context.Context, receipts []model.DeliveryReceipt) error {
 	type jobKey struct {
 		tenantID uuid.UUID
@@ -23,7 +33,7 @@ func (s *PostgresStore) applyTenantPushOutcomes(ctx context.Context, receipts []
 	var jobs []jobKey
 	byJob := make(map[jobKey][]model.DeliveryReceipt)
 	for _, receipt := range receipts {
-		if receipt.ClaimID == uuid.Nil {
+		if receipt.TenantID == uuid.Nil || receipt.ClaimID == uuid.Nil {
 			continue
 		}
 		key := jobKey{receipt.TenantID, receipt.JobID}

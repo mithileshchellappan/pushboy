@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
@@ -287,11 +288,6 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 	if movedReceipt.DeviceID != device.ID || movedReceipt.RegistrationID != firstRegistration.ID ||
 		retainedReceipt.DeviceID != sibling.ID {
 		t.Fatalf("snapshot wrong devices: %+v, %+v", movedReceipt, retainedReceipt)
-	}
-
-	forged := model.DeliveryReceipt{ID: uuid.NewString(), JobID: job.ID, TokenID: "legacy-token", Status: model.DeliveryStatusFailed}
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{forged}); err != nil {
-		t.Fatal(err)
 	}
 
 	if refreshed, err := store.RegisterPush(ctx, tenant, sibling.ID, TenantPushRegistrationChange{
@@ -1061,7 +1057,11 @@ func TestPostgresTenantPushRecoveryMigrationDownUp(t *testing.T) {
 
 func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
 	ctx := t.Context()
-	store := tenantKeyManagementStore(t)
+	migrations, db := newTenantMigrationFixture(t)
+	if err := migrations.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
 	tenant := tenantPushJobTestTenant(t, store)
 	owner, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "audit", ExternalID: "batch-owner"}, nil)
 	if err != nil {
@@ -1115,8 +1115,25 @@ func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
 	wrongClaim.ClaimID = uuid.New()
 	lateInvalidation := outcomes[1]
 	lateInvalidation.ID, lateInvalidation.ClaimID = outcomes[0].ID, outcomes[0].ClaimID
-	batch := append([]model.DeliveryReceipt{wrongClaim}, outcomes...)
+	unscoped := outcomes[0]
+	unscoped.TenantID = uuid.Nil
+	unscoped.Status = model.DeliveryStatusFailed
+	batch := append([]model.DeliveryReceipt{unscoped, wrongClaim}, outcomes...)
 	batch = append(batch, lateInvalidation)
+	if _, err := db.ExecContext(ctx, `ALTER TABLE publish_jobs ADD CONSTRAINT reject_test_completion CHECK (status <> 'COMPLETED')`); err != nil {
+		t.Fatal(err)
+	}
+	var pgErr *pq.Error
+	if err := store.ApplyPushOutcomeBatch(ctx, batch); !errors.As(err, &pgErr) || pgErr.Constraint != "reject_test_completion" {
+		t.Fatalf("batch with completion blocked = %v", err)
+	}
+	var sending int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM delivery_receipts WHERE job_id = $1 AND status = 'SENDING'`, job.ID).Scan(&sending); err != nil || sending != len(outcomes) {
+		t.Fatalf("unsettled receipts after rollback = %d, %v", sending, err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE publish_jobs DROP CONSTRAINT reject_test_completion`); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := store.ApplyPushOutcomeBatch(ctx, batch); err != nil {
 			t.Fatal(err)
