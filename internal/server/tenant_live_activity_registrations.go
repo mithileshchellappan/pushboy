@@ -41,6 +41,7 @@ func (s *Server) handleUpdateLiveActivityRegistration(w http.ResponseWriter, r *
 		"token":                       &change.Token,
 		"role":                        &change.Role,
 		"supportsBroadcastChannels":   &change.SupportsBroadcastChannels,
+		"supportsUpdateToken":         &change.SupportsUpdateToken,
 	}
 	if r.Method == http.MethodPost {
 		fields["source"] = &source
@@ -64,7 +65,7 @@ func (s *Server) handleUpdateLiveActivityRegistration(w http.ResponseWriter, r *
 		change.ExpectedRegistrationID = &id
 	}
 	if change.Disable {
-		if fields["providerConfigId"] == nil || fields["token"] == nil || fields["role"] == nil || fields["supportsBroadcastChannels"] == nil {
+		if fields["providerConfigId"] == nil || fields["token"] == nil || fields["role"] == nil || fields["supportsBroadcastChannels"] == nil || change.SupportsUpdateToken != nil {
 			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
 			return
 		}
