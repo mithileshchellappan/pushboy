@@ -167,12 +167,6 @@ func (p *MemoryPipeline[T]) Close(ctx context.Context) error {
 	return nil
 }
 
-func (p *MemoryPipeline[T]) recordDeadLetter(ctx context.Context, dl DeadLetter[T]) {
-	if p.onDeadLetter != nil {
-		p.onDeadLetter(ctx, dl)
-	}
-}
-
 type memoryDelivery[T any] struct {
 	pipeline *MemoryPipeline[T]
 	msg      memoryMessage[T]
@@ -201,12 +195,21 @@ func (md *memoryDelivery[T]) Nack(ctx context.Context, cause error) (bool, error
 		return false, nil
 	}
 	if md.msg.attempt >= md.pipeline.maxAttempts {
-		md.pipeline.recordDeadLetter(ctx, DeadLetter[T]{
-			ID:       md.msg.id,
-			Item:     md.msg.item,
-			Attempts: md.msg.attempt,
-			Cause:    cause,
-		})
+		if md.pipeline.onDeadLetter != nil {
+			md.pipeline.onDeadLetter(ctx, DeadLetter[T]{
+				ID:       md.msg.id,
+				Item:     md.msg.item,
+				Attempts: md.msg.attempt,
+				Cause:    cause,
+			})
+		} else {
+			select {
+			case <-md.pipeline.done:
+				md.settled.Store(false)
+				return false, ErrClosed
+			default:
+			}
+		}
 		return false, nil
 	}
 	next := memoryMessage[T]{
