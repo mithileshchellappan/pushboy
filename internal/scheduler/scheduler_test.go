@@ -105,6 +105,152 @@ func TestProcessScheduledJobsDrainsFullBurstBatches(t *testing.T) {
 	}
 }
 
+func TestScheduledPushWakesForEarlierDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var next atomic.Pointer[time.Time]
+	past, later := time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+	next.Store(&past)
+	seen := make(chan *time.Time, 8)
+	var reconciled atomic.Int32
+	store := &fakeSchedulerStore{
+		onNext: func() (time.Duration, bool, error) {
+			at := next.Load()
+			select {
+			case seen <- at:
+			default:
+			}
+			if at == nil {
+				return 0, false, nil
+			}
+			return time.Until(*at), true, nil
+		},
+		onFetch: func() ([]storage.PublishJob, error) {
+			at := next.Swap(nil)
+			if at == nil || time.Now().Before(*at) {
+				t.Errorf("unexpected promotion at %v for %v", time.Now(), at)
+				return nil, nil
+			}
+			return []storage.PublishJob{{ID: at.String(), TenantID: uuid.New()}}, nil
+		},
+		onReconcile: func(time.Duration, time.Duration, int) error {
+			reconciled.Add(1)
+			return nil
+		},
+	}
+	queue := pipeline.NewMemoryPipeline[model.JobItem](2)
+	s := New(store, queue, 10)
+	s.Start(ctx)
+	defer s.Stop()
+	expectJob := func(at time.Time) {
+		t.Helper()
+		delivery, err := queue.Receive(ctx)
+		if err != nil || delivery.Get().ID != at.String() {
+			t.Fatalf("expected job for %v before recovery tick, got %v, %v", at, delivery, err)
+		}
+	}
+	expectDeadline := func(at *time.Time) {
+		t.Helper()
+		for {
+			select {
+			case got := <-seen:
+				if got == at {
+					return
+				}
+			case <-ctx.Done():
+				t.Fatalf("scheduler never checked deadline %v", at)
+			}
+		}
+	}
+	expectJob(past)
+	expectDeadline(nil)
+	next.Store(&later)
+	s.NotifyScheduledPush()
+	expectDeadline(&later)
+	earlier := time.Now().Add(25 * time.Millisecond)
+	next.Store(&earlier)
+	s.NotifyScheduledPush()
+	expectJob(earlier)
+	s.Stop()
+	if count := reconciled.Load(); count != 1 {
+		t.Fatalf("reconciled %d times, want startup only", count)
+	}
+}
+
+func TestScheduledPushChecksNextDeadlineAfterPublicationFailure(t *testing.T) {
+	due, later := time.Now().Add(-time.Minute), time.Now().Add(25*time.Millisecond)
+	jobs := []storage.PublishJob{
+		{ID: "full", TenantID: uuid.New(), ScheduledAt: &due},
+		{ID: "next", TenantID: uuid.New(), ScheduledAt: &later},
+	}
+	pipe := &fakeJobPipeline{submitErr: context.DeadlineExceeded}
+	drained := make(chan struct{}, 1)
+	store := &fakeSchedulerStore{
+		onNext: func() (time.Duration, bool, error) {
+			if len(jobs) == 0 {
+				drained <- struct{}{}
+				return 0, false, nil
+			}
+			return time.Until(*jobs[0].ScheduledAt), true, nil
+		},
+		onFetch: func() ([]storage.PublishJob, error) {
+			job := jobs[0]
+			jobs = jobs[1:]
+			if job.ID == "next" {
+				pipe.submitErr = nil
+			}
+			return []storage.PublishJob{job}, nil
+		},
+	}
+	s := New(store, pipe, 10)
+	s.Start(t.Context())
+	defer s.Stop()
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("publication failure delayed the next scheduled job until the recovery poll")
+	}
+	if len(store.failedHandoffs) != 1 || !reflect.DeepEqual(pipe.ids, []string{"next"}) {
+		t.Fatalf("failed handoffs %v, submitted %v", store.failedHandoffs, pipe.ids)
+	}
+}
+
+func TestScheduledPushBacksOffOnFailure(t *testing.T) {
+	for _, failure := range []string{"deadline", "promotion", "locked"} {
+		t.Run(failure, func(t *testing.T) {
+			checked := make(chan struct{}, 2)
+			store := &fakeSchedulerStore{
+				onNext: func() (time.Duration, bool, error) {
+					select {
+					case checked <- struct{}{}:
+					default:
+					}
+					if failure == "deadline" {
+						return 0, false, errors.New("db down")
+					}
+					return 0, true, nil
+				},
+			}
+			if failure == "promotion" {
+				store.getScheduledErr = errors.New("db down")
+			}
+			s := New(store, &fakeJobPipeline{}, 10)
+			s.Start(t.Context())
+			defer s.Stop()
+			select {
+			case <-checked:
+			case <-time.After(time.Second):
+				t.Fatal("no startup check")
+			}
+			select {
+			case <-checked:
+				t.Fatal("retried without waiting for a notification or recovery interval")
+			case <-time.After(30 * time.Millisecond):
+			}
+		})
+	}
+}
+
 func TestSchedulerStopWaitsForInFlightTick(t *testing.T) {
 	tid := uuid.New()
 	inFetch := make(chan struct{})
@@ -353,11 +499,19 @@ func TestRecoverTenantPushJobsRespectsSubmitTimeout(t *testing.T) {
 type fakeSchedulerStore struct {
 	jobs            []storage.PublishJob
 	getScheduledErr error
+	onNext          func() (time.Duration, bool, error)
 	onFetch         func() ([]storage.PublishJob, error)
 	onRecover       func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
 	onReconcile     func(claimTimeout, minSettleAge time.Duration, limit int) error
 	claimedJobs     []string
 	failedHandoffs  []uuid.UUID
+}
+
+func (f *fakeSchedulerStore) NextScheduledPush(context.Context) (time.Duration, bool, error) {
+	if f.onNext != nil {
+		return f.onNext()
+	}
+	return 0, true, nil
 }
 
 func (f *fakeSchedulerStore) GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error) {

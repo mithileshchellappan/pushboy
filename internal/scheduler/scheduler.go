@@ -13,6 +13,7 @@ import (
 
 type schedulerStore interface {
 	PushJobHandoffStore
+	NextScheduledPush(context.Context) (time.Duration, bool, error)
 	GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error)
 	GetRecoverableTenantPushJobs(ctx context.Context, minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
 	ReconcileTenantPushJobs(ctx context.Context, claimTimeout, minSettleAge time.Duration, limit int) error
@@ -52,6 +53,7 @@ type Scheduler struct {
 	store         schedulerStore
 	jobPipeline   pipeline.Pipeline[model.JobItem]
 	stopChan      chan struct{}
+	wakeScheduled chan struct{}
 	interval      int
 	claimTimeout  time.Duration
 	submitTimeout time.Duration
@@ -72,6 +74,7 @@ func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], int
 		claimTimeout:  minPushClaimTimeout,
 		submitTimeout: recoverySubmitTimeout,
 		stopChan:      make(chan struct{}),
+		wakeScheduled: make(chan struct{}, 1),
 		tracked:       make(map[string]*pushJobProgress),
 	}
 	scheduler.jobPipeline = &trackedJobPipeline{scheduler: scheduler, next: jobPipeline}
@@ -231,7 +234,8 @@ func (s *Scheduler) stopping(ctx context.Context) bool {
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
-	s.wg.Add(1)
+	s.wg.Add(2)
+	go s.runScheduled(ctx)
 	go func() {
 		defer s.wg.Done()
 		ticker := time.NewTicker(time.Duration(s.interval) * time.Second)
@@ -250,7 +254,6 @@ func (s *Scheduler) Start(ctx context.Context) {
 				if s.stopping(ctx) {
 					return
 				}
-				s.processScheduledJobs(ctx)
 				if !historicalHandoffsRepaired {
 					historicalHandoffsRepaired = s.repairDeadLetteredPushHandoffs(ctx)
 				}
@@ -272,19 +275,57 @@ func (s *Scheduler) Stop() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) processScheduledJobs(ctx context.Context) {
+func (s *Scheduler) NotifyScheduledPush() {
+	select {
+	case s.wakeScheduled <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Scheduler) runScheduled(ctx context.Context) {
+	defer s.wg.Done()
+	interval := time.Duration(s.interval) * time.Second
+	for !s.stopping(ctx) {
+		wait := interval
+		delay, found, err := s.store.NextScheduledPush(ctx)
+		switch {
+		case err != nil:
+			if !s.stopping(ctx) {
+				log.Printf("Error checking next scheduled push: %v", err)
+			}
+		case found && delay <= 0:
+			if s.processScheduledJobs(ctx) {
+				continue
+			}
+		case found:
+			wait = min(delay, interval)
+		}
+		select {
+		case <-time.After(wait):
+		case <-s.wakeScheduled:
+		case <-s.stopChan:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Scheduler) processScheduledJobs(ctx context.Context) bool {
+	progress := false
 	for {
 		if s.stopping(ctx) {
-			return
+			return false
 		}
 		jobs, err := s.store.GetScheduledJobs(ctx)
 		if err != nil {
 			log.Printf("Error starting scheduled jobs: %v", err)
-			return
+			return false
 		}
 		if len(jobs) == 0 {
-			return
+			return progress
 		}
+		progress = true
 
 		submitFailed := false
 		for _, job := range jobs {
@@ -299,14 +340,15 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 
 			if err := PublishPushJob(ctx, s.store, s.jobPipeline, jobItem, s.submitTimeout); err != nil {
 				if s.stopping(ctx) {
-					return
+					return false
 				}
 				log.Printf("Scheduled push fast-path publication (job=%s): %v", job.ID, err)
 				submitFailed = true
 			}
 		}
 		if submitFailed || len(jobs) < storage.ScheduledJobsBatchLimit {
-			return
+			// Promotion commits durable handoffs before fast-path publication.
+			return true
 		}
 	}
 }

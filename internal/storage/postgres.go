@@ -331,6 +331,18 @@ func (s *PostgresStore) bulkInsertReceiptsTx(ctx context.Context, tx *sql.Tx, re
 
 const ScheduledJobsBatchLimit = 500
 
+func (s *PostgresStore) NextScheduledPush(ctx context.Context) (time.Duration, bool, error) {
+	var next, now time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT scheduled_at, statement_timestamp() FROM publish_jobs
+		WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at IS NOT NULL
+		ORDER BY scheduled_at LIMIT 1`).Scan(&next, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return next.Sub(now), err == nil, err
+}
+
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
 	query := `
 		WITH promoted AS (

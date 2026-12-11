@@ -228,6 +228,9 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 		t.Fatalf("seed due scheduled jobs: %v", err)
 	}
 
+	if delay, found, err := store.NextScheduledPush(ctx); err != nil || !found || delay >= 0 {
+		t.Fatalf("due job delay %v, found %t, error %v", delay, found, err)
+	}
 	first, err := store.GetScheduledJobs(ctx)
 	if err != nil {
 		t.Fatalf("first GetScheduledJobs: %v", err)
@@ -242,6 +245,16 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 	}
 	if len(second) != 2 {
 		t.Fatalf("second GetScheduledJobs len = %d, want 2", len(second))
+	}
+	if _, found, err := store.NextScheduledPush(ctx); err != nil || found {
+		t.Fatalf("promoted jobs still scheduled: found %t, error %v", found, err)
+	}
+	future := time.Now().Add(time.Hour)
+	if _, err := store.CreateTenantUserJob(ctx, tenantID, user.UID, &model.NotificationPayload{Title: "Later"}, &future); err != nil {
+		t.Fatal(err)
+	}
+	if delay, found, err := store.NextScheduledPush(ctx); err != nil || !found || delay <= 0 {
+		t.Fatalf("future job delay %v, found %t, error %v", delay, found, err)
 	}
 	gotSecond := map[string]bool{second[0].ID: true, second[1].ID: true}
 	if !gotSecond["sched-501"] || !gotSecond["sched-502"] {

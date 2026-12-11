@@ -91,7 +91,10 @@ func TestNotificationRequestJSON(t *testing.T) {
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			store := &notificationRequestStore{}
-			router := New(store, pipeline.NewMemoryPipeline[model.JobItem](4), nil, nil).setupRouter()
+			srv := New(store, pipeline.NewMemoryPipeline[model.JobItem](4), nil, nil)
+			wakes := 0
+			srv.OnPushScheduled = func() { wakes++ }
+			router := srv.setupRouter()
 			request := func(body string) *httptest.ResponseRecorder {
 				store.job = storage.PublishJob{}
 				req := httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(body))
@@ -129,7 +132,13 @@ func TestNotificationRequestJSON(t *testing.T) {
 			if res.Code != http.StatusAccepted || store.job.ID == "" || store.job.ScheduledAt != nil {
 				t.Fatalf("got %d %q and job %+v, want an immediate job when scheduled_at is omitted", res.Code, res.Body.String(), store.job)
 			}
+			if wakes != 0 {
+				t.Fatalf("unexpected scheduler wakes for invalid and immediate sends: %d", wakes)
+			}
 			res = request(atLimit)
+			if wakes != 1 {
+				t.Fatalf("scheduled send triggered %d wakes, want 1", wakes)
+			}
 			job := store.job
 			if res.Code != http.StatusAccepted || job.UserID != route.userID || job.TopicID != route.topicID ||
 				job.ScheduledAt == nil || !job.ScheduledAt.Equal(future) || job.Payload.Badge != nil ||

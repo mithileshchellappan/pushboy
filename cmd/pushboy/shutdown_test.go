@@ -176,6 +176,10 @@ type blockedShutdownSchedulerStore struct {
 	onFail  func()
 }
 
+func (b *blockedShutdownSchedulerStore) NextScheduledPush(context.Context) (time.Duration, bool, error) {
+	return 0, true, nil
+}
+
 func (b *blockedShutdownSchedulerStore) GetScheduledJobs(_ context.Context) ([]storage.PublishJob, error) {
 	b.onFetch()
 	return b.jobs, nil

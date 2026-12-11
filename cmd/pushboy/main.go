@@ -109,6 +109,7 @@ func main() {
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
 	scheduledJobs := pushScheduler.JobPipeline()
 	httpServer := server.New(store, scheduledJobs, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
+	httpServer.OnPushScheduled = pushScheduler.NotifyScheduledPush
 	if err := httpServer.EnableAdmin(cfg.AdminOrigin); err != nil {
 		_ = store.Close()
 		log.Fatal(err)
