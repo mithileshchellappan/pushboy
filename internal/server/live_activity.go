@@ -44,6 +44,7 @@ type privateLADispatchResponse struct {
 	TotalCount   int                      `json:"totalCount"`
 	SuccessCount int                      `json:"successCount"`
 	FailureCount int                      `json:"failureCount"`
+	FailedCount  int                      `json:"failedCount"`
 	SkippedCount int                      `json:"skippedCount"`
 	UnknownCount int                      `json:"unknownCount"`
 	CreatedAt    time.Time                `json:"createdAt"`
@@ -261,6 +262,7 @@ func privateLADispatchView(dispatch *storage.LiveActivityDispatch) privateLADisp
 	return privateLADispatchResponse{
 		ID: dispatch.ID, Action: dispatch.Action, Status: dispatch.Status,
 		TotalCount: dispatch.TotalCount, SuccessCount: dispatch.SuccessCount, FailureCount: dispatch.FailureCount,
+		FailedCount:  dispatch.FailureCount - dispatch.SkippedCount - dispatch.UnknownCount,
 		SkippedCount: dispatch.SkippedCount, UnknownCount: dispatch.UnknownCount,
 		CreatedAt: dispatch.CreatedAt, CompletedAt: dispatch.CompletedAt,
 	}
