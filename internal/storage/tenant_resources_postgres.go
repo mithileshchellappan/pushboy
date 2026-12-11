@@ -452,12 +452,29 @@ func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID
 	return topics, rows.Err()
 }
 
+type TopicActivityConflict struct {
+	ActivityID    string `json:"activityId"`
+	EndDispatchID string `json:"endDispatchId,omitempty"`
+}
+
+func (*TopicActivityConflict) Error() string { return "topic has an active private Live Activity" }
+func (*TopicActivityConflict) Unwrap() error { return Errors.Conflict }
+
 func (s *PostgresStore) DeleteTenantTopic(ctx context.Context, tenantID uuid.UUID, id string) error {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM topics WHERE tenant_id = $1 AND id = $2`, tenantID, id)
 	if err != nil {
 		var pqErr *pq.Error
-		if errors.As(err, &pqErr) && (pqErr.Code == "23001" || pqErr.Code == "23503") {
-			return Errors.Conflict
+		if errors.As(err, &pqErr) {
+			switch pqErr.Code {
+			case "PB001":
+				var blocker TopicActivityConflict
+				if err := json.Unmarshal([]byte(pqErr.Detail), &blocker); err != nil {
+					return fmt.Errorf("read blocking Live Activity: %w", err)
+				}
+				return &blocker
+			case "23001", "23503":
+				return Errors.Conflict
+			}
 		}
 		return fmt.Errorf("delete tenant topic: %w", err)
 	}
