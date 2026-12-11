@@ -301,7 +301,7 @@ func TestPostgresMappedLegacyLiveActivityClaim(t *testing.T) {
 	if err := migration.Migrate(35); err != nil {
 		t.Fatalf("roll back without mapped registrations: %v", err)
 	}
-	if err := migration.Migrate(37); err != nil {
+	if err := migration.Up(); err != nil {
 		t.Fatalf("reapply legacy registration ID migration: %v", err)
 	}
 	store := &PostgresStore{db: db}
@@ -453,7 +453,7 @@ func TestPostgresMappedLegacyLiveActivityClaim(t *testing.T) {
 	}
 	var migrationErr database.Error
 	var pgErr *pq.Error
-	if err := migration.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
+	if err := migration.Migrate(36); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
 		t.Fatalf("populated rollback must preserve the mapped LA public ID: %v", err)
 	}
 }
