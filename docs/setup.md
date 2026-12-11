@@ -380,6 +380,9 @@ Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID
 
 Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
 
+Use up to 64 UTF-8 bytes for `collapse_id`. Pushboy checks each final APNs device payload, including the `aps` dictionary, against Apple's 4,096-byte limit. An oversized payload produces a failed receipt with `payload_too_large` before transmission. A token paired with the wrong APNs topic or FCM sender produces `registration_mismatch`. Re-register the device with the matching provider route. A `third_party_auth_failed` receipt refers to the APNs or web-push credentials configured in Firebase. Other devices can continue using that Firebase route.
+
+
 Reconfirming an active endpoint with the same provider route and token keeps its pending deliveries eligible. Pushboy skips recipients after an ownership change, token or route rotation, or registration invalidation, even if the invalidated endpoint is reactivated before delivery. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt.
 
 ## Topic membership
@@ -629,7 +632,7 @@ Account changes stop delivery to the activity under the previous ownership versi
 
 ## APNs broadcast channels
 
-Use APNs broadcast channels for public event data. One broadcast request targets all subscribers to the channel.
+Use APNs broadcast channels for public event data. One broadcast request targets all subscribers to the channel. Pushboy creates channels with Apple's No Message Stored policy. Omit `ttl` and `expiration` from broadcasts. Nonzero values return HTTP 400. Broadcast update and end return HTTP 413 if the HTTP request exceeds 16 KiB or the encoded APNs broadcast payload exceeds 5,120 bytes. Apps must also keep the combined static and dynamic ActivityKit data within 4 KB. [APNs broadcast limits](https://developer.apple.com/documentation/usernotifications/sending-broadcast-push-notification-requests-to-apns) · [ActivityKit data limits](https://developer.apple.com/documentation/activitykit/displaying-live-data-with-live-activities)
 
 On `/v1/live-activity/channels/{activityID}`, the tenant key needs `providers:manage` for `PUT` and `DELETE`, `read` for `GET`, and `send` for `POST /update` and `POST /end`. Broadcast requests require a JSON object `payload` (`content-state`) and optional `options`, validate the active channel and APNs route in PostgreSQL before sending, and publish to Apple's broadcast hosts (`https://api-broadcast.push.apple.com` for production and `https://api-broadcast.sandbox.push.apple.com` for sandbox; channel management uses `api-manage-broadcast.*`). Repeating `PUT` for the same mapping returns its state without sending another create request to APNs. A new active mapping returns 201, an existing active mapping returns 200, and an unfinished or uncertain creation returns 202. Only an active mapping exposes `channelId`.
 

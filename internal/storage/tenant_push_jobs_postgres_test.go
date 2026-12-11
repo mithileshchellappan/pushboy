@@ -552,6 +552,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	}
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
 	invalid.AdmittedRegistrationVersion = refreshed.RegistrationVersion
+	invalid.StatusReason = model.TenantPushReasonRegistrationMismatch
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
 		t.Fatal(err)
 	}
@@ -565,6 +566,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("new provider route not used: %+v, %v", attempt, err)
 	}
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
+	invalid.StatusReason = model.TenantPushReasonInvalidRegistration
 	staleSince := refreshed.ConfirmedAt.Add(-time.Millisecond)
 	invalid.TokenInvalidSince = &staleSince
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {

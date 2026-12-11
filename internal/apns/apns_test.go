@@ -725,3 +725,77 @@ func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
 		}
 	})
 }
+
+func TestAPNsSerializedLimitsAndProviderDiagnostics(t *testing.T) {
+	client := NewClient(nil, "key", "team", "test.bundle", false, "https://test.invalid", 1, 1, 1)
+	client.cachedJWT = "synthetic"
+	client.jwtExpiry = time.Now().Add(time.Hour)
+	var status, calls int
+	var body string
+	var sent int
+	client.httpClients[0].Transport = apnsTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		calls++
+		sent = int(req.ContentLength)
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	admit := func(context.Context) error { return nil }
+	payload := &model.NotificationPayload{Title: "x", CollapseID: strings.Repeat("é", 32)}
+	status = http.StatusOK
+	send := func() error { return client.SendWithAdmission(t.Context(), "token", payload, admit) }
+	if err := send(); err != nil {
+		t.Fatal(err)
+	}
+	payload.Title += strings.Repeat("x", 4096-sent)
+	if err := send(); err != nil || sent != 4096 {
+		t.Fatalf("at limit: bytes=%d error=%v", sent, err)
+	}
+	payload.Title += "x"
+	if err := send(); !errors.Is(err, model.ErrProviderPayloadTooLarge) || calls != 2 {
+		t.Fatalf("oversized: calls=%d error=%v", calls, err)
+	}
+	payload.Title = "ok"
+	payload.CollapseID += "x"
+	if err := send(); !errors.Is(err, model.ErrProviderBadCollapseID) || calls != 2 {
+		t.Fatalf("oversized collapse ID: calls=%d error=%v", calls, err)
+	}
+	payload.CollapseID = ""
+	for _, tc := range []struct {
+		status int
+		reason string
+		want   error
+	}{
+		{400, "BadCollapseId", model.ErrProviderBadCollapseID},
+		{400, "DeviceTokenNotForTopic", model.ErrProviderRegistrationMismatch},
+		{413, "PayloadTooLarge", model.ErrProviderPayloadTooLarge},
+	} {
+		status = tc.status
+		body = fmt.Sprintf(`{"reason":%q}`, tc.reason)
+		if err := send(); !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v", tc.reason, err)
+		}
+	}
+	status = http.StatusTooManyRequests
+	body = `{"reason":"TooManyProviderTokenUpdates"}`
+	beforeCalls, before := calls, time.Now()
+	var retry *model.ProviderRetryAfter
+	if err := send(); !errors.As(err, &retry) || retry.Time.Before(before.Add(20*time.Minute)) || calls != beforeCalls+1 || client.cachedJWT != "synthetic" {
+		t.Fatalf("token throttle: calls=%d, error=%v", calls-beforeCalls, err)
+	}
+	status = http.StatusGone
+	for _, tc := range []struct {
+		offset time.Duration
+		valid  bool
+	}{{-time.Minute, true}, {100 * time.Millisecond, true}, {time.Hour, false}} {
+		before := time.Now()
+		ts := before.Add(tc.offset).UnixMilli()
+		body = fmt.Sprintf(`{"reason":"Unregistered","timestamp":%d}`, ts)
+		err := send()
+		var invalid *model.TokenInvalidSince
+		if errors.As(err, &invalid) != tc.valid {
+			t.Fatalf("410 offset %s: %v", tc.offset, err)
+		}
+		if invalid != nil && ((tc.offset < 0 && invalid.Time.UnixMilli() != ts) || (tc.offset > 0 && invalid.Time.After(time.Now().Add(-maxInvalidationClockSkew)))) {
+			t.Fatalf("unsafe cutoff %v for offset %s", invalid.Time, tc.offset)
+		}
+	}
+}
