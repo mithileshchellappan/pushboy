@@ -271,8 +271,8 @@ func TestFanoutTenantPushRetriesCurrentPageAndFinalization(t *testing.T) {
 	defer cancel()
 	store := &fakeTenantPushFanoutStore{}
 	var emitted []string
-	err := FanoutTenantPush(ctx, store, 2, model.JobItem{ID: uuid.NewString()}, func(_ context.Context, task model.SendTask) error {
-		emitted = append(emitted, task.Target.ReceiptID)
+	err := NewPushFanout(store, 1, 2).Run(ctx, model.JobItem{ID: uuid.NewString()}, func(_ context.Context, _ *model.JobItem, ids []string) error {
+		emitted = append(emitted, ids...)
 		return nil
 	})
 	if err != nil {
@@ -319,7 +319,7 @@ func (s *fakeTenantPushFanoutStore) FinalizeTenantJobDispatch(context.Context, u
 func TestFanoutTenantPushPropagatesPublicationAcknowledgementFailure(t *testing.T) {
 	failure := errors.New("publication write failed")
 	store := &fakeTenantPushFanoutStore{publicationError: failure}
-	err := FanoutTenantPush(t.Context(), store, 2, model.JobItem{ID: uuid.NewString()}, func(context.Context, model.SendTask) error {
+	err := NewPushFanout(store, 1, 2).Run(t.Context(), model.JobItem{ID: uuid.NewString()}, func(context.Context, *model.JobItem, []string) error {
 		t.Fatal("sent a task without acknowledging publication")
 		return nil
 	})

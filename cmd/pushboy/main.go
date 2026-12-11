@@ -102,7 +102,7 @@ func main() {
 	tenantRoutes := dispatch.NewTenantChannelRouter(tenantProviders, cfg)
 
 	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, store.RecordTenantPushFanoutFailure)
-	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](cfg.TaskQueueSize)
+	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](min(cfg.TaskQueueSize, cfg.SenderCount))
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
 	pushScheduler := scheduler.New(store, jobPipeline, 10)
@@ -118,41 +118,20 @@ func main() {
 	var masterWg sync.WaitGroup
 	var senderWg sync.WaitGroup
 
-	for range cfg.WorkerCount {
-		masterWg.Add(1)
-		master := workers.NewMaster[model.JobItem, model.SendTask](jobPipeline, taskPipeline, func(ctx context.Context,
-			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-			return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, func(ctx context.Context, task model.SendTask) error {
-				pushScheduler.TaskQueued(job.ID)
-				if err := emit(ctx, task); err != nil {
-					pushScheduler.TaskComplete(job.ID)
-					return err
-				}
-				return nil
-			})
-		})
-		master.SetOnStart(func(job model.JobItem) {
-			pushScheduler.FanoutStarted(job.ID)
-		})
-		master.SetOnSettled(func(job model.JobItem) {
-			pushScheduler.FanoutComplete(job.ID)
-		})
-		go func(m workers.MasterWorker[model.JobItem, model.SendTask]) {
-			defer masterWg.Done()
-			m.Start(workerCtx)
-		}(master)
-	}
+	pages := workers.NewPushFanout(store, cfg.WorkerCount, cfg.BatchSize)
+	dispatcher := workers.NewPushDispatcher(pages, pushScheduler, cfg.SenderCount)
+	masterWg.Add(1)
+	go func() {
+		defer masterWg.Done()
+		dispatcher.Start(workerCtx, jobPipeline, taskPipeline, cfg.JobQueueSize)
+	}()
 
 	for range cfg.SenderCount {
 		senderWg.Add(1)
 		sender := workers.NewSender(taskPipeline, func(ctx context.Context, task model.SendTask) error {
 			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, dlqPipeline)
 		})
-		sender.SetOnSettled(func(task model.SendTask) {
-			if task.Job != nil {
-				pushScheduler.TaskComplete(task.Job.ID)
-			}
-		})
+		sender.SetOnSettled(dispatcher.TaskComplete)
 		go func(m workers.SenderWorker[model.SendTask]) {
 			defer senderWg.Done()
 			m.Start(workerCtx)
