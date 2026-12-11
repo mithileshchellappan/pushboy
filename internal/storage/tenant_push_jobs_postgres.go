@@ -96,8 +96,8 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 			UNION ALL
 			SELECT m.user_uid, m.normal_membership_id
 			FROM user_topic_subscriptions m
-			JOIN users u ON u.tenant_id = m.tenant_id AND u.uid = m.user_uid AND u.deleted_at IS NULL
 			WHERE $2 IS NULL AND m.tenant_id = $1 AND m.topic_id = $3 AND m.normal_subscribed_at IS NOT NULL
+				AND (SELECT u.deleted_at IS NULL FROM users u WHERE u.tenant_id = m.tenant_id AND u.uid = m.user_uid)
 		), recipients AS (
 			INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
 				ownership_version, registration_id, registration_version, provider_config_id, credential_version,
@@ -108,14 +108,20 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 				d.tenant_id, d.id, d.ownership_version, t.registration_id, t.registration_version, p.id, p.credential_version,
 				CASE WHEN u.normal_membership_id IS NOT NULL THEN u.uid END, u.normal_membership_id
 			FROM target_users u
-			JOIN tenant_devices d ON d.tenant_id = $1 AND d.user_uid = u.uid
-				AND d.retired_at IS NULL
-			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
+			CROSS JOIN LATERAL (
+				SELECT tenant_id, id, ownership_version FROM tenant_devices
+				WHERE tenant_id = $1 AND user_uid = u.uid AND retired_at IS NULL
+				OFFSET 0 -- Keep the per-user device lookup even before PostgreSQL has collected statistics.
+			) d
+			CROSS JOIN LATERAL (
+				SELECT id, tenant_id, registration_id, registration_version, provider_config_id, platform FROM tokens
+				WHERE tenant_id = d.tenant_id AND device_id = d.id AND superseded_at IS NULL AND NOT is_deleted
+				LIMIT 1
+			) t
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 			CROSS JOIN LATERAL (
 				SELECT CASE WHEN NOT p.enabled THEN $5::text WHEN p.authorization_failed THEN $6::text END AS skip_reason
 			) route
-			WHERE t.superseded_at IS NULL AND NOT t.is_deleted
 			RETURNING status
 		), counts AS (
 			SELECT count(*) AS total, count(*) FILTER (WHERE status = 'SKIPPED') AS skipped FROM recipients
