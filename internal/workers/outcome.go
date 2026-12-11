@@ -60,89 +60,67 @@ type pendingOutcome[O any] struct {
 }
 
 func (o *OutcomeWorker[O]) Start(ctx context.Context) {
-	deliveryCh := make(chan pipeline.Delivery[O])
+	batch := make([]pendingOutcome[O], 0, o.queueSize)
+	var retryQueue [][]pendingOutcome[O]
 
-	go func() {
-		defer close(deliveryCh)
-		for {
-			d, err := o.dlqPipeline.Receive(ctx)
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		retries := o.processChunkQueue(ctx, [][]pendingOutcome[O]{batch})
+		if len(retries) == 0 {
+			clear(batch)
+			batch = batch[:0]
+			return
+		}
+		retryQueue = trimRetryQueue(ctx, append(retryQueue, retries...), o.queueSize)
+		batch = make([]pendingOutcome[O], 0, o.queueSize)
+	}
+
+	for ctx.Err() == nil {
+		window, cancel := context.WithTimeout(ctx, time.Duration(o.queueFlushTime)*time.Second)
+		closed := false
+		for window.Err() == nil {
+			delivery, err := o.dlqPipeline.Receive(window)
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, pipeline.ErrClosed) {
-					return
+				if window.Err() != nil {
+					break
+				}
+				if errors.Is(err, pipeline.ErrClosed) || errors.Is(err, context.Canceled) {
+					closed = true
+					break
 				}
 				log.Printf("Outcome receive error: %v", err)
 				continue
 			}
-			select {
-			case deliveryCh <- d:
-			case <-ctx.Done():
-				return
+			batch = append(batch, pendingOutcome[O]{delivery: delivery})
+			if len(batch) >= o.queueSize {
+				flushBatch()
 			}
 		}
-	}()
-
-	outcomeBatch := make([]pendingOutcome[O], 0, o.queueSize)
-	var retryQueue [][]pendingOutcome[O]
-	ticker := time.NewTicker(time.Duration(o.queueFlushTime) * time.Second)
-	defer ticker.Stop()
-
-	flushContext := func() (context.Context, context.CancelFunc) {
-		if ctx.Err() != nil {
-			return context.WithTimeout(context.Background(), 5*time.Second)
+		cancel()
+		if closed || ctx.Err() != nil {
+			break
 		}
-		return ctx, func() {}
+		retryQueue = o.processChunkQueue(ctx, retryQueue)
+		flushBatch()
 	}
 
-	enqueueRetry := func(chunks [][]pendingOutcome[O]) {
-		if len(chunks) == 0 {
-			return
-		}
-		retryQueue = trimRetryQueue(ctx, append(retryQueue, chunks...), o.queueSize)
-	}
-
-	flushFresh := func() {
-		if len(outcomeBatch) == 0 {
-			return
-		}
-		flushCtx, cancel := flushContext()
+	drainCtx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		drainCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-
-		batch := append([]pendingOutcome[O](nil), outcomeBatch...)
-		clear(outcomeBatch)
-		outcomeBatch = outcomeBatch[:0]
-		enqueueRetry(o.processChunkQueue(flushCtx, [][]pendingOutcome[O]{batch}))
 	}
-
-	flushRetry := func() {
-		if len(retryQueue) == 0 {
-			return
-		}
-		flushCtx, cancel := flushContext()
-		defer cancel()
-
-		retryQueue = trimRetryQueue(ctx, o.processChunkQueue(flushCtx, retryQueue), o.queueSize)
+	pending := retryQueue
+	if len(batch) > 0 {
+		pending = append(pending, batch)
 	}
-
-	for {
-		select {
-		case delivery, ok := <-deliveryCh:
-			if !ok {
-				flushRetry()
-				flushFresh()
-				return
-			}
-			outcomeBatch = append(outcomeBatch, pendingOutcome[O]{delivery: delivery})
-			if len(outcomeBatch) >= o.queueSize {
-				flushFresh()
-			}
-		case <-ticker.C:
-			flushRetry()
-			flushFresh()
-		case <-ctx.Done():
-			flushRetry()
-			flushFresh()
-			return
-		}
+	for len(pending) > 0 && drainCtx.Err() == nil {
+		pending = o.processChunkQueue(drainCtx, pending)
+	}
+	for _, chunk := range pending {
+		log.Printf("Outcome drain timed out with %d unsettled deliveries", len(chunk))
 	}
 }
 
@@ -205,8 +183,11 @@ func nackPendingOutcome[O any](ctx context.Context, item pendingOutcome[O]) {
 	}
 	nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
 	defer cancel()
-	if _, err := item.delivery.Nack(nackCtx, nil); err != nil && !errors.Is(err, pipeline.ErrClosed) {
+	requeued, err := item.delivery.Nack(nackCtx, nil)
+	if err != nil {
 		log.Printf("Outcome nack error (delivery=%s): %v", item.delivery.ID(), err)
+	} else if !requeued {
+		log.Printf("Outcome delivery exhausted retries (delivery=%s attempt=%d)", item.delivery.ID(), item.delivery.Attempt())
 	}
 }
 

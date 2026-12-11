@@ -57,6 +57,33 @@ func TestPushOutcomeWorkerClampsInvalidSettings(t *testing.T) {
 	}
 }
 
+func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
+	ctx := t.Context()
+	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+	if err := pipe.Submit(ctx, sendOutcome("final")); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	store := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
+		attempts++
+		if len(receipts) != 1 || receipts[0].JobID != "final" {
+			t.Fatalf("unexpected final receipts: %v", receipts)
+		}
+		if attempts == 1 {
+			return errors.New("temporary write failure")
+		}
+		return nil
+	})
+	worker := NewPushOutcomeWorker(store, pipe, 10, 60)
+	worker.Start(ctx)
+	if attempts != 2 {
+		t.Fatalf("final batch attempted %d times, want 2", attempts)
+	}
+}
+
 func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testing.T) {
 	var mu sync.Mutex
 	applied := make([]string, 0)

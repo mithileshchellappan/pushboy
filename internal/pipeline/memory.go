@@ -124,8 +124,8 @@ func (p *MemoryPipeline[T]) popRequeue() (memoryMessage[T], bool) {
 
 func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 	for {
-		if ctx.Err() != nil {
-			return nil, ErrClosed
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if msg, ok := p.popRequeue(); ok {
 			return &memoryDelivery[T]{pipeline: p, msg: msg}, nil
@@ -133,7 +133,7 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 
 		select {
 		case <-ctx.Done():
-			return nil, ErrClosed
+			return nil, ctx.Err()
 		case <-p.requeueNotify:
 			continue
 		case <-p.done:
