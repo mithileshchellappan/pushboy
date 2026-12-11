@@ -117,21 +117,16 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	case errors.Is(err, model.ErrProviderOutcomeUnknown):
 		receipt.Status = model.DeliveryStatusUnknown
 		receipt.StatusReason = model.TenantPushReasonDeliveryUnknown
-	case errors.Is(err, model.ErrProviderInvalidToken):
-		receipt.StatusReason = model.TenantPushReasonInvalidRegistration
-		receipt.InvalidateRegistration = true
-		receipt.AdmittedRegistrationVersion = admittedRegistrationVersion
-		var dated *model.TokenInvalidSince
-		if errors.As(err, &dated) {
-			receipt.TokenInvalidSince = &dated.Time
-		}
 	case errors.Is(err, model.ErrProviderRouteUnavailable), errors.Is(err, model.ErrProviderAuthorization),
 		errors.Is(err, model.ErrProviderAdmissionCheck), errors.Is(err, model.ErrProviderUnavailable),
 		errors.Is(err, model.ErrProviderTransientRefusal),
 		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		receipt.StatusReason = model.TenantPushReasonProviderUnavailable
 	default:
-		receipt.StatusReason = model.TenantPushReasonProviderRejected
+		receipt.SetProviderRejection(err)
+		if receipt.InvalidateRegistration {
+			receipt.AdmittedRegistrationVersion = admittedRegistrationVersion
+		}
 	}
 	submitCtx, cancelSubmit := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	err = outcomes.Submit(submitCtx, model.SendOutcome{Task: task, Receipt: receipt})

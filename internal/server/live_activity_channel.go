@@ -104,10 +104,15 @@ func (s *Server) handleBroadcastLAChannel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var payload, options json.RawMessage
-	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+	if err := readTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
 		"payload": &payload,
 		"options": &options,
-	}) {
+	}); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Broadcast request exceeds 16 KiB", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Invalid channel request", http.StatusBadRequest)
 		return
 	}
@@ -131,6 +136,8 @@ func (s *Server) handleBroadcastLAChannel(w http.ResponseWriter, r *http.Request
 
 func writeLAChannelError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, model.ErrProviderPayloadTooLarge):
+		http.Error(w, "APNs broadcast payload exceeds 5120 bytes", http.StatusRequestEntityTooLarge)
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		http.Error(w, "Invalid channel request", http.StatusBadRequest)
 	case errors.Is(err, storage.Errors.NotFound):

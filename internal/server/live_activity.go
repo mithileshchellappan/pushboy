@@ -239,7 +239,7 @@ func validPrivateLAOptions(raw json.RawMessage) bool {
 		return false
 	}
 	options, err := model.ParseLiveActivityOptions(raw)
-	if err != nil || options.TTL < 0 || len(options.CollapseID) > 64 ||
+	if err != nil || options.TTL < 0 || len(options.CollapseID) > model.MaxCollapseIDBytes ||
 		(len(options.Attributes) != 0 && !privateLAObject(options.Attributes)) {
 		return false
 	}
