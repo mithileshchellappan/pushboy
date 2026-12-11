@@ -104,10 +104,15 @@ func (s *Server) handleBroadcastLAChannel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var payload, options json.RawMessage
-	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+	if err := readTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
 		"payload": &payload,
 		"options": &options,
-	}) {
+	}); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Broadcast request exceeds 16 KiB", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Invalid channel request", http.StatusBadRequest)
 		return
 	}
