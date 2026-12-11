@@ -222,6 +222,9 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		`{"payload":{"lap":2},"options":{"expiration":"not-a-time"}}`,
 		`{"payload":{"lap":2},"options":{"expiration":""}}`,
 		`{"payload":{"lap":2},"options":{"expiration":" \t"}}`,
+		`{"payload":{"lap":2},"options":{"ttl":60}}`,
+		`{"payload":{"lap":2},"options":{"expiration":"2030-01-01T00:00:00Z"}}`,
+		`{"payload":{"lap":2},"options":{"expiration":0.5}}`,
 		`{"payload":{"lap":2},"options":{"ttl":-1}}`,
 		`{"payload":{"lap":2},"options":{"expiration":1700000000,"ttl":-1}}`,
 	} {
@@ -229,11 +232,12 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		request(http.MethodPost, path+"/end", a.key, invalid, http.StatusBadRequest)
 	}
 
-	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"expiration":null,"ttl":60,"timestamp":"","staleDate":" ","dismissalDate":"\t"}}`, http.StatusOK)
+	request(http.MethodPost, path+"/update", a.key, fmt.Sprintf(`{"payload":{"text":%q}}`, strings.Repeat("x", 4095)), http.StatusRequestEntityTooLarge)
+	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"expiration":null,"ttl":0,"timestamp":"","staleDate":" ","dismissalDate":"\t"}}`, http.StatusOK)
 	if !strings.Contains(updateResp, `"channelId":"channel-a"`) || !strings.Contains(updateResp, `"action":"update"`) || !strings.Contains(updateResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast update response: %s", updateResp)
 	}
-	endResp := request(http.MethodPost, path+"/end", a.key, `{"payload":{"lap":5},"options":{"expiration":"2030-01-01T00:00:00Z","ttl":0}}`, http.StatusOK)
+	endResp := request(http.MethodPost, path+"/end", a.key, `{"payload":{"lap":5},"options":{"expiration":"0","ttl":null}}`, http.StatusOK)
 	if !strings.Contains(endResp, `"channelId":"channel-a"`) || !strings.Contains(endResp, `"action":"end"`) || !strings.Contains(endResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast end response: %s", endResp)
 	}

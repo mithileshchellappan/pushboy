@@ -552,6 +552,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	}
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
 	invalid.AdmittedRegistrationVersion = refreshed.RegistrationVersion
+	invalid.StatusReason = model.TenantPushReasonRegistrationMismatch
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
 		t.Fatal(err)
 	}
@@ -565,6 +566,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("new provider route not used: %+v, %v", attempt, err)
 	}
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
+	invalid.StatusReason = model.TenantPushReasonInvalidRegistration
 	staleSince := refreshed.ConfirmedAt.Add(-time.Millisecond)
 	invalid.TokenInvalidSince = &staleSince
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
@@ -1055,4 +1057,79 @@ func TestPostgresTenantPushRecoveryMigrationDownUp(t *testing.T) {
 		t.Fatalf("reapply migration 39: %v", err)
 	}
 	requireClaimedAt(true)
+}
+
+func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	owner, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "audit", ExternalID: "batch-owner"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "batch-project")
+	statuses := []model.DeliveryStatus{
+		model.DeliveryStatusSuccess, model.DeliveryStatusFailed, model.DeliveryStatusSkipped, model.DeliveryStatusUnknown, model.DeliveryStatusFailed,
+	}
+	for range statuses {
+		device := enrollPushRegistrationTestDevice(t, store, tenant)
+		if _, err := store.IdentifyInstallation(ctx, tenant, device.ID, InstallationOwnershipChange{
+			OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
+		}, InstallationIdentification{UID: &owner.UID}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+			OperationID: uuid.New(), ProviderConfigID: route, Token: device.ID.String(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job, err := store.CreateTenantUserJob(ctx, tenant, owner.UID, &model.NotificationPayload{Title: "batch"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 10)
+	if err != nil || len(ids) != len(statuses) {
+		t.Fatalf("snapshot: %v, %v", ids, err)
+	}
+	var outcomes []model.DeliveryReceipt
+	for i, id := range ids {
+		claim := uuid.New()
+		attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outcome := model.DeliveryReceipt{TenantID: tenant, JobID: job.ID, ID: id, ClaimID: claim, Status: statuses[i], DispatchedAt: time.Now().UTC()}
+		if i == 1 {
+			outcome.InvalidateRegistration = true
+			outcome.StatusReason = model.TenantPushReasonInvalidRegistration
+			outcome.AdmittedRegistrationVersion = attempt.RegistrationVersion
+		}
+		outcomes = append(outcomes, outcome)
+	}
+	wrongClaim := outcomes[1]
+	wrongClaim.ClaimID = uuid.New()
+	lateInvalidation := outcomes[1]
+	lateInvalidation.ID, lateInvalidation.ClaimID = outcomes[0].ID, outcomes[0].ClaimID
+	batch := append([]model.DeliveryReceipt{wrongClaim}, outcomes...)
+	batch = append(batch, lateInvalidation)
+	for range 2 {
+		if err := store.ApplyPushOutcomeBatch(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, err := store.GetTenantJob(ctx, tenant, job.ID)
+	if err != nil || stored.Status != model.NotificationJobStatusCompleted || stored.SuccessCount != 1 || stored.FailureCount != 2 || stored.SkippedCount != 1 || stored.UnknownCount != 1 {
+		t.Fatalf("settled counts: %+v, %v", stored, err)
+	}
+	var transactions, invalid int
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT count(DISTINCT r.xmin::text), count(*) FILTER (WHERE t.is_deleted)
+		FROM delivery_receipts r JOIN tokens t ON t.id = r.token_id AND t.tenant_id = r.tenant_id
+		WHERE r.tenant_id = $1 AND r.job_id = $2`, tenant, job.ID).Scan(&transactions, &invalid); err != nil {
+		t.Fatal(err)
+	}
+	if transactions != 1 || invalid != 1 {
+		t.Fatalf("settled in %d transactions with %d invalidations, want one of each", transactions, invalid)
+	}
 }

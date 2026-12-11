@@ -156,7 +156,7 @@ func (c *Client) buildLAMessage(request *model.LiveActivityRequest, options mode
 		}
 	}
 	collapseID := options.CollapseID
-	if collapseID == "" {
+	if collapseID == "" && len(request.ActivityID) <= model.MaxCollapseIDBytes {
 		collapseID = request.ActivityID
 	}
 	if collapseID != "" {

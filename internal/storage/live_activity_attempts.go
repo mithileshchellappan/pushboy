@@ -157,7 +157,11 @@ func (a PrivateLAAttempt) MatchesAdmission(current PrivateLAAttempt) bool {
 		a.SupportsBroadcastChannels == current.SupportsBroadcastChannels
 }
 
-func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, startOutcome bool) (PrivateLAAttempt, error) {
+type privateLAAttemptReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readPrivateLAAttempt(ctx context.Context, db privateLAAttemptReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, startOutcome bool) (PrivateLAAttempt, error) {
 	var attempt PrivateLAAttempt
 	attempt.ProviderRef.TenantID = tenantID
 	attempt.Job.TenantID = tenantID
@@ -325,8 +329,7 @@ func (s *PostgresStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model
 		}
 	}
 
-	invalidates := receipt.Status == model.DeliveryStatusFailed && receipt.InvalidateRegistration &&
-		receipt.StatusReason == model.TenantPushReasonInvalidRegistration
+	invalidates := receipt.RejectedRegistration()
 	if invalidates || (receipt.Status == model.DeliveryStatusSuccess && action == model.LiveActivityActionStart) {
 		var locked int
 		err = tx.QueryRowContext(ctx, `
@@ -413,7 +416,9 @@ func privateLAOutcomeReason(receipt model.DeliveryReceipt) string {
 	case model.DeliveryStatusFailed:
 		switch receipt.StatusReason {
 		case model.TenantPushReasonProviderUnavailable, model.TenantPushReasonProviderDisabled,
-			model.TenantPushReasonProviderAuthorizationFailed, model.TenantPushReasonInvalidRegistration:
+			model.TenantPushReasonProviderAuthorizationFailed, model.TenantPushReasonInvalidRegistration,
+			model.TenantPushReasonRegistrationMismatch, model.TenantPushReasonThirdPartyAuth,
+			model.TenantPushReasonPayloadTooLarge, model.TenantPushReasonBadCollapseID:
 			return receipt.StatusReason
 		default:
 			return model.TenantPushReasonProviderRejected
