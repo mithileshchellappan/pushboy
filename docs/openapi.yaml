@@ -1212,8 +1212,15 @@ paths:
         "404":
           $ref: "#/components/responses/TextError"
         "409":
-          description: Topic is still referenced by a Live Activity channel.
+          description: A private activity is active or ending, or a broadcast channel still references the topic. Keys with read scope receive a private activity conflict as JSON with the blocking activity ID. Other topic writers receive a generic text conflict. End the blocking activity and wait for its dispatch to settle before retrying. Delete referenced broadcast channels separately.
           content:
+            application/json:
+              schema:
+                type: object
+                required: [activityId]
+                properties:
+                  activityId: {type: string}
+                  endDispatchId: {type: string, format: uuid, description: Already accepted end dispatch to wait for.}
             text/plain:
               schema:
                 type: string
@@ -1413,6 +1420,10 @@ paths:
         transport. A distinct start returns HTTP 409 while an unexpired activity of
         the same type is active for the same tenant and target and has no accepted end.
         An accepted start with no eligible installation returns a FAILED activity and dispatch.
+        The default lifetime is eight hours. APNs-only starts are limited to eight hours
+        from acceptance. Starts with an FCM recipient retain the requested lifetime.
+        A completed start with only definitive failures or skips and no confirmed
+        instance releases the activity slot. An unknown outcome preserves it.
       security:
         - TenantKey: []
       requestBody:
@@ -2393,7 +2404,7 @@ components:
 
     LiveActivityRegistration:
       type: object
-      required: [id, providerConfigId, provider, role, registrationVersion, valid, supportsBroadcastChannels, confirmedAt]
+      required: [id, providerConfigId, provider, role, registrationVersion, valid, supportsBroadcastChannels, supportsUpdateToken, confirmedAt]
       properties:
         id: {$ref: "#/components/schemas/NonzeroUUID"}
         providerConfigId: {$ref: "#/components/schemas/NonzeroUUID"}
@@ -2402,6 +2413,7 @@ components:
         registrationVersion: {type: integer, format: int64, minimum: 1}
         valid: {type: boolean}
         supportsBroadcastChannels: {type: boolean}
+        supportsUpdateToken: {type: boolean, description: Whether APNs private starts request an update token.}
         confirmedAt: {type: string, format: date-time}
         invalidatedAt: {type: string, format: date-time}
 
@@ -2426,6 +2438,9 @@ components:
           type: boolean
           default: false
           description: Set true only for APNs start endpoints that support broadcast channels.
+        supportsUpdateToken:
+          type: boolean
+          description: Controls input-push-token on APNs private starts. Omit to use supportsBroadcastChannels. FCM update registrations must omit this field.
         token:
           type: string
           writeOnly: true
@@ -2433,6 +2448,10 @@ components:
           maxLength: 4096
           description: Up to 4096 UTF-8 bytes after decoding. APNs tokens use an even number of hexadecimal digits.
         disable: {type: boolean, default: false}
+      dependentSchemas:
+        supportsUpdateToken:
+          properties: {role: {const: start}}
+          required: [role]
       allOf:
         - oneOf:
             - properties: {expectedRegistrationVersion: {const: 0}, expectedRegistrationId: false}
@@ -2448,13 +2467,15 @@ components:
                 role: false
                 token: false
                 supportsBroadcastChannels: false
+                supportsUpdateToken: false
 
     LiveActivitySetting:
       type: object
-      required: [activityType, autoStartEnabled, bindingVersion]
+      required: [activityType, autoStartEnabled, autoStartAvailable, bindingVersion]
       properties:
         activityType: {type: string}
-        autoStartEnabled: {type: boolean}
+        autoStartEnabled: {type: boolean, description: The installation's saved preference.}
+        autoStartAvailable: {type: boolean, description: The saved preference currently has a valid start transport on an enabled route and the installation permits notifications.}
         bindingVersion: {type: integer, format: int64, minimum: 0}
         selectedStartRegistrationId: {$ref: "#/components/schemas/NonzeroUUID"}
 
