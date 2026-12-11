@@ -1331,7 +1331,11 @@ paths:
                         DeviceID: {type: string, format: uuid}
                         RegistrationID: {type: string, format: uuid}
                         Status: {type: string, enum: [PENDING, SENDING, SUCCESS, FAILED, SKIPPED, UNKNOWN]}
-                        StatusReason: {type: string}
+                        StatusReason:
+                          type: string
+                          description: |
+                            Provider rejection reasons include invalid_registration, registration_mismatch,
+                            third_party_auth_failed, invalid_collapse_id, payload_too_large, and provider_rejected.
                         DispatchedAt: {type: [string, "null"], format: date-time, description: For a skipped receipt this is when the skip was recorded.}
                   next_cursor: {type: string}
                   has_more: {type: boolean}
@@ -1680,6 +1684,8 @@ paths:
           $ref: "#/components/responses/TextError"
         "409":
           $ref: "#/components/responses/TextError"
+        "413":
+          $ref: "#/components/responses/TextError"
         "500":
           $ref: "#/components/responses/TextError"
         "502":
@@ -1721,6 +1727,8 @@ paths:
         "404":
           $ref: "#/components/responses/TextError"
         "409":
+          $ref: "#/components/responses/TextError"
+        "413":
           $ref: "#/components/responses/TextError"
         "500":
           $ref: "#/components/responses/TextError"
@@ -2095,7 +2103,7 @@ components:
         collapse_id:
           type: string
           maxLength: 64
-          description: FCM end messages always omit the collapse key.
+          description: Up to 64 UTF-8 bytes. FCM end messages omit the collapse key.
         relevanceScore: {type: number}
 
     PrivateLiveActivityBinding:
@@ -2277,6 +2285,10 @@ components:
         - $ref: "#/components/schemas/NotificationPayload"
         - type: object
           properties:
+            collapse_id:
+              type: string
+              maxLength: 64
+              description: Up to 64 UTF-8 bytes on new sends.
             scheduled_at:
               type: string
               minLength: 1
@@ -2587,6 +2599,7 @@ components:
         createdAt: {type: string, format: date-time}
 
     BroadcastLiveActivityChannelRequest:
+      description: Requests over 16 KiB or final APNs broadcast payloads over 5120 bytes return HTTP 413.
       type: object
       additionalProperties: false
       required: [payload]
@@ -2597,19 +2610,13 @@ components:
         options:
           type: object
           description: |
-            Optional Live Activity delivery options include timestamp, priority,
-            staleDate, dismissalDate, alert, and relevanceScore. The API validates
-            expiration and ttl. Broadcasts always send an APNs expiration
-            header of zero.
+            Public channels use the APNs No Message Stored policy. Omit expiration and ttl
+            for immediate delivery. Nonzero values return HTTP 400.
           properties:
             expiration:
-              type: [number, string, "null"]
-              pattern: '\S'
-              description: Unix seconds or an RFC3339 timestamp. Omit or pass null to leave it unset.
+              enum: [0, "0", null]
             ttl:
-              type: [integer, "null"]
-              minimum: 0
-              description: Time to live in seconds.
+              enum: [0, null]
 
     BroadcastLiveActivityChannelResponse:
       type: object
