@@ -1100,10 +1100,14 @@ func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		outcome := model.DeliveryReceipt{TenantID: tenant, JobID: job.ID, ID: id, ClaimID: claim, Status: statuses[i], DispatchedAt: time.Now().UTC()}
-		if i == 1 {
+		if i == 1 || i == 4 {
 			outcome.InvalidateRegistration = true
 			outcome.StatusReason = model.TenantPushReasonInvalidRegistration
 			outcome.AdmittedRegistrationVersion = attempt.RegistrationVersion
+			if i == 4 {
+				beforeRegistration := time.Unix(1, 0).UTC()
+				outcome.TokenInvalidSince = &beforeRegistration
+			}
 		}
 		outcomes = append(outcomes, outcome)
 	}
@@ -1139,14 +1143,15 @@ func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
 	if err != nil || stored.Status != model.NotificationJobStatusCompleted || stored.SuccessCount != 1 || stored.FailureCount != 2 || stored.SkippedCount != 1 || stored.UnknownCount != 1 {
 		t.Fatalf("settled counts: %+v, %v", stored, err)
 	}
-	var transactions, invalid int
+	var transactions int
+	var correctInvalidations bool
 	if err := store.db.QueryRowContext(ctx, `
-		SELECT count(DISTINCT r.xmin::text), count(*) FILTER (WHERE t.is_deleted)
+		SELECT count(DISTINCT r.xmin::text), bool_and(t.is_deleted = (r.id = $3))
 		FROM delivery_receipts r JOIN tokens t ON t.id = r.token_id AND t.tenant_id = r.tenant_id
-		WHERE r.tenant_id = $1 AND r.job_id = $2`, tenant, job.ID).Scan(&transactions, &invalid); err != nil {
+		WHERE r.tenant_id = $1 AND r.job_id = $2`, tenant, job.ID, ids[1]).Scan(&transactions, &correctInvalidations); err != nil {
 		t.Fatal(err)
 	}
-	if transactions != 1 || invalid != 1 {
-		t.Fatalf("settled in %d transactions with %d invalidations, want one of each", transactions, invalid)
+	if transactions != 1 || !correctInvalidations {
+		t.Fatalf("settlement transactions = %d, correct per-registration invalidation = %t", transactions, correctInvalidations)
 	}
 }
