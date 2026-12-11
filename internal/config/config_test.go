@@ -33,8 +33,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.WorkerCount != 10 || cfg.SenderCount != 2000 || cfg.JobQueueSize != 1000 || cfg.BatchSize != 5000 {
 		t.Fatalf("worker defaults = %d/%d/%d/%d", cfg.WorkerCount, cfg.SenderCount, cfg.JobQueueSize, cfg.BatchSize)
 	}
-	if cfg.TaskQueueSize != 10000 || cfg.DLQQueueSize != 50000 {
-		t.Fatalf("queue defaults = %d/%d, want 10000/50000", cfg.TaskQueueSize, cfg.DLQQueueSize)
+	if cfg.TaskQueueSize != 10000 || cfg.OutcomeQueueSize != 50000 {
+		t.Fatalf("queue defaults = %d/%d, want 10000/50000", cfg.TaskQueueSize, cfg.OutcomeQueueSize)
 	}
 	if cfg.OutcomeBatchSize != 1000 || cfg.OutcomeFlushSeconds != 10 {
 		t.Fatalf("outcome defaults = %d/%d, want 1000/10", cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds)
@@ -73,7 +73,8 @@ func TestLoadEnvOverrides(t *testing.T) {
 		"SENDER_COUNT":                      "3",
 		"JOB_QUEUE_SIZE":                    "4",
 		"TASK_QUEUE_SIZE":                   "40",
-		"DLQ_QUEUE_SIZE":                    "41",
+		"OUTCOME_QUEUE_SIZE":                "41",
+		"DLQ_QUEUE_SIZE":                    "17",
 		"BATCH_SIZE":                        "5",
 		"OUTCOME_BATCH_SIZE":                "6",
 		"OUTCOME_FLUSH_SECONDS":             "7",
@@ -105,7 +106,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 		cfg.SenderCount != 3 ||
 		cfg.JobQueueSize != 4 ||
 		cfg.TaskQueueSize != 40 ||
-		cfg.DLQQueueSize != 41 ||
+		cfg.OutcomeQueueSize != 41 ||
 		cfg.BatchSize != 5 ||
 		cfg.OutcomeBatchSize != 6 ||
 		cfg.OutcomeFlushSeconds != 7 ||
@@ -129,6 +130,14 @@ func TestLoadEnvOverrides(t *testing.T) {
 		cfg.LAFCMClientPool != 15 ||
 		cfg.LAFCMMaxConcurrent != 348 {
 		t.Fatalf("Load() did not apply expected env overrides: %+v", cfg)
+	}
+}
+
+func TestLegacyOutcomeQueueSize(t *testing.T) {
+	t.Setenv("OUTCOME_QUEUE_SIZE", "")
+	t.Setenv("DLQ_QUEUE_SIZE", "0")
+	if cfg := Load(); cfg.OutcomeQueueSize != 0 {
+		t.Fatalf("legacy queue size = %d, want 0", cfg.OutcomeQueueSize)
 	}
 }
 
@@ -169,8 +178,8 @@ func TestLoadInvalidEnvFallsBack(t *testing.T) {
 	if cfg.WorkerCount != 10 || cfg.SenderCount != 2000 || cfg.JobQueueSize != 1000 || cfg.BatchSize != 5000 {
 		t.Fatalf("invalid integer envs should fall back, got %d/%d/%d/%d", cfg.WorkerCount, cfg.SenderCount, cfg.JobQueueSize, cfg.BatchSize)
 	}
-	if cfg.TaskQueueSize != 10000 || cfg.DLQQueueSize != 50000 {
-		t.Fatalf("invalid queue envs should fall back, got %d/%d", cfg.TaskQueueSize, cfg.DLQQueueSize)
+	if cfg.TaskQueueSize != 10000 || cfg.OutcomeQueueSize != 50000 {
+		t.Fatalf("invalid queue envs should fall back, got %d/%d", cfg.TaskQueueSize, cfg.OutcomeQueueSize)
 	}
 	if cfg.OutcomeBatchSize != 1000 || cfg.OutcomeFlushSeconds != 10 || cfg.ShutdownTimeoutSecs != 120 {
 		t.Fatalf("invalid timing envs should fall back, got %d/%d/%d", cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds, cfg.ShutdownTimeoutSecs)

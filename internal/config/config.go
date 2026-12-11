@@ -9,12 +9,12 @@ type Config struct {
 	ServerPort  string
 	AdminOrigin string
 
-	WorkerCount   int
-	SenderCount   int
-	JobQueueSize  int
-	TaskQueueSize int
-	DLQQueueSize  int
-	BatchSize     int
+	WorkerCount      int
+	SenderCount      int
+	JobQueueSize     int
+	TaskQueueSize    int
+	OutcomeQueueSize int
+	BatchSize        int
 
 	OutcomeBatchSize    int
 	OutcomeFlushSeconds int
@@ -65,7 +65,7 @@ func Load() *Config {
 		SenderCount:          getPositiveIntEnv("SENDER_COUNT", 2000),
 		JobQueueSize:         getNonNegativeIntEnv("JOB_QUEUE_SIZE", 1000),
 		TaskQueueSize:        getNonNegativeIntEnv("TASK_QUEUE_SIZE", 10000),
-		DLQQueueSize:         getNonNegativeIntEnv("DLQ_QUEUE_SIZE", 50000),
+		OutcomeQueueSize:     getNonNegativeIntEnv("OUTCOME_QUEUE_SIZE", getNonNegativeIntEnv("DLQ_QUEUE_SIZE", 50000)),
 		BatchSize:            getPositiveIntEnv("BATCH_SIZE", 5000),
 		OutcomeBatchSize:     getPositiveIntEnv("OUTCOME_BATCH_SIZE", 1000),
 		OutcomeFlushSeconds:  getPositiveIntEnv("OUTCOME_FLUSH_SECONDS", 10),

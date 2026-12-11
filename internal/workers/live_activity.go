@@ -31,7 +31,7 @@ func FanoutPrivateLA(ctx context.Context, store privateLAFanoutStore, job model.
 			return err
 		}
 		for _, id := range ids {
-			if err := emit(ctx, model.LASendTask{LAJob: &job, Target: model.SendTarget{ReceiptID: id}}); err != nil {
+			if err := emit(ctx, model.LASendTask{LAJob: &job, ReceiptID: id}); err != nil {
 				return err
 			}
 		}
@@ -55,7 +55,7 @@ type privateLARoutes interface {
 
 func DispatchPrivateLA(ctx context.Context, store privateLADispatchStore, routes privateLARoutes, task model.LASendTask, maxRetries int) error {
 	job := task.LAJob
-	id := task.Target.ReceiptID
+	id := task.ReceiptID
 	claimID := uuid.New()
 	claimCtx, cancelClaim := context.WithTimeout(ctx, 30*time.Second)
 	var attempt storage.PrivateLAAttempt

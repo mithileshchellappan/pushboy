@@ -277,7 +277,7 @@ func TestPostgresPrivateLAEndRetryBudgetAndOwnership(t *testing.T) {
 
 func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Migrate(37); err != nil {
+	if err := migration.Up(); err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
@@ -292,6 +292,9 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	start := privateLARequest(tenant, "in-flight", model.LiveActivityActionStart)
 	start.UserUID, start.ActivityType = device.UID, "match"
 	dispatch := privateLADispatch(t, store, start, 1)
+	if err := migration.Migrate(37); err != nil {
+		t.Fatal(err)
+	}
 	claim := uuid.New()
 	var id string
 	if err := db.QueryRowContext(ctx, `
@@ -334,6 +337,9 @@ func TestPostgresPrivateLARetryMigrationPreservesClaims(t *testing.T) {
 	}
 	checkBlocked := func(state string) {
 		t.Helper()
+		if err := migration.Migrate(38); err != nil {
+			t.Fatal(err)
+		}
 		err := migration.Migrate(37)
 		var migrationErr database.Error
 		var postgresErr *pq.Error

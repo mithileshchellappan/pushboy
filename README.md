@@ -27,14 +27,15 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `SERVER_PORT` | `:8080` | HTTP bind address. |
 | `ADMIN_ORIGIN` | empty | Enables the [operator admin API](docs/setup.md#operator-admin-api) at this exact HTTPS origin. |
 | `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by migration, bootstrap, operator, and backfill commands. Set it explicitly for backfill. |
-| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. |
+| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server, migrations, tenant bootstrap and operator commands. |
 | `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
 | `WORKER_COUNT` | `10` | Push workers that fan out jobs into token batches. |
 | `SENDER_COUNT` | `2000` | Push sender workers. |
 | `JOB_QUEUE_SIZE` | `1000` | Buffer for pending push jobs. |
 | `TASK_QUEUE_SIZE` | `10000` | Buffer between push fanout and senders. |
-| `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
+| `OUTCOME_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
+| `DLQ_QUEUE_SIZE` | unset | Compatibility fallback for `OUTCOME_QUEUE_SIZE`. |
 | `BATCH_SIZE` | `5000` | Token batch size read from PostgreSQL. |
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
 | `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
