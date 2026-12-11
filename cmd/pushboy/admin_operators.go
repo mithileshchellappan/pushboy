@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
@@ -27,12 +28,14 @@ func runAdminOperatorCommand(ctx context.Context, store *storage.PostgresStore, 
 		if err != nil {
 			return err
 		}
+		status := "membership already absent"
 		if removed {
-			_, err = fmt.Fprintln(output, "membership revoked")
-		} else {
-			_, err = fmt.Fprintln(output, "membership already absent")
+			status = "membership revoked"
 		}
-		return err
+		if _, err := fmt.Fprintln(output, status); err != nil {
+			log.Printf("%s (could not write status to stdout: %v)", status, err)
+		}
+		return nil
 	}
 	return store.BootstrapAdminOperator(ctx, args[1], tenantID, args[3], handoff)
 }
