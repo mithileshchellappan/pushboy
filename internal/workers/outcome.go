@@ -46,6 +46,7 @@ func normalizeOutcomeSettings(queueSize int, queueFlushTime int) (int, int) {
 const (
 	maxOutcomeFlushAttempts = 3
 	maxOutcomeBisectCalls   = 32
+	maxDrainFailuresPerPass = 4
 )
 
 type pendingOutcome[O any] struct {
@@ -61,7 +62,7 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		if len(batch) == 0 {
 			return
 		}
-		retries := o.processChunkQueue(ctx, [][]pendingOutcome[O]{batch}, true)
+		retries := o.processChunkQueue(ctx, [][]pendingOutcome[O]{batch}, true, maxOutcomeBisectCalls)
 		if len(retries) == 0 {
 			clear(batch)
 			batch = batch[:0]
@@ -96,7 +97,7 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		if closed || ctx.Err() != nil {
 			break
 		}
-		retryQueue = o.processChunkQueue(ctx, retryQueue, true)
+		retryQueue = o.processChunkQueue(ctx, retryQueue, true, maxOutcomeBisectCalls)
 		flushBatch()
 	}
 
@@ -117,15 +118,11 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 }
 
 func (o *OutcomeWorker[O]) drainPending(ctx context.Context, pending [][]pendingOutcome[O]) [][]pendingOutcome[O] {
+	// Retry a failed chunk whole after the first backoff before isolating individual receipts.
+	failureBudget := 1
 	for delay := 100 * time.Millisecond; len(pending) > 0 && ctx.Err() == nil; delay = min(2*delay, time.Second) {
-		var failed [][]pendingOutcome[O]
-		for i, chunk := range pending {
-			if ctx.Err() != nil {
-				return append(failed, pending[i:]...)
-			}
-			failed = append(failed, o.processChunkQueue(ctx, [][]pendingOutcome[O]{chunk}, false)...)
-		}
-		pending = failed
+		pending = o.processChunkQueue(ctx, pending, false, failureBudget)
+		failureBudget = maxDrainFailuresPerPass
 		if len(pending) > 0 {
 			select {
 			case <-ctx.Done():
@@ -137,31 +134,32 @@ func (o *OutcomeWorker[O]) drainPending(ctx context.Context, pending [][]pending
 	return pending
 }
 
-func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pendingOutcome[O], allowNack bool) [][]pendingOutcome[O] {
-	budget := maxOutcomeBisectCalls
+func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pendingOutcome[O], allowNack bool, budget int) [][]pendingOutcome[O] {
 	var remaining [][]pendingOutcome[O]
 	dropped := 0
 
 	for len(queue) > 0 {
+		if ctx.Err() != nil || budget <= 0 {
+			break
+		}
 		chunk := queue[0]
 		queue = queue[1:]
 		if len(chunk) == 0 {
 			continue
 		}
-		if ctx.Err() != nil || budget <= 0 {
-			remaining = append(remaining, chunk)
-			continue
-		}
-		budget--
 		if err := o.processPending(ctx, chunk); err == nil {
 			ackPendingOutcomes(ctx, chunk)
+			if allowNack {
+				budget--
+			}
 			continue
 		} else {
 			log.Printf("Error processing outcome batch (%d items): %v", len(chunk), err)
 		}
-		if ctx.Err() != nil {
+		budget--
+		if ctx.Err() != nil || (!allowNack && budget == 0) {
 			remaining = append(remaining, chunk)
-			return append(remaining, queue...)
+			break
 		}
 		if len(chunk) == 1 {
 			item := chunk[0]
@@ -180,7 +178,11 @@ func (o *OutcomeWorker[O]) processChunkQueue(ctx context.Context, queue [][]pend
 	if dropped > 0 {
 		log.Printf("Nacked %d outcomes after %d failed attempts", dropped, maxOutcomeFlushAttempts)
 	}
-	return remaining
+	if allowNack {
+		return append(remaining, queue...)
+	}
+	// Drain untried chunks before retrying this pass's failures.
+	return append(queue, remaining...)
 }
 
 func ackPendingOutcomes[O any](ctx context.Context, chunk []pendingOutcome[O]) {

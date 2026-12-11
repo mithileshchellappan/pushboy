@@ -168,7 +168,7 @@ func TestOutcomeWorkerAcksSucceededAndNacksPoisonItems(t *testing.T) {
 	}}
 
 	for range maxOutcomeFlushAttempts + 1 {
-		queue = worker.processChunkQueue(context.Background(), queue, true)
+		queue = worker.processChunkQueue(context.Background(), queue, true, maxOutcomeBisectCalls)
 	}
 	if len(queue) != 0 {
 		t.Fatalf("remaining queue = %d, want 0", len(queue))

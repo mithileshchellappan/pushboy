@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -92,6 +93,52 @@ func TestPushOutcomeWorkerRetriesFinalBatchOnClose(t *testing.T) {
 	}
 }
 
+func TestPushOutcomeWorkerBoundsDrainWritesDuringOutage(t *testing.T) {
+	t.Parallel()
+	const count = 500
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pipe := pipeline.NewMemoryPipeline[model.DeliveryReceipt](count)
+	for i := range count {
+		if err := pipe.Submit(ctx, sendOutcome(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pipe.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var availableAt time.Time
+	var failedSizes []int
+	applied := make(map[string]int, count)
+	writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
+		if availableAt.IsZero() {
+			availableAt = time.Now().Add(time.Second)
+		}
+		if time.Now().Before(availableAt) {
+			failedSizes = append(failedSizes, len(receipts))
+			return errors.New("temporary write failure")
+		}
+		for _, receipt := range receipts {
+			applied[receipt.JobID]++
+		}
+		return nil
+	})
+	worker := NewPushOutcomeWorker(writer, pipe, count+1, 60)
+	worker.Start(ctx)
+	if len(failedSizes) > 13 {
+		t.Fatalf("%d failed writes during a one-second outage, want at most 13", len(failedSizes))
+	}
+	if len(failedSizes) >= 2 && (failedSizes[0] != count || failedSizes[1] != count) {
+		t.Fatalf("first two write sizes = %v, want the whole batch for both", failedSizes[:2])
+	}
+	for i := range count {
+		if got := applied[strconv.Itoa(i)]; got != 1 {
+			t.Fatalf("receipt %d applied %d times, want 1", i, got)
+		}
+	}
+}
+
 func TestPushOutcomeWorkerRetriesCanceledFinalWrite(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -149,7 +196,7 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 		{delivery: fakeOutcomeDelivery[model.DeliveryReceipt]{outcome: sendOutcome("ok-3")}},
 	}
 
-	retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch}, true)
+	retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch}, true, maxOutcomeBisectCalls)
 	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].delivery.Get().JobID != "poison" || retry[0][0].attempts != 1 {
 		t.Fatalf("retry after first flush = %+v, want single poison item with attempts=1", retry)
 	}
@@ -162,11 +209,11 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 	}
 
 	// Exhaust remaining retry attempts; item must be dropped after maxOutcomeFlushAttempts.
-	retry = worker.processChunkQueue(context.Background(), retry, true)
+	retry = worker.processChunkQueue(context.Background(), retry, true, maxOutcomeBisectCalls)
 	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].attempts != 2 {
 		t.Fatalf("retry after second flush = %+v, want attempts=2", retry)
 	}
-	retry = worker.processChunkQueue(context.Background(), retry, true)
+	retry = worker.processChunkQueue(context.Background(), retry, true, maxOutcomeBisectCalls)
 	if len(retry) != 0 {
 		t.Fatalf("retry after third flush = %+v, want dropped", retry)
 	}
@@ -260,7 +307,7 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			if len(queue) == 0 {
 				break
 			}
-			queue = worker.processChunkQueue(context.Background(), queue, true)
+			queue = worker.processChunkQueue(context.Background(), queue, true, maxOutcomeBisectCalls)
 		}
 		if len(queue) != 0 {
 			t.Fatalf("unresolved queue chunks remaining = %d, want 0", len(queue))
@@ -284,7 +331,7 @@ func TestPushOutcomeWorkerBoundsBisectCallsAndPreservesHealthyHalf(t *testing.T)
 			}
 		}
 
-		retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch}, true)
+		retry := worker.processChunkQueue(context.Background(), [][]pendingOutcome[model.DeliveryReceipt]{batch}, true, maxOutcomeBisectCalls)
 		total := 0
 		for _, chunk := range retry {
 			total += len(chunk)
