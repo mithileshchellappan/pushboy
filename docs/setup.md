@@ -399,7 +399,7 @@ Changing accounts on an installation leaves each account’s subscriptions in pl
 
 Topic publishing uses the normal lane. Pushboy snapshots the active registrations of its members at acceptance. A recipient whose normal subscription ends before delivery is skipped. Topic deletions preserve accepted jobs and receipts. Deleting a topic with an active private Live Activity returns HTTP 409. A key with both `topics:write` and `read` receives one blocking `activityId`. A write-only key receives a generic conflict. Send an explicit end to the blocking activity. If the response includes `endDispatchId`, poll its dispatch instead of sending another end. Retry deletion after settlement. An expired activity does not block deletion. A referenced APNs broadcast channel must be deleted separately. See the [publish and scheduling examples](../README.md#api-examples).
 
-To page through topics or a user's memberships, request `GET /v1/topics?limit=50` or `GET /v1/users/{uid}/topics?limit=50`. The response contains `items`, `has_more`, and `next_cursor`. When `has_more` is true, use `?limit=50&cursor={next_cursor}` on the same tenant and route. Page sizes range from 1 to 200. Omitting both parameters returns the existing full array.
+To page through topics or a user's memberships, request `GET /v1/topics?limit=50` or `GET /v1/users/{uid}/topics?limit=50`. Both endpoints return a JSON array in ascending topic ID order. When more items are available, the response includes a `Link` header such as `<?cursor=abc&limit=50>; rel="next"`. Resolve its target against the request URL and follow it with the same tenant key. The last page has no `Link` header. Page sizes range from 1 to 200. Omitting both pagination parameters returns the full array.
 
 ## Installation API
 

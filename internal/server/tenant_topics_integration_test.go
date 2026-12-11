@@ -97,14 +97,15 @@ func TestTenantTopicCRUD(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO topics (tenant_id, id, name) VALUES ($1, '', 'Imported empty'), ($1, $2, 'Imported long')`, actor.TenantID, oldID); err != nil {
 		t.Fatal(err)
 	}
-	cursor := ""
-	for _, wantID := range []string{"", oldID, "release/%notes"} {
-		var page listResponse[storage.Topic]
-		body := request(http.MethodGet, topics+"?limit=1&cursor="+cursor, readKey, "", http.StatusOK)
-		if err := json.Unmarshal([]byte(body), &page); err != nil || len(page.Items) != 1 || page.Items[0].ID != wantID {
-			t.Fatalf("imported topic page = %s, expected %q: %v", body, wantID, err)
+	path := topics + "?limit=1"
+	for i, wantID := range []string{"", oldID, "release/%notes"} {
+		page, next := readTopicPage[storage.Topic](t, router, path, readKey)
+		if len(page) != 1 || page[0].ID != wantID || (next != nil) != (i < 2) {
+			t.Fatalf("imported topic page = %+v, next = %v, expected %q", page, next, wantID)
 		}
-		cursor = page.NextCursor
+		if next != nil {
+			path = next.RequestURI()
+		}
 	}
 	request(http.MethodDelete, topic, readKey, "", http.StatusForbidden)
 	request(http.MethodDelete, topic, a, "", http.StatusNoContent)

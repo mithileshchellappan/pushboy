@@ -377,22 +377,13 @@ paths:
       responses:
         "200":
           description: Topic memberships. An existing user with no memberships has an empty list.
+          headers:
+            Link: {$ref: "#/components/headers/NextTopicPage"}
           content:
             application/json:
               schema:
-                oneOf:
-                  - type: array
-                    description: All items when neither limit nor cursor is supplied.
-                    items: {$ref: "#/components/schemas/TopicMembership"}
-                  - type: object
-                    description: A page in ascending topic ID order when limit or cursor is supplied.
-                    required: [items, next_cursor, has_more]
-                    properties:
-                      items:
-                        type: array
-                        items: {$ref: "#/components/schemas/TopicMembership"}
-                      next_cursor: {type: string}
-                      has_more: {type: boolean}
+                type: array
+                items: {$ref: "#/components/schemas/TopicMembership"}
         "400": {$ref: "#/components/responses/TextError"}
         "401": {$ref: "#/components/responses/TextError"}
         "403": {$ref: "#/components/responses/TextError"}
@@ -1145,22 +1136,13 @@ paths:
       responses:
         "200":
           description: Topics.
+          headers:
+            Link: {$ref: "#/components/headers/NextTopicPage"}
           content:
             application/json:
               schema:
-                oneOf:
-                  - type: array
-                    description: All items when neither limit nor cursor is supplied.
-                    items: {$ref: "#/components/schemas/Topic"}
-                  - type: object
-                    description: A page in ascending topic ID order when limit or cursor is supplied.
-                    required: [items, next_cursor, has_more]
-                    properties:
-                      items:
-                        type: array
-                        items: {$ref: "#/components/schemas/Topic"}
-                      next_cursor: {type: string}
-                      has_more: {type: boolean}
+                type: array
+                items: {$ref: "#/components/schemas/Topic"}
         "400": {$ref: "#/components/responses/TextError"}
         "401":
           $ref: "#/components/responses/TextError"
@@ -1907,6 +1889,10 @@ paths:
         "500": {$ref: "#/components/responses/TextError"}
 
 components:
+  headers:
+    NextTopicPage:
+      description: An RFC 8288 link with rel="next" for the next page in ascending topic ID order. Omitted on the last page and for unpaged requests. Resolve the relative target against the request URL.
+      schema: {type: string}
   securitySchemes:
     TenantKey:
       type: http
