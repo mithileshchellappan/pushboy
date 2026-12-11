@@ -245,17 +245,23 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		}
 		req.Header.Set("Content-Type", "application/json")
 
+		var bearer *oauth2.Token
+		if c.loadToken != nil {
+			bearer, err = c.accessToken(ctx)
+			if err != nil {
+				return err
+			}
+		}
 		select {
 		case c.sem <- struct{}{}:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		var bearer *oauth2.Token
-		if c.loadToken != nil {
-			bearer, err = c.accessToken(ctx)
-			if err != nil {
+		if bearer != nil {
+			// A concurrent request may have evicted this bearer while we waited for capacity.
+			if bearer != c.oauthToken.Load() || !bearer.Valid() {
 				<-c.sem
-				return err
+				continue
 			}
 			bearer.SetAuthHeader(req)
 		}
@@ -366,8 +372,12 @@ func (t oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
-	ctx, cancel := context.WithTimeout(ctx, oauthTimeout)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cached := c.oauthToken.Load(); cached.Valid() {
+		return cached, nil
+	}
 	select {
 	case c.oauthGate <- struct{}{}:
 		defer func() { <-c.oauthGate }()
@@ -380,6 +390,8 @@ func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
 	if cached := c.oauthToken.Load(); cached.Valid() {
 		return cached, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, oauthTimeout)
+	defer cancel()
 	token, err := c.loadToken(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -457,7 +469,15 @@ func parseFCMError(body []byte, status int) error {
 			if status == http.StatusNotFound {
 				return unregisteredTokenError{}
 			}
-		case "SENDER_ID_MISMATCH", "THIRD_PARTY_AUTH_ERROR":
+		case "SENDER_ID_MISMATCH":
+			if status == http.StatusForbidden {
+				return model.ErrProviderRegistrationMismatch
+			}
+			return model.ErrProviderFailed
+		case "THIRD_PARTY_AUTH_ERROR":
+			if status == http.StatusUnauthorized {
+				return model.ErrProviderThirdPartyAuth
+			}
 			return model.ErrProviderFailed
 		}
 	}

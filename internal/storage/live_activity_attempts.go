@@ -325,8 +325,7 @@ func (s *PostgresStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model
 		}
 	}
 
-	invalidates := receipt.Status == model.DeliveryStatusFailed && receipt.InvalidateRegistration &&
-		receipt.StatusReason == model.TenantPushReasonInvalidRegistration
+	invalidates := receipt.RejectedRegistration()
 	if invalidates || (receipt.Status == model.DeliveryStatusSuccess && action == model.LiveActivityActionStart) {
 		var locked int
 		err = tx.QueryRowContext(ctx, `
@@ -413,7 +412,9 @@ func privateLAOutcomeReason(receipt model.DeliveryReceipt) string {
 	case model.DeliveryStatusFailed:
 		switch receipt.StatusReason {
 		case model.TenantPushReasonProviderUnavailable, model.TenantPushReasonProviderDisabled,
-			model.TenantPushReasonProviderAuthorizationFailed, model.TenantPushReasonInvalidRegistration:
+			model.TenantPushReasonProviderAuthorizationFailed, model.TenantPushReasonInvalidRegistration,
+			model.TenantPushReasonRegistrationMismatch, model.TenantPushReasonThirdPartyAuth,
+			model.TenantPushReasonPayloadTooLarge, model.TenantPushReasonBadCollapseID:
 			return receipt.StatusReason
 		default:
 			return model.TenantPushReasonProviderRejected
