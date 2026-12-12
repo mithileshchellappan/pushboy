@@ -153,7 +153,7 @@ Migration 33 supports tenant topic jobs. Before the first such job is accepted, 
 
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 42. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 43. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 
@@ -264,6 +264,12 @@ The 38 → 37 downgrade refuses to run while a retry is pending or in flight (SQ
 ### Migration 42 upgrade and rollback
 
 Migration 42 scans existing topic memberships once to populate the normal subscriber counts. Membership writes wait during this step. Each topic has up to 16 counter rows so concurrent subscribers can update different rows. The 42 → 41 downgrade drops the counters and triggers. Memberships and delivery history remain intact.
+
+### Migration 43 upgrade and rollback
+
+Topic sends freeze the eligible registrations and their versions when Pushboy accepts the request. The first 512 recipients and any immediate skips have individual receipts. Pushboy saves later pending recipients in durable pages of up to 512 and expands them as dispatch needs them. Status and receipt reads include these pages immediately. Existing jobs, direct sends and Live Activities keep their individual receipts.
+
+Stop writers before downgrading. Migration 43 locks the page table and expands every remaining page into individual receipts before dropping it. Allow time and disk space for the outstanding audience and indexes. The rollback preserves receipt IDs, skip reasons and timestamps. Upgrade again before starting this build.
 
 ## Tenant bootstrap
 
