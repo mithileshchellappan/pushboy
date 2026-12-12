@@ -317,22 +317,25 @@ const tenantPushReadReceipt = `
 
 const selectPushAttempt = "SELECT token, platform, id, credential_version, registration_version FROM eligible"
 
-var (
-	tenantPushClaim = `
+var tenantPushClaimSQL = `
 		WITH locked_job AS MATERIALIZED (
 			SELECT tenant_id, id, status, user_uid, tenant_topic_id FROM publish_jobs
 			WHERE tenant_id = $1 AND id = $2 FOR SHARE
 		), recipient AS (
-			UPDATE delivery_receipts r SET status = 'SENDING', claim_id = $4,
+			UPDATE delivery_receipts r SET status = 'SENDING', claim_id = c.claim_id,
 				claimed_at = COALESCE(r.claimed_at, clock_timestamp())
-			FROM locked_job j
-			WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.id = $3
+			FROM locked_job j, %s AS c(receipt_id, claim_id)
+			WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.id = c.receipt_id
 				AND ((r.status = 'PENDING' AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED'))
-					OR (r.status = 'SENDING' AND r.claim_id = $4))
+					OR (r.status = 'SENDING' AND r.claim_id = c.claim_id))
 			RETURNING ` + tenantPushRecipientColumns + `
 		), ` + tenantPushEligibility("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "") + `
-		SELECT e.token, e.platform, e.id, e.credential_version, e.registration_version
+		SELECT %se.token, e.platform, e.id, e.credential_version, e.registration_version
 		FROM recipient r LEFT JOIN eligible e ON e.receipt_id = r.receipt_id`
+
+var (
+	tenantPushClaim           = fmt.Sprintf(tenantPushClaimSQL, "(VALUES ($3::text, $4::uuid))", "")
+	tenantPushBatchClaim      = fmt.Sprintf(tenantPushClaimSQL, "unnest($3::text[], $4::uuid[])", "r.receipt_id, ")
 	tenantPushAdmissionSelect = fmt.Sprintf(tenantPushReadReceipt, "id = $3 AND claim_id = $4") +
 		tenantPushEligibility("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a") + selectPushAttempt
 	tenantPushBatchInvalidation = fmt.Sprintf(tenantPushReadReceipt, "(id, claim_id) IN (SELECT * FROM unnest($3::text[], $4::uuid[]))") +
@@ -385,14 +388,127 @@ func scanTenantPushAttempt(row *sql.Row, tenantID uuid.UUID) (TenantPushAttempt,
 	return attempt, nil
 }
 
+const pushClaimBatchLimit = 64
+
+type pushClaimKey struct {
+	tenant uuid.UUID
+	job    string
+}
+
+type pushClaimResult struct {
+	claim   uuid.UUID
+	attempt TenantPushAttempt
+	err     error
+}
+
+type pushClaimBatch struct {
+	claims  map[string]*pushClaimResult
+	done    chan struct{}
+	err     error
+	started bool
+}
+
 func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {
 	if claimID == uuid.Nil {
 		return TenantPushAttempt{}, ErrInvalidTenantResource
 	}
-	if err := s.pushSlots.Acquire(ctx, 1); err != nil {
+	if err := ctx.Err(); err != nil {
 		return TenantPushAttempt{}, err
 	}
+	if s.pushSlots.TryAcquire(1) {
+		defer s.pushSlots.Release(1)
+		return s.claimOne(ctx, tenantID, jobID, receiptID, claimID)
+	}
+
+	// Only batch senders already waiting for a query slot. Never preclaim a queued page.
+	key := pushClaimKey{tenantID, jobID}
+	result := &pushClaimResult{claim: claimID}
+	s.claimsMu.Lock()
+	batch := s.waitingClaims[key]
+	leader := batch == nil || len(batch.claims) >= pushClaimBatchLimit || batch.claims[receiptID] != nil
+	if leader {
+		batch = &pushClaimBatch{claims: make(map[string]*pushClaimResult), done: make(chan struct{})}
+		s.waitingClaims[key] = batch
+	}
+	batch.claims[receiptID] = result
+	s.claimsMu.Unlock()
+	if leader {
+		batch.err = s.claimWaiting(ctx, key, batch)
+		close(batch.done)
+	} else {
+		select {
+		case <-batch.done:
+		case <-ctx.Done():
+			s.claimsMu.Lock()
+			if !batch.started {
+				delete(batch.claims, receiptID)
+				s.claimsMu.Unlock()
+				return TenantPushAttempt{}, ctx.Err()
+			}
+			s.claimsMu.Unlock()
+			// Once the statement starts, observe its commit before returning an outcome.
+			<-batch.done
+		}
+	}
+	if batch.err != nil {
+		return TenantPushAttempt{}, batch.err
+	}
+	return result.attempt, result.err
+}
+
+func (s *PostgresStore) claimWaiting(ctx context.Context, key pushClaimKey, batch *pushClaimBatch) error {
+	err := s.pushSlots.Acquire(ctx, 1)
+	s.claimsMu.Lock()
+	if s.waitingClaims[key] == batch {
+		delete(s.waitingClaims, key)
+	}
+	batch.started = true
+	s.claimsMu.Unlock()
+	if err != nil {
+		return err
+	}
 	defer s.pushSlots.Release(1)
+	if len(batch.claims) == 1 {
+		for id, r := range batch.claims {
+			r.attempt, r.err = s.claimOne(ctx, key.tenant, key.job, id, r.claim)
+		}
+		return nil
+	}
+	ids := make([]string, 0, len(batch.claims))
+	claims := make([]uuid.UUID, 0, len(batch.claims))
+	for id, r := range batch.claims {
+		ids = append(ids, id)
+		claims = append(claims, r.claim)
+		r.err = ErrTenantPushRecipientDone
+	}
+	rows, err := s.pushBatchClaim.QueryContext(ctx, key.tenant, key.job, pq.Array(ids), pq.Array(claims))
+	if err != nil {
+		return fmt.Errorf("claim push recipients: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var token, platform sql.NullString
+		var route uuid.NullUUID
+		var version, registration sql.NullInt64
+		if err := rows.Scan(&id, &token, &platform, &route, &version, &registration); err != nil {
+			return err
+		}
+		r := batch.claims[id]
+		r.attempt, r.err = claimedPushAttempt(key.tenant, route, token, platform, version, registration)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("commit push claims: %w", err)
+	}
+	for id, r := range batch.claims {
+		if errors.Is(r.err, ErrTenantPushRecipientDone) {
+			r.attempt, r.err = s.claimOne(ctx, key.tenant, key.job, id, r.claim)
+		}
+	}
+	return nil
+}
+
+func (s *PostgresStore) claimOne(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {
 	// A stale recipient still owns a committed claim so its outcome can be recorded.
 	var token, platform sql.NullString
 	var route uuid.NullUUID
@@ -411,6 +527,10 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("claim tenant push recipient: %w", err)
 	}
+	return claimedPushAttempt(tenantID, route, token, platform, credentialVersion, registrationVersion)
+}
+
+func claimedPushAttempt(tenantID uuid.UUID, route uuid.NullUUID, token, platform sql.NullString, credentialVersion, registrationVersion sql.NullInt64) (TenantPushAttempt, error) {
 	if !route.Valid {
 		return TenantPushAttempt{}, ErrTenantPushRecipientStale
 	}

@@ -1281,19 +1281,16 @@ func TestPostgresTenantPushReservesPoolCapacity(t *testing.T) {
 	}
 }
 
-func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
+func pushBatchTargets(t *testing.T, store *PostgresStore, n int) (*PublishJob, []string) {
+	t.Helper()
 	ctx := t.Context()
-	store := tenantKeyManagementStore(t)
 	tenant := tenantPushJobTestTenant(t, store)
 	owner, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "audit", ExternalID: "batch-owner"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "batch-project")
-	statuses := []model.DeliveryStatus{
-		model.DeliveryStatusSuccess, model.DeliveryStatusFailed, model.DeliveryStatusSkipped, model.DeliveryStatusUnknown, model.DeliveryStatusFailed,
-	}
-	for range statuses {
+	for range n {
 		device := enrollPushRegistrationTestDevice(t, store, tenant)
 		if _, err := store.IdentifyInstallation(ctx, tenant, device.ID, InstallationOwnershipChange{
 			OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion,
@@ -1311,9 +1308,128 @@ func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 10)
-	if err != nil || len(ids) != len(statuses) {
+	if err != nil || len(ids) != n {
 		t.Fatalf("snapshot: %v, %v", ids, err)
 	}
+	return job, ids
+}
+
+func TestPostgresTenantPushClaimsWaitingSenders(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		name := "mixed"
+		if reject {
+			name = "rollback"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			store := newIsolatedPushStore(t)
+			job, ids := pushBatchTargets(t, store, 5)
+			key := pushClaimKey{job.TenantID, job.ID}
+			if _, err := store.db.ExecContext(ctx, `UPDATE delivery_receipts SET ownership_version=ownership_version+1 WHERE id=$1`, ids[1]); err != nil {
+				t.Fatal(err)
+			}
+			taken := uuid.New()
+			if _, err := store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, ids[2], taken); err != nil {
+				t.Fatal(err)
+			}
+			if reject {
+				if _, err := store.db.ExecContext(ctx, `
+                    CREATE FUNCTION reject_group() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'batch commit rejected'; END $$;
+                    CREATE CONSTRAINT TRIGGER reject_group AFTER UPDATE ON delivery_receipts
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_group()`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			slots := int64(max(1, store.db.Stats().MaxOpenConnections/2))
+			if err := store.pushSlots.Acquire(ctx, slots); err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				attempt TenantPushAttempt
+				err     error
+			}
+			var replies []chan result
+			var claims []uuid.UUID
+			canceled, stop := context.WithCancel(ctx)
+			defer stop()
+			for i, id := range ids {
+				claim := uuid.New()
+				claims = append(claims, claim)
+				reply := make(chan result, 1)
+				replies = append(replies, reply)
+				wait := ctx
+				if i == 4 {
+					wait = canceled
+				}
+				go func() {
+					a, err := store.ClaimTenantPushRecipient(wait, job.TenantID, job.ID, id, claim)
+					reply <- result{a, err}
+				}()
+				for {
+					store.claimsMu.Lock()
+					b := store.waitingClaims[key]
+					joined := b != nil && len(b.claims) == i+1
+					store.claimsMu.Unlock()
+					if joined {
+						break
+					}
+					if ctx.Err() != nil {
+						t.Fatalf("sender %d did not join the waiting batch", i)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			stop()
+			if r := <-replies[4]; !errors.Is(r.err, context.Canceled) {
+				t.Fatalf("canceled sender = %+v", r)
+			}
+			store.pushSlots.Release(slots)
+			for i, reply := range replies[:4] {
+				got := <-reply
+				switch {
+				case reject:
+					if got.attempt != (TenantPushAttempt{}) || got.err == nil || !strings.Contains(got.err.Error(), "batch commit rejected") {
+						t.Fatalf("attempt %d after failed commit = %+v", i, got)
+					}
+				case i == 1:
+					if !errors.Is(got.err, ErrTenantPushRecipientStale) {
+						t.Fatalf("stale claim = %+v", got)
+					}
+				case i == 2:
+					if !errors.Is(got.err, ErrTenantPushRecipientDone) {
+						t.Fatalf("competing claim = %+v", got)
+					}
+				default:
+					fresh, err := store.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, ids[i], claims[i])
+					if got.err != nil || err != nil || got.attempt != fresh {
+						t.Fatalf("claim %d = %+v, admission = %+v, %v", i, got, fresh, err)
+					}
+				}
+			}
+			var transactions, pending, owned int
+			if err := store.db.QueryRowContext(ctx, `
+                SELECT count(DISTINCT xmin::text) FILTER (WHERE status='SENDING' AND id<>$3),
+                       count(*) FILTER (WHERE status='PENDING'), count(*) FILTER (WHERE id=$3 AND claim_id=$4)
+                FROM delivery_receipts WHERE tenant_id=$1 AND job_id=$2`, job.TenantID, job.ID, ids[2], taken).Scan(&transactions, &pending, &owned); err != nil {
+				t.Fatal(err)
+			}
+			if owned != 1 || (reject && (transactions != 0 || pending != 4)) || (!reject && (transactions != 1 || pending != 1)) {
+				t.Fatalf("claims used %d transactions, left %d pending and preserved %d existing owners", transactions, pending, owned)
+			}
+		})
+	}
+}
+
+func TestPostgresTenantPushBatchSettlesMixedOutcomes(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	statuses := []model.DeliveryStatus{
+		model.DeliveryStatusSuccess, model.DeliveryStatusFailed, model.DeliveryStatusSkipped, model.DeliveryStatusUnknown, model.DeliveryStatusFailed,
+	}
+	job, ids := pushBatchTargets(t, store, len(statuses))
+	tenant := job.TenantID
 	var outcomes []model.DeliveryReceipt
 	for i, id := range ids {
 		claim := uuid.New()
