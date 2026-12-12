@@ -317,25 +317,27 @@ const tenantPushReadReceipt = `
 
 const selectPushAttempt = "SELECT token, platform, id, credential_version, registration_version FROM eligible"
 
-var tenantPushClaimSQL = `
+func tenantPushClaimSQL(receipts, claimID, extraColumn string) string {
+	return `
 		WITH locked_job AS MATERIALIZED (
 			SELECT tenant_id, id, status, user_uid, tenant_topic_id FROM publish_jobs
 			WHERE tenant_id = $1 AND id = $2 FOR SHARE
 		), recipient AS (
-			UPDATE delivery_receipts r SET status = 'SENDING', claim_id = c.claim_id,
+			UPDATE delivery_receipts r SET status = 'SENDING', claim_id = ` + claimID + `,
 				claimed_at = COALESCE(r.claimed_at, clock_timestamp())
-			FROM locked_job j, %s AS c(receipt_id, claim_id)
-			WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.id = c.receipt_id
+			FROM locked_job j
+			WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND ` + receipts + `
 				AND ((r.status = 'PENDING' AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED'))
-					OR (r.status = 'SENDING' AND r.claim_id = c.claim_id))
+					OR (r.status = 'SENDING' AND r.claim_id = ` + claimID + `))
 			RETURNING ` + tenantPushRecipientColumns + `
 		), ` + tenantPushEligibility("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "") + `
-		SELECT %se.token, e.platform, e.id, e.credential_version, e.registration_version
+		SELECT ` + extraColumn + `e.token, e.platform, e.id, e.credential_version, e.registration_version
 		FROM recipient r LEFT JOIN eligible e ON e.receipt_id = r.receipt_id`
+}
 
 var (
-	tenantPushClaim           = fmt.Sprintf(tenantPushClaimSQL, "(VALUES ($3::text, $4::uuid))", "")
-	tenantPushBatchClaim      = fmt.Sprintf(tenantPushClaimSQL, "unnest($3::text[], $4::uuid[])", "r.receipt_id, ")
+	tenantPushClaim           = tenantPushClaimSQL("r.id = $3", "$4", "")
+	tenantPushBatchClaim      = tenantPushClaimSQL("r.id = ANY($3::text[])", "($4::uuid[])[array_position($3::text[], r.id)]", "r.receipt_id, ")
 	tenantPushAdmissionSelect = fmt.Sprintf(tenantPushReadReceipt, "id = $3 AND claim_id = $4") +
 		tenantPushEligibility("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a") + selectPushAttempt
 	tenantPushBatchInvalidation = fmt.Sprintf(tenantPushReadReceipt, "(id, claim_id) IN (SELECT * FROM unnest($3::text[], $4::uuid[]))") +
