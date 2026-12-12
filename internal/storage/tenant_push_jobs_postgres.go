@@ -451,7 +451,7 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 			<-batch.done
 		}
 	}
-	if batch.err != nil {
+	if batch.err != nil && batch.claims[receiptID] == result {
 		return TenantPushAttempt{}, batch.err
 	}
 	return result.attempt, result.err
