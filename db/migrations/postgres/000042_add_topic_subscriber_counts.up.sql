@@ -23,6 +23,15 @@ GROUP BY 1, 2, 3;
 
 CREATE FUNCTION update_topic_subscriber_counts() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM old_memberships o FULL JOIN new_memberships n USING (tenant_id, user_uid, topic_id)
+            WHERE (o.normal_subscribed_at IS NULL) <> (n.normal_subscribed_at IS NULL)
+        ) THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+
     IF TG_OP <> 'INSERT' THEN
         UPDATE topic_subscriber_counts c
         SET subscribers = c.subscribers - removed.n

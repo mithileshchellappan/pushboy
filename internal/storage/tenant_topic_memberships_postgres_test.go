@@ -3,6 +3,8 @@ package storage
 import (
 	"errors"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestTenantTopicMembershipRetryOrderAndTopicDeletion(t *testing.T) {
@@ -112,6 +114,23 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkCount(1)
+	counterVersion := func() string {
+		t.Helper()
+		var version string
+		if err := store.db.QueryRowContext(ctx, `SELECT xmin::text FROM topic_subscriber_counts WHERE tenant_id=$1 AND topic_id='alerts'`, tenantID).Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		return version
+	}
+	version := counterVersion()
+	for _, enabled := range []bool{true, false} {
+		if err := store.SetTenantTopicMembership(ctx, tenantID, user.UID, "alerts", TopicMembershipLaneLiveActivity, enabled); err != nil {
+			t.Fatal(err)
+		}
+		if counterVersion() != version {
+			t.Fatal("Live Activity change rewrote a normal subscriber count")
+		}
+	}
 	var deleteErr, subscribeErr error
 	runConcurrently(2, func(i int) {
 		if i == 0 {
@@ -135,5 +154,37 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 	}
 	if _, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("list deleted user memberships: %v", err)
+	}
+}
+
+func TestConcurrentSubscribersSharingTopicCounter(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := createTenantResourceTestTenant(t, store)
+	if _, err := store.CreateTenantTopic(ctx, tenant, "alerts", "alerts"); err != nil {
+		t.Fatal(err)
+	}
+	var users [8]uuid.UUID
+	for i := range users {
+		users[i] = uuid.New()
+		users[i][15] = 7
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1,$2,'anonymous')`, tenant, users[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int64{int64(len(users)), 0} {
+		failures := make([]error, len(users))
+		runConcurrently(len(users), func(i int) {
+			failures[i] = store.SetTenantTopicMembership(ctx, tenant, users[i], "alerts", TopicMembershipLaneNormal, want != 0)
+		})
+		for _, err := range failures {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		topic, err := store.GetTenantTopic(ctx, tenant, "alerts")
+		if err != nil || topic.NormalSubscriberCount != want {
+			t.Fatalf("concurrent update count = %d, want %d: %v", topic.NormalSubscriberCount, want, err)
+		}
 	}
 }
