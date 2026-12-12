@@ -20,6 +20,8 @@ import (
 )
 
 type Server struct {
+	OnPushScheduled func()
+
 	store       tenantStore
 	channels    *service.TenantLAChannels
 	providers   *storage.TenantProviderStore
@@ -287,6 +289,8 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 
 	if job.ScheduledAt == nil {
 		s.enqueueImmediateJob(r, jobItem)
+	} else if s.OnPushScheduled != nil {
+		s.OnPushScheduled()
 	}
 
 	s.respond(w, r, map[string]string{"status": "queued", "job_id": job.ID}, http.StatusAccepted)

@@ -27,17 +27,17 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `SERVER_PORT` | `:8080` | HTTP bind address. |
 | `ADMIN_ORIGIN` | empty | Enables the [operator admin API](docs/setup.md#operator-admin-api) at this exact HTTPS origin. |
 | `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by migration, bootstrap, operator, and backfill commands. Set it explicitly for backfill. |
-| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. |
+| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. Normal push claims and pre-send checks share up to half of this pool, with a minimum of one connection. |
 | `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
-| `WORKER_COUNT` | `10` | Push workers that fan out jobs into token batches. |
-| `SENDER_COUNT` | `2000` | Push sender workers. |
-| `JOB_QUEUE_SIZE` | `1000` | Buffer for pending push jobs. |
-| `TASK_QUEUE_SIZE` | `10000` | Buffer between push fanout and senders. |
+| `WORKER_COUNT` | `10` | Maximum concurrent database operations for push fanout. |
+| `SENDER_COUNT` | `2000` | Push senders. Also caps the combined number of queued and in-flight push tasks. |
+| `JOB_QUEUE_SIZE` | `1000` | Buffer for pending push jobs. Fanout admits `max(JOB_QUEUE_SIZE, 2 × WORKER_COUNT)` jobs plus one slot for a new tenant. |
+| `TASK_QUEUE_SIZE` | `10000` | Push task buffer, capped at `SENDER_COUNT`. Use `0` for direct handoff. |
 | `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
-| `BATCH_SIZE` | `5000` | Token batch size read from PostgreSQL. |
+| `BATCH_SIZE` | `5000` | Maximum recipient IDs per page. Pages shrink when active jobs outnumber fanout workers. |
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
-| `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
+| `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. A partial batch also flushes after 100 ms without a new outcome. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |
 | `LA_WORKER_COUNT` | `5` | Live Activity fanout workers. |
 | `LA_SENDER_COUNT` | `300` | Live Activity sender workers. |
@@ -54,6 +54,8 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `LA_FCM_CLIENT_POOL` | `FCM_CLIENT_POOL` | FCM transports per Live Activity provider route. |
 | `LA_FCM_MAX_CONCURRENT` | `FCM_MAX_CONCURRENT` | FCM Live Activity in-flight cap. |
 | `APNS_ENDPOINT` | empty | Test-only APNs endpoint override. Leave unset for normal operation. |
+
+Normal push rotates between tenants with ready recipients, then between jobs within each tenant. A single tenant can use all senders. The next job in the queue can use the extra fanout slot only if its tenant has no active jobs. Jobs behind it wait in queue order. Once admitted, each job can use sender slots as they free up.
 
 The installer reads `PUSHBOY_VERSION` when choosing a checkout. It writes `PUSHBOY_IMAGE` and `PUSHBOY_COMPOSE_SERVICE` for Docker Compose when installing a release. The bundled Compose stack sets its own database URL and worker defaults. Use a Compose override to pass additional runtime settings into that container.
 

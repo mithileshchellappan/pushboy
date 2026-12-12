@@ -17,10 +17,12 @@ import (
 	"github.com/google/uuid"
 	pq "github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
+	"golang.org/x/sync/semaphore"
 )
 
 type PostgresStore struct {
 	db            *sql.DB
+	pushSlots     *semaphore.Weighted
 	pushClaim     *sql.Stmt
 	pushAdmission *sql.Stmt
 }
@@ -59,7 +61,9 @@ func newPostgresStore(db *sql.DB) (*PostgresStore, error) {
 		_ = claim.Close()
 		return nil, fmt.Errorf("prepare push admission check: %w", err)
 	}
-	return &PostgresStore{db: db, pushClaim: claim, pushAdmission: admission}, nil
+	// Keep registration, job creation and outcome writes moving during a send burst.
+	limit := max(1, db.Stats().MaxOpenConnections/2)
+	return &PostgresStore{db: db, pushSlots: semaphore.NewWeighted(int64(limit)), pushClaim: claim, pushAdmission: admission}, nil
 }
 
 func prepareSchema(db *sql.DB, upgrade bool) error {
@@ -330,6 +334,18 @@ func (s *PostgresStore) bulkInsertReceiptsTx(ctx context.Context, tx *sql.Tx, re
 }
 
 const ScheduledJobsBatchLimit = 500
+
+func (s *PostgresStore) NextScheduledPush(ctx context.Context) (time.Duration, bool, error) {
+	var next, now time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT scheduled_at, statement_timestamp() FROM publish_jobs
+		WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at IS NOT NULL
+		ORDER BY scheduled_at LIMIT 1`).Scan(&next, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return next.Sub(now), err == nil, err
+}
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
 	query := `

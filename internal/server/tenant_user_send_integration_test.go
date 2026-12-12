@@ -523,11 +523,14 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		}
 		return job
 	}
+	pages := workers.NewPushFanout(store, 1, 1)
 	fanout := func(job model.JobItem, recipients int) []model.SendTask {
 		t.Helper()
 		var tasks []model.SendTask
-		err := workers.FanoutTenantPush(ctx, store, 1, job, func(_ context.Context, task model.SendTask) error {
-			tasks = append(tasks, task)
+		err := pages.Run(ctx, job, func(_ context.Context, j *model.JobItem, ids []string) error {
+			for _, id := range ids {
+				tasks = append(tasks, model.SendTask{Job: j, Target: model.SendTarget{ReceiptID: id}})
+			}
 			return nil
 		})
 		if err != nil {
@@ -609,8 +612,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 
 	var pendingID string
 	queueUnavailable := errors.New("task queue unavailable")
-	err = workers.FanoutTenantPush(ctx, store, 1, bJob, func(_ context.Context, task model.SendTask) error {
-		pendingID = task.Target.ReceiptID
+	err = pages.Run(ctx, bJob, func(_ context.Context, _ *model.JobItem, ids []string) error {
+		pendingID = ids[0]
 		return queueUnavailable
 	})
 	if !errors.Is(err, queueUnavailable) || pendingID == "" {

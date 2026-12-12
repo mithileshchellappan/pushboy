@@ -57,40 +57,44 @@ func (m *MasterWorker[J, T]) Start(ctx context.Context) {
 			continue
 		}
 
-		job := delivery.Get()
-		if m.onStart != nil && delivery.Attempt() == 1 {
-			m.onStart(job)
-		}
+		m.handle(ctx, delivery)
+	}
+}
 
-		emit := func(ctx context.Context, item T) error {
-			return m.taskPipeline.Submit(ctx, item)
-		}
+func (m *MasterWorker[J, T]) handle(ctx context.Context, delivery pipeline.Delivery[J]) {
+	job := delivery.Get()
+	if m.onStart != nil && delivery.Attempt() == 1 {
+		m.onStart(job)
+	}
 
-		if err := m.fanout(ctx, job, emit); err != nil {
-			log.Printf("Master Fanout error (delivery=%s attempt=%d): %v", delivery.ID(), delivery.Attempt(), err)
-			requeued := false
-			if ctx.Err() == nil && !errors.Is(err, pipeline.ErrClosed) {
-				nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
-				var nackErr error
-				requeued, nackErr = delivery.Nack(nackCtx, err)
-				if nackErr != nil && !errors.Is(nackErr, pipeline.ErrClosed) {
-					log.Printf("Master nack error (delivery=%s): %v", delivery.ID(), nackErr)
-				}
-				cancel()
+	emit := func(ctx context.Context, item T) error {
+		return m.taskPipeline.Submit(ctx, item)
+	}
+
+	if err := m.fanout(ctx, job, emit); err != nil {
+		log.Printf("Master Fanout error (delivery=%s attempt=%d): %v", delivery.ID(), delivery.Attempt(), err)
+		requeued := false
+		if ctx.Err() == nil && !errors.Is(err, pipeline.ErrClosed) {
+			nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)
+			var nackErr error
+			requeued, nackErr = delivery.Nack(nackCtx, err)
+			if nackErr != nil && !errors.Is(nackErr, pipeline.ErrClosed) {
+				log.Printf("Master nack error (delivery=%s): %v", delivery.ID(), nackErr)
 			}
-			if !requeued && m.onSettled != nil {
-				m.onSettled(job)
-			}
-			continue
+			cancel()
 		}
-
-		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryAckTimeout)
-		if ackErr := delivery.Ack(ackCtx); ackErr != nil {
-			log.Printf("Master ack error (delivery=%s): %v", delivery.ID(), ackErr)
-		}
-		cancel()
-		if m.onSettled != nil {
+		if !requeued && m.onSettled != nil {
 			m.onSettled(job)
 		}
+		return
+	}
+
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryAckTimeout)
+	if ackErr := delivery.Ack(ackCtx); ackErr != nil {
+		log.Printf("Master ack error (delivery=%s): %v", delivery.ID(), ackErr)
+	}
+	cancel()
+	if m.onSettled != nil {
+		m.onSettled(job)
 	}
 }

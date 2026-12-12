@@ -334,3 +334,30 @@ func sendOutcome(jobID string) model.SendOutcome {
 		},
 	}
 }
+
+func TestPushOutcomeWorkerFlushesPartialBatchAfterBurst(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	applied := make(chan []model.DeliveryReceipt, 2)
+	pipe := pipeline.NewMemoryPipeline[model.SendOutcome](4)
+	worker := NewPushOutcomeWorker(tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
+		applied <- receipts
+		return nil
+	}), pipe, 250, 10)
+	done := make(chan struct{})
+	go func() { defer close(done); worker.Start(ctx) }()
+	defer func() { cancel(); <-done }()
+	for _, id := range []string{"a", "b"} {
+		if err := pipe.Submit(ctx, sendOutcome(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case batch := <-applied:
+		if len(batch) != 2 || batch[0].JobID != "a" || batch[1].JobID != "b" {
+			t.Fatalf("unexpected batch: %v", batch)
+		}
+	case <-ctx.Done():
+		t.Fatal("partial batch still waiting for the periodic flush")
+	}
+}

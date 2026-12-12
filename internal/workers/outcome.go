@@ -50,6 +50,7 @@ func normalizeOutcomeSettings(queueSize int, queueFlushTime int) (int, int) {
 }
 
 const (
+	outcomeIdleFlush        = 100 * time.Millisecond
 	maxOutcomeFlushAttempts = 3
 	maxOutcomeBisectCalls   = 32
 )
@@ -85,6 +86,9 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 	var retryQueue [][]pendingOutcome[O]
 	ticker := time.NewTicker(time.Duration(o.queueFlushTime) * time.Second)
 	defer ticker.Stop()
+	idle := time.NewTimer(outcomeIdleFlush)
+	idle.Stop()
+	defer idle.Stop()
 
 	flushContext := func() (context.Context, context.CancelFunc) {
 		if ctx.Err() != nil {
@@ -107,6 +111,7 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 		flushCtx, cancel := flushContext()
 		defer cancel()
 
+		idle.Stop()
 		batch := append([]pendingOutcome[O](nil), outcomeBatch...)
 		clear(outcomeBatch)
 		outcomeBatch = outcomeBatch[:0]
@@ -134,7 +139,11 @@ func (o *OutcomeWorker[O]) Start(ctx context.Context) {
 			outcomeBatch = append(outcomeBatch, pendingOutcome[O]{delivery: delivery})
 			if len(outcomeBatch) >= o.queueSize {
 				flushFresh()
+			} else {
+				idle.Reset(outcomeIdleFlush)
 			}
+		case <-idle.C:
+			flushFresh()
 		case <-ticker.C:
 			flushRetry()
 			flushFresh()

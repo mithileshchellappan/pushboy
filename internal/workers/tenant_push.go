@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,38 +23,65 @@ type tenantPushFanoutStore interface {
 	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
 }
 
-func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSize int, job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-	if batchSize < 1 {
+type PushFanout struct {
+	active    atomic.Int64
+	store     tenantPushFanoutStore
+	readers   chan struct{}
+	batchSize int
+}
+
+func NewPushFanout(store tenantPushFanoutStore, workers, batchSize int) *PushFanout {
+	return &PushFanout{store: store, readers: make(chan struct{}, workers), batchSize: batchSize}
+}
+
+func (f *PushFanout) read(ctx context.Context, op func(context.Context) error) error {
+	return storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		select {
+		case f.readers <- struct{}{}:
+			defer func() { <-f.readers }()
+			return op(ctx)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+}
+
+func (f *PushFanout) Run(ctx context.Context, job model.JobItem, emit func(context.Context, *model.JobItem, []string) error) error {
+	if f.batchSize < 1 {
 		return errors.New("tenant push batch size must be positive")
 	}
-	if err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
-		return store.AcknowledgeTenantPushJobPublication(ctx, job.TenantID, job.ID)
+	if err := f.read(ctx, func(ctx context.Context) error {
+		return f.store.AcknowledgeTenantPushJobPublication(ctx, job.TenantID, job.ID)
 	}); err != nil {
 		return fmt.Errorf("%w: %w", ErrTenantPushPublicationAcknowledgement, err)
 	}
+	f.active.Add(1)
+	defer f.active.Add(-1)
 	cursor := ""
 	for {
+		// Share the reader page budget between active campaigns.
+		limit := max(1, min(f.batchSize, f.batchSize*cap(f.readers)/int(f.active.Load())))
 		var ids []string
-		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		err := f.read(ctx, func(ctx context.Context) error {
 			var err error
-			ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+			ids, err = f.store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, limit)
 			return err
 		})
 		if err != nil {
 			return err
 		}
-		for _, id := range ids {
-			if err := emit(ctx, model.SendTask{Job: &job, Target: model.SendTarget{ReceiptID: id}}); err != nil {
+		if len(ids) > 0 {
+			cursor = ids[len(ids)-1]
+			if err := emit(ctx, &job, ids); err != nil {
 				return err
 			}
 		}
-		if len(ids) < batchSize {
+		if len(ids) < limit {
 			break
 		}
-		cursor = ids[len(ids)-1]
 	}
-	return storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
-		return store.FinalizeTenantJobDispatch(ctx, job.TenantID, job.ID)
+	return f.read(ctx, func(ctx context.Context) error {
+		return f.store.FinalizeTenantJobDispatch(ctx, job.TenantID, job.ID)
 	})
 }
 
