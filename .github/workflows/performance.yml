@@ -12,6 +12,9 @@ on:
         type: choice
         options: [mixed, solo, full]
         default: mixed
+      cpuset:
+        description: Optional logical CPU for the app and PostgreSQL, such as 0
+        required: false
       rounds:
         description: Number of paired runs
         default: '3'
@@ -36,6 +39,7 @@ jobs:
       - name: Compare both revisions on the same runner
         env:
           BASE: ${{ inputs.base }}
+          CPUSET: ${{ inputs.cpuset }}
           SCENARIO: ${{ inputs.scenario }}
           ROUNDS: ${{ inputs.rounds }}
         run: bash scripts/perf/run.sh "$BASE" "$GITHUB_SHA"

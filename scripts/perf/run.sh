@@ -122,12 +122,12 @@ sql -d fixture -c 'VACUUM (ANALYZE)'
 measure() {
   revision=$1
   db=bench
-  echo "revision=$revision scenario=$scenario cpus=$cpus memory=${MEMORY:-1g}"
+  echo "revision=$revision scenario=$scenario cpus=$cpus memory=${MEMORY:-1g} cpuset=${CPUSET:-unrestricted}"
   docker update --cpus=4 --memory=3g --memory-swap=3g "$name" >/dev/null
   sql -d postgres -c 'DROP DATABASE IF EXISTS bench' -c 'CREATE DATABASE bench TEMPLATE fixture'
   app migrate
   sql -d bench -c 'CHECKPOINT' -c 'SELECT pg_stat_statements_reset()'
-  docker update --cpus="$cpus" --memory="${MEMORY:-1g}" --memory-swap="${MEMORY:-1g}" "$name" >/dev/null
+  docker update ${CPUSET:+--cpuset-cpus="$CPUSET"} --cpus="$cpus" --memory="${MEMORY:-1g}" --memory-swap="${MEMORY:-1g}" "$name" >/dev/null
   start
   drive "$scenario" | tee "$work/pass"
   stop
