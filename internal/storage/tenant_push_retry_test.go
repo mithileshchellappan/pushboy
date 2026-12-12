@@ -59,6 +59,7 @@ func TestPostgresTenantPushRetryAllowsSlowFanoutPage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE topic_push_pages (tenant_id uuid, job_id text, last_id text, skipped_at timestamptz);
 		CREATE VIEW delivery_receipts AS
 		SELECT 'receipt'::text AS id, 'job'::text AS job_id, 'PENDING'::text AS status,
 			'00000000-0000-0000-0000-000000000000'::uuid AS tenant_id

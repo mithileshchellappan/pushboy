@@ -849,6 +849,141 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	}
 }
 
+func TestPostgresTenantTopicSnapshotPageRecovery(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	const topic, first, total = "paged", 256, 1537
+	if _, err := store.CreateTenantTopic(ctx, tenant, topic, topic); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "paged-project")
+	if _, err := store.db.ExecContext(ctx, `
+		WITH members AS (
+			INSERT INTO users (tenant_id, uid, kind)
+			SELECT $1, gen_random_uuid(), 'anonymous' FROM generate_series(1, $2::int) RETURNING uid
+		), subscriptions AS (
+			INSERT INTO user_topic_subscriptions (tenant_id, user_uid, topic_id, normal_subscribed_at, normal_membership_id)
+			SELECT $1, uid, $3, now(), gen_random_uuid() FROM members
+		), devices AS (
+			INSERT INTO tenant_devices (tenant_id, id, user_uid, origin, notification_permission, os)
+			SELECT $1, gen_random_uuid(), uid, 'registered', 'authorized', 'iOS' FROM members RETURNING id
+		), operations AS (
+			INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+			SELECT $1, id, gen_random_uuid(), sha256(uuid_send(id)) FROM devices RETURNING device_id, operation_id
+		)
+		INSERT INTO tokens (id, tenant_id, device_id, provider_config_id, registration_id, platform, token,
+			token_fingerprint, registration_version, registration_operation_id, created_at, registration_confirmed_at)
+		SELECT gen_random_uuid()::text, $1, device_id, $4, gen_random_uuid(), 'fcm', device_id::text,
+			sha256(convert_to(device_id::text, 'UTF8')), 1, operation_id, now(), now() FROM operations`, tenant, total, topic, route); err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().Add(-time.Minute)
+	job, err := store.CreateTenantTopicJob(ctx, tenant, topic, &model.NotificationPayload{Title: "Paged"}, &due)
+	if err != nil || job.Status != model.NotificationJobStatusScheduled || job.TotalCount != total {
+		t.Fatalf("scheduled snapshot = %+v, %v", job, err)
+	}
+	var snapshot []TenantJobReceipt
+	cursor := ""
+	for len(snapshot) < total {
+		page, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, cursor, 173)
+		if err != nil || len(page) != min(173, total-len(snapshot)) {
+			t.Fatalf("receipt page after %q = %d rows, %v", cursor, len(page), err)
+		}
+		for _, r := range page {
+			id, parseErr := uuid.Parse(r.ID)
+			if parseErr != nil || id.String() != r.ID || r.ID <= cursor || r.Status != model.DeliveryStatusPending || r.DispatchedAt != nil {
+				t.Fatalf("pending receipt after %q = %+v", cursor, r)
+			}
+			cursor = r.ID
+		}
+		snapshot = append(snapshot, page...)
+	}
+	var departed uuid.UUID
+	if err := store.db.QueryRowContext(ctx, `SELECT user_uid FROM tenant_devices WHERE tenant_id = $1 AND id = $2`,
+		tenant, snapshot[first].DeviceID).Scan(&departed); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTenantTopicMembership(ctx, tenant, departed, topic, TopicMembershipLaneNormal, false); err != nil {
+		t.Fatal(err)
+	}
+	late := enrollPushRegistrationTestDevice(t, store, tenant)
+	if _, err := store.RegisterPush(ctx, tenant, late.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: late.ID.String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTenantTopicMembership(ctx, tenant, late.UID, topic, TopicMembershipLaneNormal, true); err != nil {
+		t.Fatal(err)
+	}
+	if dueJobs, err := store.GetScheduledJobs(ctx); err != nil || len(dueJobs) != 1 || dueJobs[0].ID != job.ID {
+		t.Fatalf("promoted jobs = %+v, %v", dueJobs, err)
+	}
+	if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, job.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash after the first page settled and before the next page was fetched.
+	var settled int
+	if err := store.db.QueryRowContext(ctx, `
+		WITH sent AS (
+			UPDATE delivery_receipts SET status = 'SUCCESS', claim_id = gen_random_uuid(), claimed_at = now(), dispatched_at = now()
+			WHERE tenant_id = $1 AND job_id = $2 AND status = 'PENDING' RETURNING id
+		)
+		UPDATE publish_jobs SET success_count = (SELECT count(*) FROM sent)
+		WHERE tenant_id = $1 AND id = $2 RETURNING success_count`, tenant, job.ID).Scan(&settled); err != nil || settled != first {
+		t.Fatalf("materialized receipts = %d, want %d, %v", settled, first, err)
+	}
+	if jobs, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10); err != nil || len(jobs) != 1 || jobs[0].ID != job.ID {
+		t.Fatalf("recover job with only staged recipients = %+v, %v", jobs, err)
+	}
+	for range 2 {
+		ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 513)
+		if err != nil || len(ids) != 513 {
+			t.Fatalf("recovered batch = %d IDs, %v", len(ids), err)
+		}
+		for i, id := range ids {
+			if id != snapshot[first+i].ID {
+				t.Fatalf("recovered ID %d = %s, want %s", i, id, snapshot[first+i].ID)
+			}
+		}
+	}
+	claim := uuid.New()
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, snapshot[first].ID, claim); !errors.Is(err, ErrTenantPushRecipientStale) {
+		t.Fatalf("departed recipient claim = %v", err)
+	}
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
+		TenantID: tenant, JobID: job.ID, ID: snapshot[first].ID, ClaimID: claim, Status: model.DeliveryStatusSkipped,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failed, err := store.GetTenantJob(ctx, tenant, job.ID)
+	if err != nil || failed.Status != model.NotificationJobStatusFailed || failed.CompletedAt == nil ||
+		failed.TotalCount != total || failed.SuccessCount != first || failed.SkippedCount != total-first {
+		t.Fatalf("failed job = %+v, %v", failed, err)
+	}
+	remaining, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, snapshot[first-1].ID, total)
+	if err != nil || len(remaining) != total-first {
+		t.Fatalf("remaining receipts = %d, %v", len(remaining), err)
+	}
+	for i, receipt := range remaining {
+		want := snapshot[first+i]
+		reason := model.TenantPushReasonEnqueueFailed
+		if i == 0 {
+			reason = model.TenantPushReasonRecipientStale
+		}
+		if receipt.ID != want.ID || receipt.DeviceID != want.DeviceID || receipt.RegistrationID != want.RegistrationID ||
+			receipt.Status != model.DeliveryStatusSkipped || receipt.StatusReason != reason || receipt.DispatchedAt == nil {
+			t.Fatalf("receipt %d changed identity or outcome: %+v, originally %+v", first+i, receipt, want)
+		}
+	}
+}
+
 func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	ctx := t.Context()
 	m, db := newTenantMigrationFixture(t)

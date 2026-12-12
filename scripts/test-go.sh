@@ -19,6 +19,8 @@ run_go_tests() {
         ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
         ["storage", "TestPostgresTenantTopicPublishMigration"],
         ["storage", "TestPostgresTopicSubscriberCountMigration"],
+        ["storage", "TestPostgresTenantTopicSnapshotPageRecovery"],
+        ["storage", "TestPostgresTopicPushPageRollback"],
         ["storage", "TestPostgresTenantLiveActivityRegistrationMigration"],
         ["storage", "TestPostgresPrivateLAMigrationPreservesLegacyAssociation"],
         ["storage", "TestPostgresPrivateLAOwnershipAndLateOutcomes"],

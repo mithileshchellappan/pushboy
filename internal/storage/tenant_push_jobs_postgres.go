@@ -90,35 +90,55 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 		return nil, Errors.NotFound
 	}
 
+	const initialTopicReceipts = 256
 	job, err := scanPublishJob(tx.QueryRowContext(ctx, `
-		WITH target_users AS (
+		WITH target_users AS MATERIALIZED (
 			SELECT $2::uuid AS uid, NULL::uuid AS normal_membership_id WHERE $2 IS NOT NULL
 			UNION ALL
 			SELECT m.user_uid, m.normal_membership_id
 			FROM user_topic_subscriptions m
 			JOIN users u ON u.tenant_id = m.tenant_id AND u.uid = m.user_uid AND u.deleted_at IS NULL
 			WHERE $2 IS NULL AND m.tenant_id = $1 AND m.topic_id = $3 AND m.normal_subscribed_at IS NOT NULL
-		), recipients AS (
-			INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
-				ownership_version, registration_id, registration_version, provider_config_id, credential_version,
-				user_uid, normal_membership_id)
-			SELECT gen_random_uuid()::text, $4, t.id,
-				CASE WHEN route.skip_reason IS NULL THEN 'PENDING' ELSE 'SKIPPED' END,
-				route.skip_reason, CASE WHEN route.skip_reason IS NOT NULL THEN statement_timestamp() END,
-				d.tenant_id, d.id, d.ownership_version, t.registration_id, t.registration_version, p.id, p.credential_version,
-				CASE WHEN u.normal_membership_id IS NOT NULL THEN u.uid END, u.normal_membership_id
+		), installations AS MATERIALIZED (
+			SELECT d.id, d.ownership_version, CASE WHEN u.normal_membership_id IS NOT NULL THEN u.uid END AS user_uid,
+				u.normal_membership_id
 			FROM target_users u
-			JOIN tenant_devices d ON d.tenant_id = $1 AND d.user_uid = u.uid
-				AND d.retired_at IS NULL
-			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
+			JOIN tenant_devices d ON d.tenant_id = $1 AND d.user_uid = u.uid AND d.retired_at IS NULL
+		), audience AS MATERIALIZED (
+			SELECT row_number() OVER ()::integer AS ordinal, t.id AS token_id, d.id AS device_id,
+				d.ownership_version, t.registration_id, t.registration_version, p.id AS provider_config_id,
+				p.credential_version, d.user_uid, d.normal_membership_id, route.skip_reason
+			FROM installations d
+			JOIN tokens t ON t.tenant_id = $1 AND t.device_id = d.id
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 			CROSS JOIN LATERAL (
 				SELECT CASE WHEN NOT p.enabled THEN $5::text WHEN p.authorization_failed THEN $6::text END AS skip_reason
 			) route
 			WHERE t.superseded_at IS NULL AND NOT t.is_deleted
+		), receipts AS (
+			INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
+				ownership_version, registration_id, registration_version, provider_config_id, credential_version,
+				user_uid, normal_membership_id)
+			SELECT CASE WHEN $2 IS NULL THEN topic_push_receipt_id($4, ordinal) ELSE gen_random_uuid()::text END, $4, token_id,
+				CASE WHEN skip_reason IS NULL THEN 'PENDING' ELSE 'SKIPPED' END,
+				skip_reason, CASE WHEN skip_reason IS NOT NULL THEN statement_timestamp() END,
+				$1, device_id, ownership_version, registration_id, registration_version, provider_config_id,
+				credential_version, user_uid, normal_membership_id
+			FROM audience
+			WHERE $2 IS NOT NULL OR ordinal <= $7 OR skip_reason IS NOT NULL
 			RETURNING status
+		), pages AS (
+			INSERT INTO topic_push_pages (tenant_id, job_id, last_id, recipients)
+			SELECT $1, $4, topic_push_receipt_id($4, max(ordinal)),
+				array_agg(ROW(ordinal, token_id, device_id, ownership_version, registration_id, registration_version,
+					provider_config_id, credential_version, user_uid, normal_membership_id)::topic_push_recipient)
+			FROM audience
+			WHERE $2 IS NULL AND ordinal > $7 AND skip_reason IS NULL
+			GROUP BY (ordinal - $7 - 1) / 512
+			RETURNING cardinality(recipients) AS n
 		), counts AS (
-			SELECT count(*) AS total, count(*) FILTER (WHERE status = 'SKIPPED') AS skipped FROM recipients
+			SELECT count(*) + COALESCE((SELECT sum(n) FROM pages), 0) AS total,
+				count(*) FILTER (WHERE status = 'SKIPPED') AS skipped FROM receipts
 		)
 		UPDATE publish_jobs
 		SET total_count = counts.total, skipped_count = counts.skipped
@@ -126,7 +146,7 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 		WHERE tenant_id = $1 AND id = $4
 		RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload, status, total_count, success_count, failure_count,
 			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`,
-		tenantID, userUID, topicID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed))
+		tenantID, userUID, topicID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed, initialTopicReceipts))
 	if err != nil {
 		return nil, fmt.Errorf("snapshot tenant push recipients: %w", err)
 	}
@@ -251,10 +271,19 @@ func (s *PostgresStore) ListTenantJobReceipts(ctx context.Context, tenantID uuid
 		return nil, Errors.NotFound
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, device_id, registration_id, status, COALESCE(status_reason, ''), dispatched_at
-		FROM delivery_receipts
-		WHERE tenant_id = $1 AND job_id = $2 AND id > $3
-		ORDER BY id LIMIT $4`, tenantID, jobID, cursor, limit)
+		(SELECT id, device_id, registration_id, status, COALESCE(status_reason, ''), dispatched_at
+		 FROM delivery_receipts
+		 WHERE tenant_id = $1 AND job_id = $2 AND id > $3
+		 ORDER BY id LIMIT $4)
+		UNION ALL
+		(SELECT topic_push_receipt_id($2, r.ordinal) AS id, r.device_id, r.registration_id,
+			CASE WHEN p.skipped_at IS NULL THEN 'PENDING' ELSE 'SKIPPED' END,
+			CASE WHEN p.skipped_at IS NULL THEN '' ELSE $5::text END, p.skipped_at
+		 FROM (SELECT last_id, recipients, skipped_at FROM topic_push_pages
+			   WHERE tenant_id = $1 AND job_id = $2 AND last_id > $3 ORDER BY last_id LIMIT $4) p
+		 CROSS JOIN LATERAL unnest(p.recipients) r
+		 WHERE topic_push_receipt_id($2, r.ordinal) > $3 ORDER BY p.last_id, r.ordinal LIMIT $4)
+		ORDER BY id LIMIT $4`, tenantID, jobID, cursor, limit, model.TenantPushReasonEnqueueFailed)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant push receipts: %w", err)
 	}
@@ -273,23 +302,65 @@ func (s *PostgresStore) ListTenantJobReceipts(ctx context.Context, tenantID uuid
 }
 
 func (s *PostgresStore) GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error) {
+	var ids []string
+	for {
+		page, next, err := s.pendingPushRecipients(ctx, tenantID, jobID, cursor, batchSize-len(ids))
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, page...)
+		if next == "" {
+			return ids, nil
+		}
+		if len(page) > 0 {
+			cursor = page[len(page)-1]
+		}
+		// Moving a frozen page and inserting its receipts must commit together before any sender can claim it.
+		_, err = s.db.ExecContext(ctx, `
+			WITH page AS (
+				DELETE FROM topic_push_pages
+				WHERE tenant_id = $1 AND job_id = $2 AND last_id = $3 AND skipped_at IS NULL
+					AND EXISTS (SELECT 1 FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE)
+				RETURNING recipients
+			)
+			INSERT INTO delivery_receipts (id, job_id, token_id, status, tenant_id, device_id, ownership_version,
+				registration_id, registration_version, provider_config_id, credential_version, user_uid, normal_membership_id)
+			SELECT topic_push_receipt_id($2, r.ordinal), $2, r.token_id, 'PENDING', $1, r.device_id, r.ownership_version,
+				r.registration_id, r.registration_version, r.provider_config_id, r.credential_version, r.user_uid, r.normal_membership_id
+			FROM page CROSS JOIN LATERAL unnest(page.recipients) r`, tenantID, jobID, next)
+		if err != nil {
+			return nil, fmt.Errorf("expand topic push page: %w", err)
+		}
+	}
+}
+
+func (s *PostgresStore) pendingPushRecipients(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id FROM delivery_receipts
-		WHERE tenant_id = $1 AND job_id = $2 AND id > $3 AND status = 'PENDING'
+		(SELECT id, false AS staged FROM delivery_receipts
+		 WHERE tenant_id = $1 AND job_id = $2 AND id > $3 AND status = 'PENDING'
+		 ORDER BY id LIMIT $4)
+		UNION ALL
+		(SELECT last_id, true FROM topic_push_pages
+		 WHERE tenant_id = $1 AND job_id = $2 AND last_id > $3 AND skipped_at IS NULL
+		 ORDER BY last_id LIMIT 1)
 		ORDER BY id LIMIT $4`, tenantID, jobID, cursor, batchSize)
 	if err != nil {
-		return nil, fmt.Errorf("list tenant push recipient IDs: %w", err)
+		return nil, "", fmt.Errorf("list tenant push recipient IDs: %w", err)
 	}
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("read tenant push recipient ID: %w", err)
+		var staged bool
+		if err := rows.Scan(&id, &staged); err != nil {
+			return nil, "", fmt.Errorf("read tenant push recipient ID: %w", err)
+		}
+		if staged {
+			return ids, id, nil
 		}
 		ids = append(ids, id)
 	}
-	return ids, rows.Err()
+	return ids, "", rows.Err()
 }
 
 const tenantPushMembershipFilter = `WHERE d.tenant_topic_id IS NULL OR EXISTS (
@@ -474,8 +545,12 @@ func skipPendingTenantPushRecipients(ctx context.Context, tx *sql.Tx, tenantID u
 			SET status = 'SKIPPED', status_reason = $3, dispatched_at = clock_timestamp()
 			WHERE tenant_id = $1 AND job_id = $2 AND status = 'PENDING'
 			RETURNING id
+		), skipped_pages AS (
+			UPDATE topic_push_pages SET skipped_at = statement_timestamp()
+			WHERE tenant_id = $1 AND job_id = $2 AND skipped_at IS NULL
+			RETURNING cardinality(recipients) AS n
 		), counts AS (
-			SELECT count(*) AS added FROM skipped
+			SELECT count(*) + COALESCE((SELECT sum(n) FROM skipped_pages), 0) AS added FROM skipped
 		)
 		UPDATE publish_jobs SET status = CASE WHEN counts.added > 0 OR ($4 AND status <> 'DISPATCHED') THEN 'FAILED' ELSE status END,
 			skipped_count = skipped_count + counts.added
@@ -513,10 +588,13 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 			AND j.payload IS NOT NULL AND j.payload <> 'null'::jsonb
 			AND COALESCE(j.scheduled_at, j.created_at) <= statement_timestamp() - make_interval(secs => $2)
 			AND j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[]))
-			AND EXISTS (
+			AND (EXISTS (
 				SELECT 1 FROM delivery_receipts r
 				WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
-			)
+			) OR EXISTS (
+				SELECT 1 FROM topic_push_pages p
+				WHERE p.tenant_id = j.tenant_id AND p.job_id = j.id AND p.skipped_at IS NULL
+			))
 			AND NOT EXISTS (
 				SELECT 1 FROM queue_handoffs q
 				WHERE q.tenant_id = j.tenant_id AND q.lane = 'push' AND q.stage = 'job'
