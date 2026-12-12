@@ -17,12 +17,12 @@ import (
 )
 
 type campaign struct {
-	name, topic, id                    string
-	tenant, expected                   int
-	start, due, first, last, completed time.Time
-	acknowledged                       time.Duration
-	seen                               []bool
-	count, retried, failed             int
+	name, topic, id                             string
+	tenant, expected                            int
+	start, due, first, last, outcome, completed time.Time
+	acknowledged                                time.Duration
+	seen                                        []bool
+	count, retried, failed                      int
 }
 
 var (
@@ -64,6 +64,7 @@ func provider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job.seen[n-1] = true
+	job.outcome = time.Now()
 	if job.name == "errors" && n >= 11 && n <= 20 {
 		job.failed++
 		w.WriteHeader(http.StatusGone)
@@ -71,7 +72,7 @@ func provider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job.count++
-	job.last = time.Now()
+	job.last = job.outcome
 	if job.count == 1 {
 		job.first = job.last
 	}
@@ -171,7 +172,7 @@ func verify(db *sql.DB, j *campaign) {
 	j.completed = when
 	if job.ID != j.id || total != j.expected || job.TotalCount != j.expected || job.SuccessCount != j.expected-wantFailed ||
 		job.FailureCount != wantFailed || job.UnknownCount+job.SkippedCount != 0 || receipts != j.count ||
-		failed != j.failed || receipts != job.SuccessCount || failed != job.FailureCount || j.completed.Before(j.due) {
+		failed != j.failed || receipts != job.SuccessCount || failed != job.FailureCount || j.completed.Before(j.outcome.Truncate(time.Microsecond)) {
 		log.Fatalf("unreconciled %s db=%d mock=%d failed=%d want=%d", j.name, receipts, j.count, failed, j.expected)
 	}
 	fmt.Printf("job %s accepted=%d failed=%d ack_ms=%d first_ms=%d last_ms=%d completed_ms=%d\n", j.name, j.count, j.failed, j.acknowledged.Milliseconds(), j.first.Sub(j.due).Milliseconds(), j.last.Sub(j.due).Milliseconds(), j.completed.Sub(j.due).Milliseconds())

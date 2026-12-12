@@ -149,4 +149,4 @@ for ((round=1; round<=rounds; round++)); do
   fi
 done
 jq -cne --slurpfile base "$private/base.jsonl" --slurpfile head "$private/head.jsonl" \
-  --argjson rounds "$rounds" -f scripts/perf/compare.jq
+  --arg base_sha "$base" --arg head_sha "$head" --argjson rounds "$rounds" -f scripts/perf/compare.jq
