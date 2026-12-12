@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -21,10 +22,13 @@ import (
 )
 
 type PostgresStore struct {
-	db            *sql.DB
-	pushSlots     *semaphore.Weighted
-	pushClaim     *sql.Stmt
-	pushAdmission *sql.Stmt
+	db             *sql.DB
+	pushSlots      *semaphore.Weighted
+	pushClaim      *sql.Stmt
+	pushBatchClaim *sql.Stmt
+	claimsMu       sync.Mutex
+	waitingClaims  map[pushClaimKey]*pushClaimBatch
+	pushAdmission  *sql.Stmt
 }
 
 func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*PostgresStore, error) {
@@ -56,14 +60,24 @@ func newPostgresStore(db *sql.DB) (*PostgresStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("prepare push claim: %w", err)
 	}
+	batch, err := db.Prepare(tenantPushBatchClaim)
+	if err != nil {
+		_ = claim.Close()
+		return nil, fmt.Errorf("prepare push claim batch: %w", err)
+	}
 	admission, err := db.Prepare(tenantPushAdmissionSelect)
 	if err != nil {
 		_ = claim.Close()
+		_ = batch.Close()
 		return nil, fmt.Errorf("prepare push admission check: %w", err)
 	}
 	// Keep registration, job creation and outcome writes moving during a send burst.
 	limit := max(1, db.Stats().MaxOpenConnections/2)
-	return &PostgresStore{db: db, pushSlots: semaphore.NewWeighted(int64(limit)), pushClaim: claim, pushAdmission: admission}, nil
+	return &PostgresStore{
+		db: db, pushSlots: semaphore.NewWeighted(int64(limit)),
+		pushClaim: claim, pushBatchClaim: batch, pushAdmission: admission,
+		waitingClaims: make(map[pushClaimKey]*pushClaimBatch),
+	}, nil
 }
 
 func prepareSchema(db *sql.DB, upgrade bool) error {
