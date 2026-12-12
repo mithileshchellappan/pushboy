@@ -11,3 +11,7 @@ Give the tested commit SHA, the commands you ran, and the observed results. For 
 ## Codex Review
 
 Link the completed GitHub review and record the commit SHA it reviewed.
+
+## Delivery performance
+
+For normal push changes, include the [live comparison](https://github.com/mithileshchellappan/pushboy/blob/main/CONTRIBUTING.md#push-delivery-performance) with base and candidate SHAs, workload, limits, rounds, delivery counts, timing medians and any regressions investigated.

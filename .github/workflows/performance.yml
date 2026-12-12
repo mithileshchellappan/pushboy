@@ -1,0 +1,45 @@
+name: Push delivery performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base revision available in this repository
+        required: true
+        default: origin/main
+      scenario:
+        description: Workload
+        type: choice
+        options: [mixed, solo, full]
+        default: mixed
+      cpuset:
+        description: Optional logical CPU for the app and PostgreSQL, such as 0
+        required: false
+      rounds:
+        description: Number of paired runs
+        default: '3'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compare both revisions on the same runner
+        env:
+          BASE: ${{ inputs.base }}
+          CPUSET: ${{ inputs.cpuset }}
+          SCENARIO: ${{ inputs.scenario }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: bash scripts/perf/run.sh "$BASE" "$GITHUB_SHA"

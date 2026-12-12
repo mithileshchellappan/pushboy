@@ -47,3 +47,21 @@ Migration expectations:
 4. Read the diff line by line and remove redundancy, unnecessary helpers, and unnecessary comments. If cleanup or a later push changes behavior covered by the live check, rerun the affected paths and update the result and tested SHA.
 5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the final review link and commit SHA in the PR.
 6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit (Lint, Deadcode, Go and PostgreSQL, OpenAPI, and Docker and Compose). When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
+
+## Push delivery performance
+
+For changes to normal push dispatch, scheduling or its database queries, compare the exact base and proposed commit on one idle Docker host. Use trusted revisions. The runner builds both from Git archives. Uncommitted server edits are excluded. Install Go, Git, Docker, Bash, OpenSSL and jq. Allow four CPUs and 3 GiB during setup and enough Docker space for two databases and WAL.
+
+```sh
+bash scripts/perf/run.sh origin/main HEAD
+CPUSET=0 SCENARIO=solo bash scripts/perf/run.sh origin/main HEAD
+SCENARIO=full ROUNDS=1 bash scripts/perf/run.sh origin/main HEAD
+```
+
+The [manual workflow](.github/workflows/performance.yml) uses the selected branch as the candidate. Use the actual parent branch for stacked changes. Run long comparisons locally if they exceed the runner time limit.
+
+- Both binaries run their migrations against fresh copies of the same PostgreSQL 16 fixture. The three tenants have 1,000,000, 5,000 and 100 users with one active token each. Pushboy and PostgreSQL share one CPU and 1 GiB by default. Override with `CPUS` and `MEMORY`. A CPU quota can span several cores and cause throttling. Set `CPUSET` to an available Docker CPU such as `0` to pin both revisions to one logical CPU. Record affinity alongside the quota. The external traffic driver and local HTTP/2 provider share only the isolated network. No production credentials or network ports are needed.
+- The default mixed run schedules twelve 500-recipient jobs across two tenants for the same instant. Solo starts one immediate 5,000-recipient job. Full starts one immediate million-recipient job. Use full to qualify changes to large audience creation or claim a million-recipient send.
+- Each run adds a late 100-recipient job and starts 120 device, token and subscription flows at 20 per second after the first provider acceptance. It publishes to the new members, then checks ten retries after HTTP 429 and ten invalidations after HTTP 410. The mock delays each response by 15 ms. These timings measure provider acceptance and recorded outcomes. Device delivery needs separate verification.
+- Every run must reconcile the HTTP job status, receipts and mock recipients. Early, duplicate, missing and cross-tenant sends fail the run. The default alternates run order over three pairs. Completion must follow the final provider outcome. Publish acknowledgment measures the slowest initial job response. Wave measures from due time (or immediate submission) to last acceptance. Drain measures from first to last acceptance. Completed uses the job's recorded completion time. Enrollment covers all five HTTP requests from planned arrival through membership verification.
+- The gate subtracts the base timing from the candidate timing within each pair. The separate timing medians are descriptive. A positive median difference blocks the comparison. Slower results in every pair over at least three rounds indicate a consistent slowdown. Other positive medians are inconclusive and require additional pairs. Compare a revision with itself to measure ordinary variation on that host. This calibration cannot qualify a change. Retain all runs and fix reproducible regressions before proposing the change. Record both SHAs, scenario, limits, rounds, results and any failed attempts in the PR. A smoke run or a large fixture alone cannot establish million-recipient throughput.

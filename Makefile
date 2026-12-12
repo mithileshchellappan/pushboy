@@ -12,6 +12,7 @@ deadcode:
 	sh scripts/check-deadcode.sh
 
 test:
+	bash scripts/perf/compare_test.sh
 	bash scripts/test-go.sh
 
 hooks:
