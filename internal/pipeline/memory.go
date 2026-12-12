@@ -33,8 +33,7 @@ type MemoryPipeline[T any] struct {
 	done          chan struct{}
 	once          sync.Once
 	seq           atomic.Uint64
-	maxAttempts   int
-	onDeadLetter  func(ctx context.Context, dl DeadLetter[T])
+	retry         memoryRetry[T]
 
 	mu      sync.Mutex
 	closed  bool
@@ -49,17 +48,13 @@ func NewMemoryPipelineWithOptions[T any](bufferSize int, opts MemoryOptions[T]) 
 	if bufferSize < 0 {
 		bufferSize = 0
 	}
-	maxAttempts := opts.MaxAttempts
-	if maxAttempts < 1 {
-		maxAttempts = defaultMemoryMaxAttempts
-	}
-	return &MemoryPipeline[T]{
+	p := &MemoryPipeline[T]{
 		channel:       make(chan memoryMessage[T], bufferSize),
 		requeueNotify: make(chan struct{}, 1),
 		done:          make(chan struct{}),
-		maxAttempts:   maxAttempts,
-		onDeadLetter:  opts.OnDeadLetter,
 	}
+	p.retry = memoryRetry[T]{options: opts, enqueue: p.enqueueRetry}
+	return p
 }
 
 func (p *MemoryPipeline[T]) Submit(ctx context.Context, item T) error {
@@ -128,7 +123,7 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 			return nil, ErrClosed
 		}
 		if msg, ok := p.popRequeue(); ok {
-			return &memoryDelivery[T]{pipeline: p, msg: msg}, nil
+			return &memoryDelivery[T]{retry: &p.retry, msg: msg}, nil
 		}
 
 		select {
@@ -139,11 +134,11 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 		case <-p.done:
 			// Drain buffered deliveries before reporting ErrClosed.
 			if msg, ok := p.popRequeue(); ok {
-				return &memoryDelivery[T]{pipeline: p, msg: msg}, nil
+				return &memoryDelivery[T]{retry: &p.retry, msg: msg}, nil
 			}
 			select {
 			case msg := <-p.channel:
-				return &memoryDelivery[T]{pipeline: p, msg: msg}, nil
+				return &memoryDelivery[T]{retry: &p.retry, msg: msg}, nil
 			default:
 				return nil, ErrClosed
 			}
@@ -151,7 +146,7 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 			if !ok {
 				return nil, ErrClosed
 			}
-			return &memoryDelivery[T]{pipeline: p, msg: msg}, nil
+			return &memoryDelivery[T]{retry: &p.retry, msg: msg}, nil
 		}
 	}
 }
@@ -167,16 +162,15 @@ func (p *MemoryPipeline[T]) Close(ctx context.Context) error {
 	return nil
 }
 
-func (p *MemoryPipeline[T]) recordDeadLetter(ctx context.Context, dl DeadLetter[T]) {
-	if p.onDeadLetter != nil {
-		p.onDeadLetter(ctx, dl)
-	}
+type memoryRetry[T any] struct {
+	options MemoryOptions[T]
+	enqueue func(memoryMessage[T]) error
 }
 
 type memoryDelivery[T any] struct {
-	pipeline *MemoryPipeline[T]
-	msg      memoryMessage[T]
-	settled  atomic.Bool
+	retry   *memoryRetry[T]
+	msg     memoryMessage[T]
+	settled atomic.Bool
 }
 
 func (md *memoryDelivery[T]) ID() string {
@@ -200,8 +194,15 @@ func (md *memoryDelivery[T]) Nack(ctx context.Context, cause error) (bool, error
 	if !md.settled.CompareAndSwap(false, true) {
 		return false, nil
 	}
-	if md.msg.attempt >= md.pipeline.maxAttempts {
-		md.pipeline.recordDeadLetter(ctx, DeadLetter[T]{
+	maxAttempts := md.retry.options.MaxAttempts
+	if maxAttempts < 1 {
+		maxAttempts = defaultMemoryMaxAttempts
+	}
+	if md.msg.attempt >= maxAttempts {
+		if md.retry.options.OnDeadLetter == nil {
+			return false, nil
+		}
+		md.retry.options.OnDeadLetter(ctx, DeadLetter[T]{
 			ID:       md.msg.id,
 			Item:     md.msg.item,
 			Attempts: md.msg.attempt,
@@ -214,7 +215,7 @@ func (md *memoryDelivery[T]) Nack(ctx context.Context, cause error) (bool, error
 		item:    md.msg.item,
 		attempt: md.msg.attempt + 1,
 	}
-	if err := md.pipeline.enqueueRetry(next); err != nil {
+	if err := md.retry.enqueue(next); err != nil {
 		md.settled.Store(false)
 		return false, err
 	}

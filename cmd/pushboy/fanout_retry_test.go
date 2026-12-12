@@ -35,7 +35,7 @@ func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
 			job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New()}
 			attempts := 0
 			recorded := false
-			jobs := newPushJobPipeline(shutdownCtx, 1, func(ctx context.Context, tenantID uuid.UUID, jobID string) error {
+			jobs := newPushJobPipeline(shutdownCtx, 1, 1, func(ctx context.Context, tenantID uuid.UUID, jobID string) error {
 				if ctx.Err() != nil || tenantID != job.TenantID || jobID != job.ID || attempts != 3 || recorded {
 					t.Fatalf("unexpected terminal write for tenant %s, job %s, attempt %d, already recorded %t, context error %v", tenantID, jobID, attempts, recorded, ctx.Err())
 				}
@@ -56,7 +56,10 @@ func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
 				}
 				return nil
 			})
-			master.SetOnSettled(func(model.JobItem) { stopWorker() })
+			master.SetOnSettled(func(job model.JobItem) {
+				jobs.Complete(job.TenantID)
+				stopWorker()
+			})
 			if err := jobs.SubmitWithID(workerCtx, job.ID, job); err != nil {
 				t.Fatal(err)
 			}

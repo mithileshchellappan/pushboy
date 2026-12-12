@@ -111,7 +111,7 @@ func TestPushDispatcherReleasesReadersAndDrains(t *testing.T) {
 	store.retry.Store(true)
 	tracker := &pushTracking{}
 	d := NewPushDispatcher(NewPushFanout(store, 1, 64), tracker, 2)
-	jobs := pipeline.NewMemoryPipeline[model.JobItem](n)
+	jobs := pipeline.NewPushJobs(n, 1, pipeline.MemoryOptions[model.JobItem]{})
 	tasks := pipeline.NewMemoryPipeline[model.SendTask](3 * n)
 	for i := range n {
 		job := model.JobItem{ID: fmt.Sprint(i), TenantID: uuid.New()}
@@ -120,7 +120,7 @@ func TestPushDispatcherReleasesReadersAndDrains(t *testing.T) {
 		}
 	}
 	stopped := make(chan struct{})
-	go func() { d.Start(ctx, jobs, tasks, n); close(stopped) }()
+	go func() { d.Start(ctx, jobs, tasks); close(stopped) }()
 	loaded := map[string]bool{}
 	for range n {
 		select {
@@ -160,19 +160,33 @@ func TestPushDispatcherCancelsBusyJob(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	tracker := &pushTracking{}
-	store := &pushPageStore{reads: make(chan string, 1)}
+	store := &pushPageStore{reads: make(chan string, 2)}
 	d := NewPushDispatcher(NewPushFanout(store, 1, 8), tracker, 1)
 	tasks := pipeline.NewMemoryPipeline[model.SendTask](0)
-	jobs := pipeline.NewMemoryPipeline[model.JobItem](1)
-	if err := jobs.Submit(ctx, model.JobItem{ID: "busy", TenantID: uuid.New()}); err != nil {
-		t.Fatal(err)
+	const capacity = 16
+	jobs := pipeline.NewPushJobs(capacity, 1, pipeline.MemoryOptions[model.JobItem]{})
+	tenant := uuid.New()
+	for i := range capacity {
+		if err := jobs.Submit(ctx, model.JobItem{ID: fmt.Sprint(i), TenantID: tenant}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	stopped := make(chan struct{})
-	go func() { d.Start(ctx, jobs, tasks, 1); close(stopped) }()
+	go func() { d.Start(ctx, jobs, tasks); close(stopped) }()
 	timeout, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	delivery, err := tasks.Receive(timeout)
 	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		select {
+		case <-store.reads:
+		case <-timeout.Done():
+			t.Fatal("expected two active jobs before cancellation")
+		}
+	}
+	if err := jobs.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
@@ -182,7 +196,7 @@ func TestPushDispatcherCancelsBusyJob(t *testing.T) {
 		t.Fatal("cancellation stuck with one outstanding task")
 	}
 	d.TaskComplete(delivery.Get())
-	if tracker.finished.Load() != 1 || tracker.queued.Load() != 1 || tracker.completed.Load() != 1 {
+	if tracker.started.Load() != 2 || tracker.finished.Load() != 2 || tracker.queued.Load() != 1 || tracker.completed.Load() != 1 {
 		t.Fatal("unbalanced shutdown accounting")
 	}
 }
@@ -192,10 +206,10 @@ func TestPushDispatcherAdmitsNewTenantAtJobLimit(t *testing.T) {
 	store := &pushPageStore{reads: make(chan string, 3)}
 	tracker := &pushTracking{}
 	d := NewPushDispatcher(NewPushFanout(store, 1, 16), tracker, 1)
-	jobs := pipeline.NewMemoryPipeline[model.JobItem](1)
+	jobs := pipeline.NewPushJobs(1, 1, pipeline.MemoryOptions[model.JobItem]{})
 	tasks := pipeline.NewMemoryPipeline[model.SendTask](1)
 	stopped := make(chan struct{})
-	go func() { d.Start(ctx, jobs, tasks, 1); close(stopped) }()
+	go func() { d.Start(ctx, jobs, tasks); close(stopped) }()
 	defer func() { cancel(); <-stopped }()
 
 	tenant := uuid.New()
@@ -218,5 +232,62 @@ func TestPushDispatcherAdmitsNewTenantAtJobLimit(t *testing.T) {
 	}
 	if tracker.finished.Load() != 0 || tracker.queued.Load() > 1 {
 		t.Fatal("late tenant admission required finishing another job or overfilling the sender")
+	}
+}
+
+func TestPushDispatcherBypassesDeepTenantBacklog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	const capacity = 32
+	store := &pushPageStore{reads: make(chan string, capacity+3)}
+	tracker := &pushTracking{}
+	d := NewPushDispatcher(NewPushFanout(store, 1, 64), tracker, 1)
+	jobs := pipeline.NewPushJobs(capacity, 1, pipeline.MemoryOptions[model.JobItem]{})
+	tasks := pipeline.NewMemoryPipeline[model.SendTask](1)
+	stopped := make(chan struct{})
+	go func() { d.Start(ctx, jobs, tasks); close(stopped) }()
+	defer func() { cancel(); <-stopped }()
+
+	tenant := uuid.New()
+	for i := 0; i < capacity+2; i++ {
+		job := model.JobItem{ID: fmt.Sprint(i), TenantID: tenant}
+		if err := jobs.Submit(ctx, job); err != nil {
+			t.Fatalf("submit job %d: %v", i, err)
+		}
+	}
+	if err := jobs.Submit(ctx, model.JobItem{ID: "late", TenantID: uuid.New()}); err != nil {
+		t.Fatalf("late tenant blocked by pending jobs: %v", err)
+	}
+	seen := map[string]bool{}
+	for range 3 {
+		select {
+		case id := <-store.reads:
+			seen[id] = true
+		case <-ctx.Done():
+			t.Fatalf("admitted only %v", seen)
+		}
+	}
+	if !seen["0"] || !seen["1"] || !seen["late"] || tracker.started.Load() != 3 || tracker.queued.Load() > 1 {
+		t.Fatalf("admitted %v, %d fanouts, %d sends", seen, tracker.started.Load(), tracker.queued.Load())
+	}
+	if err := jobs.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	completed := map[string]bool{}
+	for range 3 * (capacity + 3) {
+		delivery, err := tasks.Receive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := delivery.Get()
+		completed[task.Job.ID+"-"+task.Target.ReceiptID] = true
+		d.TaskComplete(task)
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("dispatcher did not drain pending jobs")
+	}
+	if len(completed) != 3*(capacity+3) || tracker.finished.Load() != capacity+3 {
+		t.Fatalf("%d unique tasks, %d completed jobs", len(completed), tracker.finished.Load())
 	}
 }

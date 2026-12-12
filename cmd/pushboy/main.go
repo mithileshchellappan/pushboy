@@ -101,7 +101,7 @@ func main() {
 	}
 	tenantRoutes := dispatch.NewTenantChannelRouter(tenantProviders, cfg)
 
-	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, store.RecordTenantPushFanoutFailure)
+	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, cfg.WorkerCount, store.RecordTenantPushFanoutFailure)
 	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](min(cfg.TaskQueueSize, cfg.SenderCount))
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
@@ -124,7 +124,7 @@ func main() {
 	masterWg.Add(1)
 	go func() {
 		defer masterWg.Done()
-		dispatcher.Start(workerCtx, jobPipeline, taskPipeline, cfg.JobQueueSize)
+		dispatcher.Start(workerCtx, jobPipeline, taskPipeline)
 	}()
 
 	for range cfg.SenderCount {
@@ -189,8 +189,8 @@ func main() {
 	log.Println("Pushboy exiting. See ya!")
 }
 
-func newPushJobPipeline(shutdownCtx context.Context, size int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.MemoryPipeline[model.JobItem] {
-	return pipeline.NewMemoryPipelineWithOptions(size, pipeline.MemoryOptions[model.JobItem]{
+func newPushJobPipeline(shutdownCtx context.Context, size, readers int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.PushJobs {
+	return pipeline.NewPushJobs(size, readers, pipeline.MemoryOptions[model.JobItem]{
 		OnDeadLetter: func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
 			if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublicationAcknowledgement) {
 				return
