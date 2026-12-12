@@ -369,7 +369,7 @@ func tenantPushEligibility(installationLock, membershipFilter, registrationLock,
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 				AND p.credential_version = t.credential_version AND p.enabled AND NOT p.authorization_failed
 			%s
-		), eligible AS (
+		), eligible AS MATERIALIZED (
 			SELECT r.* FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
 			%s
 		)
