@@ -1382,10 +1382,10 @@ func TestPostgresTenantPushClaimsWaitingSenders(t *testing.T) {
 				}
 			}
 			stop()
+			store.pushSlots.Release(slots)
 			if r := <-replies[4]; !errors.Is(r.err, context.Canceled) {
 				t.Fatalf("canceled sender = %+v", r)
 			}
-			store.pushSlots.Release(slots)
 			for i, reply := range replies[:4] {
 				got := <-reply
 				switch {

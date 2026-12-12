@@ -396,6 +396,7 @@ type pushClaimKey struct {
 }
 
 type pushClaimResult struct {
+	ctx     context.Context
 	claim   uuid.UUID
 	attempt TenantPushAttempt
 	err     error
@@ -422,7 +423,7 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 
 	// Only batch senders already waiting for a query slot. Never preclaim a queued page.
 	key := pushClaimKey{tenantID, jobID}
-	result := &pushClaimResult{claim: claimID}
+	result := &pushClaimResult{ctx: ctx, claim: claimID}
 	s.claimsMu.Lock()
 	batch := s.waitingClaims[key]
 	leader := batch == nil || len(batch.claims) >= pushClaimBatchLimit || batch.claims[receiptID] != nil
@@ -462,13 +463,19 @@ func (s *PostgresStore) claimWaiting(ctx context.Context, key pushClaimKey, batc
 	if s.waitingClaims[key] == batch {
 		delete(s.waitingClaims, key)
 	}
+	for id, r := range batch.claims {
+		if e := r.ctx.Err(); e != nil {
+			r.err = e
+			delete(batch.claims, id)
+		}
+	}
 	batch.started = true
 	s.claimsMu.Unlock()
 	if err != nil {
 		return err
 	}
 	defer s.pushSlots.Release(1)
-	if len(batch.claims) == 1 {
+	if len(batch.claims) <= 1 {
 		for id, r := range batch.claims {
 			r.attempt, r.err = s.claimOne(ctx, key.tenant, key.job, id, r.claim)
 		}
@@ -481,6 +488,29 @@ func (s *PostgresStore) claimWaiting(ctx context.Context, key pushClaimKey, batc
 		claims = append(claims, r.claim)
 		r.err = ErrTenantPushRecipientDone
 	}
+	if err := s.claimGroup(ctx, key, batch, ids, claims); err != nil {
+		return err
+	}
+	// A transaction waiting on a job lock can miss claims committed during the wait.
+	ids, claims = ids[:0], claims[:0]
+	for id, r := range batch.claims {
+		if errors.Is(r.err, ErrTenantPushRecipientDone) {
+			ids = append(ids, id)
+			claims = append(claims, r.claim)
+		}
+	}
+	if len(ids) > 0 {
+		if err := s.claimGroup(ctx, key, batch, ids, claims); err != nil {
+			for _, id := range ids {
+				batch.claims[id].attempt = TenantPushAttempt{}
+				batch.claims[id].err = err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *PostgresStore) claimGroup(ctx context.Context, key pushClaimKey, batch *pushClaimBatch, ids []string, claims []uuid.UUID) error {
 	rows, err := s.pushBatchClaim.QueryContext(ctx, key.tenant, key.job, pq.Array(ids), pq.Array(claims))
 	if err != nil {
 		return fmt.Errorf("claim push recipients: %w", err)
@@ -499,11 +529,6 @@ func (s *PostgresStore) claimWaiting(ctx context.Context, key pushClaimKey, batc
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("commit push claims: %w", err)
-	}
-	for id, r := range batch.claims {
-		if errors.Is(r.err, ErrTenantPushRecipientDone) {
-			r.attempt, r.err = s.claimOne(ctx, key.tenant, key.job, id, r.claim)
-		}
 	}
 	return nil
 }
