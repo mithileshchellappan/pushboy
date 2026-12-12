@@ -299,22 +299,23 @@ const tenantPushMembershipFilter = `WHERE d.tenant_topic_id IS NULL OR EXISTS (
 				%s
 			)`
 
-const tenantPushRecipientColumns = `r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
+const tenantPushRecipientColumns = `r.id AS receipt_id, r.claim_id, r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
 				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id,
 				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid`
 
 const tenantPushReadReceipt = `
 		WITH receipt AS MATERIALIZED (
-			SELECT job_id, tenant_id, device_id, ownership_version, token_id, registration_id, registration_version,
-				provider_config_id, credential_version, normal_membership_id, user_uid, claim_id, status
+			SELECT id, job_id, tenant_id, device_id, ownership_version, token_id, registration_id, registration_version,
+				provider_config_id, credential_version, normal_membership_id, user_uid, claim_id
 			FROM delivery_receipts
-			WHERE tenant_id = $1 AND job_id = $2 AND id = $3
+			WHERE tenant_id = $1 AND job_id = $2 AND status = 'SENDING' AND %s
 		), recipient AS MATERIALIZED (
 			SELECT ` + tenantPushRecipientColumns + `
 			FROM receipt r
 			JOIN publish_jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id
-			WHERE r.claim_id = $4 AND r.status = 'SENDING'
 		), `
+
+const selectPushAttempt = "SELECT token, platform, id, credential_version, registration_version FROM eligible"
 
 var (
 	tenantPushClaim = `
@@ -329,12 +330,19 @@ var (
 				AND ((r.status = 'PENDING' AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED'))
 					OR (r.status = 'SENDING' AND r.claim_id = $4))
 			RETURNING ` + tenantPushRecipientColumns + `
-		), eligible AS (
-			WITH ` + tenantPushEligibility("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "") + `
-		)
-		SELECT e.* FROM recipient LEFT JOIN eligible e ON true`
-	tenantPushAdmissionSelect    = tenantPushReadReceipt + tenantPushEligibility("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
-	tenantPushInvalidationSelect = tenantPushReadReceipt + tenantPushEligibility("FOR SHARE OF d", "", "FOR NO KEY UPDATE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
+		), ` + tenantPushEligibility("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "") + `
+		SELECT e.token, e.platform, e.id, e.credential_version, e.registration_version
+		FROM recipient r LEFT JOIN eligible e ON e.receipt_id = r.receipt_id`
+	tenantPushAdmissionSelect = fmt.Sprintf(tenantPushReadReceipt, "id = $3 AND claim_id = $4") +
+		tenantPushEligibility("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a") + selectPushAttempt
+	tenantPushBatchInvalidation = fmt.Sprintf(tenantPushReadReceipt, "(id, claim_id) IN (SELECT * FROM unnest($3::text[], $4::uuid[]))") +
+		tenantPushEligibility("ORDER BY d.id FOR SHARE OF d", "", "ORDER BY t.id FOR NO KEY UPDATE OF t", "ORDER BY p.id FOR SHARE OF p", "FOR SHARE OF a") +
+		`UPDATE tokens t SET is_deleted = TRUE, invalidated_at = clock_timestamp(), invalidation_reason = 'provider_invalid_token'
+		FROM eligible e JOIN unnest($3::text[], $4::uuid[], $5::bigint[], $6::timestamptz[]) AS i(id, claim_id, version, cutoff)
+			ON i.id = e.receipt_id AND i.claim_id = e.claim_id
+		WHERE t.tenant_id = $1 AND t.id = e.token_id AND t.provider_config_id = e.id
+			AND t.superseded_at IS NULL AND NOT t.is_deleted AND t.registration_version = i.version
+			AND (i.cutoff IS NULL OR t.registration_confirmed_at <= i.cutoff)`
 )
 
 func tenantPushEligibility(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
@@ -344,7 +352,7 @@ func tenantPushEligibility(installationLock, membershipFilter, registrationLock,
 				AND d.ownership_version = r.ownership_version AND d.retired_at IS NULL
 			%s
 		), registration AS MATERIALIZED (
-			SELECT d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform, t.registration_version
+			SELECT d.receipt_id, d.claim_id, d.token_id, d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform, t.registration_version
 			FROM installation d
 			JOIN tokens t ON t.id = d.token_id AND t.tenant_id = d.tenant_id AND t.device_id = d.device_id
 				AND t.registration_id = d.registration_id
@@ -353,15 +361,16 @@ func tenantPushEligibility(installationLock, membershipFilter, registrationLock,
 			%s
 			%s
 		), route AS MATERIALIZED (
-			SELECT t.tenant_id, t.token, t.platform, p.id, p.credential_version, t.registration_version
+			SELECT t.receipt_id, t.claim_id, t.token_id, t.tenant_id, t.token, t.platform, p.id, p.credential_version, t.registration_version
 			FROM registration t
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 				AND p.credential_version = t.credential_version AND p.enabled AND NOT p.authorization_failed
 			%s
+		), eligible AS (
+			SELECT r.* FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
+			%s
 		)
-		SELECT r.token, r.platform, r.id, r.credential_version, r.registration_version
-		FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
-		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock)
+		`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock)
 }
 
 func scanTenantPushAttempt(row *sql.Row, tenantID uuid.UUID) (TenantPushAttempt, error) {
