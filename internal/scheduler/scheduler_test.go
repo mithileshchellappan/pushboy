@@ -215,6 +215,39 @@ func TestScheduledPushChecksNextDeadlineAfterPublicationFailure(t *testing.T) {
 	}
 }
 
+func TestScheduledPushRetriesWhenEarliestJobIsLocked(t *testing.T) {
+	pipe := &fakeJobPipeline{}
+	drained := make(chan struct{}, 1)
+	fetches := 0
+	store := &fakeSchedulerStore{
+		onNext: func() (time.Duration, bool, error) {
+			if fetches == 2 {
+				drained <- struct{}{}
+				return 0, false, nil
+			}
+			return -time.Second, true, nil
+		},
+		onFetch: func() ([]storage.PublishJob, error) {
+			fetches++
+			if fetches == 1 {
+				return nil, nil
+			}
+			return []storage.PublishJob{{ID: "unlocked", TenantID: uuid.New()}}, nil
+		},
+	}
+	s := New(store, pipe, 10)
+	s.Start(t.Context())
+	defer s.Stop()
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("a locked job delayed an unrelated scheduled push until the recovery poll")
+	}
+	if !reflect.DeepEqual(pipe.ids, []string{"unlocked"}) {
+		t.Fatalf("submitted %v", pipe.ids)
+	}
+}
+
 func TestScheduledPushBacksOffOnFailure(t *testing.T) {
 	for _, failure := range []string{"deadline", "promotion", "locked"} {
 		t.Run(failure, func(t *testing.T) {

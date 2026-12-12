@@ -294,8 +294,14 @@ func (s *Scheduler) runScheduled(ctx context.Context) {
 				log.Printf("Error checking next scheduled push: %v", err)
 			}
 		case found && delay <= 0:
-			if s.processScheduledJobs(ctx) {
+			promoted, err := s.processScheduledJobs(ctx)
+			if err != nil {
+				log.Printf("Error starting scheduled jobs: %v", err)
+			} else if promoted {
 				continue
+			} else {
+				// SKIP LOCKED can temporarily hide every due job.
+				wait = 200 * time.Millisecond
 			}
 		case found:
 			wait = min(delay, interval)
@@ -311,19 +317,18 @@ func (s *Scheduler) runScheduled(ctx context.Context) {
 	}
 }
 
-func (s *Scheduler) processScheduledJobs(ctx context.Context) bool {
+func (s *Scheduler) processScheduledJobs(ctx context.Context) (bool, error) {
 	progress := false
 	for {
 		if s.stopping(ctx) {
-			return false
+			return false, nil
 		}
 		jobs, err := s.store.GetScheduledJobs(ctx)
 		if err != nil {
-			log.Printf("Error starting scheduled jobs: %v", err)
-			return false
+			return false, err
 		}
 		if len(jobs) == 0 {
-			return progress
+			return progress, nil
 		}
 		progress = true
 
@@ -340,7 +345,7 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) bool {
 
 			if err := PublishPushJob(ctx, s.store, s.jobPipeline, jobItem, s.submitTimeout); err != nil {
 				if s.stopping(ctx) {
-					return false
+					return false, nil
 				}
 				log.Printf("Scheduled push fast-path publication (job=%s): %v", job.ID, err)
 				submitFailed = true
@@ -348,7 +353,7 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) bool {
 		}
 		if submitFailed || len(jobs) < storage.ScheduledJobsBatchLimit {
 			// Promotion commits durable handoffs before fast-path publication.
-			return true
+			return true, nil
 		}
 	}
 }
