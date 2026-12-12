@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -65,31 +66,20 @@ func (d *PushDispatcher) runJob(ctx context.Context, job model.JobItem, emit fun
 	})
 }
 
-func (d *PushDispatcher) Start(ctx context.Context, jobs pipeline.Pipeline[model.JobItem], tasks pipeline.Pipeline[model.SendTask], maxJobs int) {
+func (d *PushDispatcher) Start(ctx context.Context, jobs *pipeline.PushJobs, tasks pipeline.Pipeline[model.SendTask]) {
 	master := NewMaster(jobs, tasks, d.runJob)
 	master.SetOnStart(func(j model.JobItem) { d.tracker.FanoutStarted(j.ID) })
-	master.SetOnSettled(func(j model.JobItem) { d.tracker.FanoutComplete(j.ID) })
-	go d.admit(ctx, &master, max(maxJobs, 2*cap(d.fanout.readers)))
+	master.SetOnSettled(func(j model.JobItem) {
+		d.tracker.FanoutComplete(j.ID)
+		jobs.Complete(j.TenantID)
+	})
+	go d.admit(ctx, &master)
 	d.dispatch(ctx)
 }
 
-func (d *PushDispatcher) admit(ctx context.Context, master *MasterWorker[model.JobItem, model.SendTask], limit int) {
-	defer close(d.ready)
-	finished := make(chan uuid.UUID, limit+1)
-	tenants := make(map[uuid.UUID]int)
-	active := 0
-	wait := func() {
-		id := <-finished
-		active--
-		tenants[id]--
-		if tenants[id] == 0 {
-			delete(tenants, id)
-		}
-	}
+func (d *PushDispatcher) admit(ctx context.Context, master *MasterWorker[model.JobItem, model.SendTask]) {
+	var active sync.WaitGroup
 	for {
-		if active > limit {
-			wait()
-		}
 		delivery, err := master.jobPipeline.Receive(ctx)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, pipeline.ErrClosed) {
@@ -98,21 +88,14 @@ func (d *PushDispatcher) admit(ctx context.Context, master *MasterWorker[model.J
 			log.Printf("Receive push job: %v", err)
 			continue
 		}
-		id := delivery.Get().TenantID
-		// Only a tenant without an active job can borrow the extra fanout slot.
-		if active == limit && tenants[id] != 0 {
-			wait()
-		}
-		active++
-		tenants[id]++
+		active.Add(1)
 		go func() {
+			defer active.Done()
 			master.handle(ctx, delivery)
-			finished <- id
 		}()
 	}
-	for active > 0 {
-		wait()
-	}
+	active.Wait()
+	close(d.ready)
 }
 
 func (d *PushDispatcher) dispatch(ctx context.Context) {
