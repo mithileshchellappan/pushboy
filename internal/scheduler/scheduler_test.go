@@ -28,7 +28,9 @@ func TestProcessScheduledJobsEnqueuesReturnedJobs(t *testing.T) {
 	jobPipeline := &fakeJobPipeline{}
 	s := New(store, jobPipeline, 10)
 
-	s.processScheduledJobs(context.Background())
+	if promoted, err := s.processScheduledJobs(context.Background()); err != nil || !promoted {
+		t.Fatalf("promotion result = %t, %v", promoted, err)
+	}
 
 	want := []model.JobItem{
 
@@ -50,7 +52,9 @@ func TestProcessScheduledJobsFetchErrorDoesNotEnqueue(t *testing.T) {
 	jobPipeline := &fakeJobPipeline{}
 	s := New(store, jobPipeline, 10)
 
-	s.processScheduledJobs(context.Background())
+	if promoted, err := s.processScheduledJobs(context.Background()); !errors.Is(err, store.getScheduledErr) || promoted {
+		t.Fatalf("promotion result = %t, %v", promoted, err)
+	}
 
 	if len(jobPipeline.submitted) != 0 {
 		t.Fatalf("submitted jobs = %#v, want none", jobPipeline.submitted)
@@ -68,7 +72,9 @@ func TestProcessScheduledJobsRecordsHandoffFailureWhenSubmitFails(t *testing.T) 
 	jobPipeline := &fakeJobPipeline{submitErr: errors.New("queue closed")}
 	s := New(store, jobPipeline, 10)
 
-	s.processScheduledJobs(context.Background())
+	if promoted, err := s.processScheduledJobs(context.Background()); err != nil || !promoted {
+		t.Fatalf("promotion result = %t, %v", promoted, err)
+	}
 
 	if len(store.failedHandoffs) != 1 || len(store.claimedJobs) != 1 || store.claimedJobs[0] != "scoped" {
 		t.Fatalf("unexpected failed jobs %#v", store.failedHandoffs)
@@ -95,7 +101,9 @@ func TestProcessScheduledJobsDrainsFullBurstBatches(t *testing.T) {
 	}
 	pipe := &fakeJobPipeline{}
 	s := New(store, pipe, 10)
-	s.processScheduledJobs(context.Background())
+	if promoted, err := s.processScheduledJobs(context.Background()); err != nil || !promoted {
+		t.Fatalf("promotion result = %t, %v", promoted, err)
+	}
 
 	if fetches != 2 {
 		t.Fatalf("fetches = %d, want 2", fetches)
@@ -373,7 +381,9 @@ func TestProcessScheduledJobsSkipsFailWhenStopping(t *testing.T) {
 		submitErr: context.Canceled,
 	}
 	s := New(store, pipe, 10)
-	s.processScheduledJobs(ctx)
+	if promoted, err := s.processScheduledJobs(ctx); err != nil || promoted {
+		t.Fatalf("promotion while stopping = %t, %v", promoted, err)
+	}
 
 	if len(store.failedHandoffs) != 0 {
 		t.Fatalf("status updates = %#v, want none when stopping so crash recovery can pick it up", store.failedHandoffs)
