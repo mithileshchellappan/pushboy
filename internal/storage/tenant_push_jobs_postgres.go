@@ -103,7 +103,7 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 				u.normal_membership_id
 			FROM target_users u
 			JOIN tenant_devices d ON d.tenant_id = $1 AND d.user_uid = u.uid AND d.retired_at IS NULL
-		), audience AS (
+		), audience AS MATERIALIZED (
 			SELECT row_number() OVER ()::integer AS ordinal, t.id AS token_id, d.id AS device_id,
 				d.ownership_version, t.registration_id, t.registration_version, p.id AS provider_config_id,
 				p.credential_version, d.user_uid, d.normal_membership_id, route.skip_reason
@@ -114,11 +114,6 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 				SELECT CASE WHEN NOT p.enabled THEN $5::text WHEN p.authorization_failed THEN $6::text END AS skip_reason
 			) route
 			WHERE t.superseded_at IS NULL AND NOT t.is_deleted
-		), batches AS (
-			SELECT (ordinal - 1) / 512 AS page, max(ordinal) AS last_ordinal, skip_reason,
-				array_agg(ROW(ordinal, token_id, device_id, ownership_version, registration_id, registration_version,
-					provider_config_id, credential_version, user_uid, normal_membership_id)::topic_push_recipient) AS recipients
-			FROM audience GROUP BY (ordinal - 1) / 512, skip_reason
 		), receipts AS (
 			INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
 				ownership_version, registration_id, registration_version, provider_config_id, credential_version,
@@ -128,13 +123,17 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 				skip_reason, CASE WHEN skip_reason IS NOT NULL THEN statement_timestamp() END,
 				$1, device_id, ownership_version, registration_id, registration_version, provider_config_id,
 				credential_version, user_uid, normal_membership_id
-			FROM batches b CROSS JOIN LATERAL unnest(b.recipients) r
-			WHERE $2 IS NOT NULL OR b.page = 0 OR skip_reason IS NOT NULL
+			FROM audience
+			WHERE $2 IS NOT NULL OR ordinal <= 512 OR skip_reason IS NOT NULL
 			RETURNING status
 		), pages AS (
 			INSERT INTO topic_push_pages (tenant_id, job_id, last_id, recipients)
-			SELECT $1, $4, topic_push_receipt_id($4, last_ordinal), recipients
-			FROM batches WHERE $2 IS NULL AND page > 0 AND skip_reason IS NULL
+			SELECT $1, $4, topic_push_receipt_id($4, max(ordinal)),
+				array_agg(ROW(ordinal, token_id, device_id, ownership_version, registration_id, registration_version,
+					provider_config_id, credential_version, user_uid, normal_membership_id)::topic_push_recipient)
+			FROM audience
+			WHERE $2 IS NULL AND ordinal > 512 AND skip_reason IS NULL
+			GROUP BY (ordinal - 1) / 512
 			RETURNING cardinality(recipients) AS n
 		), counts AS (
 			SELECT count(*) + COALESCE((SELECT sum(n) FROM pages), 0) AS total,
