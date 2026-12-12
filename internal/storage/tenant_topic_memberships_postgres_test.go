@@ -75,6 +75,13 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	checkCount := func(want int64) {
+		t.Helper()
+		topic, err := store.GetTenantTopic(ctx, tenantID, "alerts")
+		if err != nil || topic.NormalSubscriberCount != want {
+			t.Fatalf("subscriber count = %d, want %d: %v", topic.NormalSubscriberCount, want, err)
+		}
+	}
 	for _, subscribed := range []bool{true, false} {
 		lanes := []string{TopicMembershipLaneNormal, TopicMembershipLaneLiveActivity}
 		results := make([]error, len(lanes))
@@ -91,6 +98,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 			t.Fatal(err)
 		}
 		if subscribed {
+			checkCount(1)
 			if len(memberships) != 1 || memberships[0].NormalSubscribedAt == nil || memberships[0].LiveActivitySubscribedAt == nil {
 				t.Fatalf("concurrent subscriptions: %+v", memberships)
 			}
@@ -99,9 +107,11 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 		}
 	}
 
+	checkCount(0)
 	if err := store.SetTenantTopicMembership(ctx, tenantID, user.UID, "alerts", TopicMembershipLaneNormal, true); err != nil {
 		t.Fatal(err)
 	}
+	checkCount(1)
 	var deleteErr, subscribeErr error
 	runConcurrently(2, func(i int) {
 		if i == 0 {
@@ -113,6 +123,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 	if deleteErr != nil || (subscribeErr != nil && !errors.Is(subscribeErr, Errors.NotFound)) {
 		t.Fatalf("concurrent user deletion: delete = %v, subscribe = %v", deleteErr, subscribeErr)
 	}
+	checkCount(0)
 	var count int
 	if err := store.db.QueryRowContext(ctx, `
 		SELECT count(*) FROM user_topic_subscriptions WHERE tenant_id = $1 AND user_uid = $2

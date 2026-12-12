@@ -68,10 +68,11 @@ func TestTenantTopicCRUD(t *testing.T) {
 		topics    = "/v1/topics"
 		topic     = topics + "/release%2F%25notes"
 		body      = `{"id":"release/%notes","name":"Release notes"}`
-		topicJSON = `{"ID":"release/%notes","Name":"Release notes"}`
+		topicJSON = `{"ID":"release/%notes","Name":"Release notes","NormalSubscriberCount":0}`
 	)
 	request(http.MethodGet, topics, "", "", http.StatusUnauthorized)
 	request(http.MethodPost, topics, readKey, body, http.StatusForbidden)
+	request(http.MethodPost, topics, a, `{"id":"test","name":"Test","NormalSubscriberCount":100}`, http.StatusBadRequest)
 	request(http.MethodGet, topics+"/"+legacy.ID, a, "", http.StatusNotFound)
 	request(http.MethodPost, topics+"/"+legacy.ID+"/publish", a, `{"title":"Legacy topic"}`, http.StatusNotFound)
 	if got := request(http.MethodPost, topics, a, body, http.StatusCreated); got != topicJSON {
@@ -87,10 +88,26 @@ func TestTenantTopicCRUD(t *testing.T) {
 	request(http.MethodPost, topics, a, `{"id":"release/%notes","name":"Other name"}`, http.StatusConflict)
 	request(http.MethodPost, topics, b, `{"id":"other-id","name":"Release notes"}`, http.StatusConflict)
 
-	var list []storage.Topic
-	got := request(http.MethodGet, topics, readKey, "", http.StatusOK)
-	if err := json.Unmarshal([]byte(got), &list); err != nil || len(list) != 1 || list[0].ID != "release/%notes" {
-		t.Fatalf("first tenant topics = %s, err = %v", got, err)
+	user, err := store.CreateTenantUser(ctx, actor.TenantID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	membership := "/v1/users/" + user.UID.String() + "/topics/release%2F%25notes"
+	request(http.MethodPut, membership+"?lane=liveActivity", a, "", http.StatusNoContent)
+	if got := request(http.MethodGet, topic, readKey, "", http.StatusOK); got != topicJSON {
+		t.Fatalf("live-activity-only subscription changed normal count: %s", got)
+	}
+	request(http.MethodPut, membership, a, "", http.StatusNoContent)
+	request(http.MethodPut, membership, a, "", http.StatusNoContent)
+	const subscribed = `{"ID":"release/%notes","Name":"Release notes","NormalSubscriberCount":1}`
+	if got := request(http.MethodGet, topic, readKey, "", http.StatusOK); got != subscribed {
+		t.Fatalf("topic after subscription = %s, want %s", got, subscribed)
+	}
+	if got := request(http.MethodGet, topics, readKey, "", http.StatusOK); got != "["+subscribed+"]" {
+		t.Fatalf("first tenant topics = %s", got)
+	}
+	if got := request(http.MethodGet, topic, b, "", http.StatusOK); got != topicJSON {
+		t.Fatalf("subscription leaked to another tenant: %s", got)
 	}
 	request(http.MethodDelete, topic, readKey, "", http.StatusForbidden)
 	request(http.MethodDelete, topic, a, "", http.StatusNoContent)

@@ -2484,7 +2484,7 @@ components:
 
     Topic:
       type: object
-      required: [ID, Name]
+      required: [ID, Name, NormalSubscriberCount]
       properties:
         ID:
           type: string
@@ -2492,6 +2492,12 @@ components:
         Name:
           type: string
           example: Broadcast
+        NormalSubscriberCount:
+          type: integer
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: Users subscribed to normal push. Each user counts once, even with no devices. A publish job counts eligible device registrations separately.
 
     TopicMembership:
       type: object

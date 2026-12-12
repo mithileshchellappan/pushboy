@@ -64,6 +64,8 @@ Use a tenant server key from a trusted backend. The setup guide covers [creating
 <details>
 <summary>Create a topic</summary>
 
+Topic creation, detail and list responses include `NormalSubscriberCount`. This counts each user subscribed to normal push once, regardless of how many devices they have. Users subscribed only to Live Activities are excluded.
+
 ```bash
 curl -X POST http://localhost:8080/v1/topics \
   -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" \

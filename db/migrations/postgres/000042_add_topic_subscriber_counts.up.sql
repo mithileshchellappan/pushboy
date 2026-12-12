@@ -1,0 +1,61 @@
+BEGIN;
+
+LOCK TABLE user_topic_subscriptions IN SHARE ROW EXCLUSIVE MODE;
+
+CREATE TABLE topic_subscriber_counts (
+    tenant_id UUID NOT NULL,
+    topic_id TEXT NOT NULL,
+    shard SMALLINT NOT NULL CHECK (shard BETWEEN 0 AND 15),
+    subscribers BIGINT NOT NULL CHECK (subscribers >= 0),
+    PRIMARY KEY (tenant_id, topic_id, shard),
+    FOREIGN KEY (tenant_id, topic_id) REFERENCES topics(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE FUNCTION topic_subscriber_shard(UUID) RETURNS SMALLINT LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT (get_byte(uuid_send($1), 15) % 16)::smallint;
+$$;
+
+INSERT INTO topic_subscriber_counts (tenant_id, topic_id, shard, subscribers)
+SELECT tenant_id, topic_id, topic_subscriber_shard(user_uid), count(*)
+FROM user_topic_subscriptions
+WHERE tenant_id IS NOT NULL AND normal_subscribed_at IS NOT NULL
+GROUP BY 1, 2, 3;
+
+CREATE FUNCTION update_topic_subscriber_counts() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        UPDATE topic_subscriber_counts c
+        SET subscribers = c.subscribers - removed.n
+        FROM (
+            SELECT tenant_id, topic_id, topic_subscriber_shard(user_uid) AS shard, count(*) AS n
+            FROM old_memberships
+            WHERE tenant_id IS NOT NULL AND normal_subscribed_at IS NOT NULL
+            GROUP BY 1, 2, 3
+        ) removed
+        WHERE c.tenant_id = removed.tenant_id AND c.topic_id = removed.topic_id AND c.shard = removed.shard;
+    END IF;
+
+    IF TG_OP <> 'DELETE' THEN
+        INSERT INTO topic_subscriber_counts (tenant_id, topic_id, shard, subscribers)
+        SELECT tenant_id, topic_id, topic_subscriber_shard(user_uid), count(*)
+        FROM new_memberships
+        WHERE tenant_id IS NOT NULL AND normal_subscribed_at IS NOT NULL
+        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+        ON CONFLICT (tenant_id, topic_id, shard) DO UPDATE
+        SET subscribers = topic_subscriber_counts.subscribers + EXCLUDED.subscribers;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER count_topic_subscribers_insert AFTER INSERT ON user_topic_subscriptions
+    REFERENCING NEW TABLE AS new_memberships
+    FOR EACH STATEMENT EXECUTE FUNCTION update_topic_subscriber_counts();
+CREATE TRIGGER count_topic_subscribers_update AFTER UPDATE ON user_topic_subscriptions
+    REFERENCING OLD TABLE AS old_memberships NEW TABLE AS new_memberships
+    FOR EACH STATEMENT EXECUTE FUNCTION update_topic_subscriber_counts();
+CREATE TRIGGER count_topic_subscribers_delete AFTER DELETE ON user_topic_subscriptions
+    REFERENCING OLD TABLE AS old_memberships
+    FOR EACH STATEMENT EXECUTE FUNCTION update_topic_subscriber_counts();
+
+COMMIT;
