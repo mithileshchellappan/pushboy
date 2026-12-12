@@ -81,6 +81,7 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 
 	var calls, createsA, broadcastsA atomic.Int32
 	var rejectNextBroadcast atomic.Bool
+	var broadcastSize atomic.Int64
 	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch {
@@ -100,6 +101,7 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 			r.Header.Get("apns-push-type") == "liveactivity" &&
 			r.Header.Get("apns-topic") == "":
 			broadcastsA.Add(1)
+			broadcastSize.Store(r.ContentLength)
 			if got := r.Header.Get("apns-expiration"); got != "0" {
 				t.Errorf("broadcast apns-expiration = %q, want 0", got)
 			}
@@ -222,6 +224,9 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		`{"payload":{"lap":2},"options":{"expiration":"not-a-time"}}`,
 		`{"payload":{"lap":2},"options":{"expiration":""}}`,
 		`{"payload":{"lap":2},"options":{"expiration":" \t"}}`,
+		`{"payload":{"lap":2},"options":{"ttl":60}}`,
+		`{"payload":{"lap":2},"options":{"expiration":"2030-01-01T00:00:00Z"}}`,
+		`{"payload":{"lap":2},"options":{"expiration":0.5}}`,
 		`{"payload":{"lap":2},"options":{"ttl":-1}}`,
 		`{"payload":{"lap":2},"options":{"expiration":1700000000,"ttl":-1}}`,
 	} {
@@ -229,11 +234,28 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		request(http.MethodPost, path+"/end", a.key, invalid, http.StatusBadRequest)
 	}
 
-	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"expiration":null,"ttl":60,"timestamp":"","staleDate":" ","dismissalDate":"\t"}}`, http.StatusOK)
+	for _, action := range []string{"/update", "/end"} {
+		alert := "x"
+		send := func(status int) {
+			body := fmt.Sprintf(`{"payload":{"lap":2},"options":{"alert":{"body":%q},"timestamp":1700000000}}`, alert)
+			request(http.MethodPost, path+action, a.key, body, status)
+		}
+		send(http.StatusOK)
+		alert += strings.Repeat("x", 5120-int(broadcastSize.Load()))
+		send(http.StatusOK)
+		if got := broadcastSize.Load(); got != 5120 {
+			t.Fatalf("%s broadcast body was %d bytes, want 5120", action, got)
+		}
+		alert += "x"
+		send(http.StatusRequestEntityTooLarge)
+		alert = strings.Repeat("x", maxTenantObjectRequestBytes)
+		send(http.StatusRequestEntityTooLarge)
+	}
+	updateResp := request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":2},"options":{"expiration":null,"ttl":0,"timestamp":"","staleDate":" ","dismissalDate":"\t"}}`, http.StatusOK)
 	if !strings.Contains(updateResp, `"channelId":"channel-a"`) || !strings.Contains(updateResp, `"action":"update"`) || !strings.Contains(updateResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast update response: %s", updateResp)
 	}
-	endResp := request(http.MethodPost, path+"/end", a.key, `{"payload":{"lap":5},"options":{"expiration":"2030-01-01T00:00:00Z","ttl":0}}`, http.StatusOK)
+	endResp := request(http.MethodPost, path+"/end", a.key, `{"payload":{"lap":5},"options":{"expiration":"0","ttl":null}}`, http.StatusOK)
 	if !strings.Contains(endResp, `"channelId":"channel-a"`) || !strings.Contains(endResp, `"action":"end"`) || !strings.Contains(endResp, `"status":"sent"`) {
 		t.Fatalf("unexpected broadcast end response: %s", endResp)
 	}
@@ -243,11 +265,11 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":6}}`, http.StatusBadGateway)
 	request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":7}}`, http.StatusServiceUnavailable)
 
-	if got := broadcastsA.Load(); got != 3 {
-		t.Fatalf("APNs broadcast calls = %d, want 3 (update, end, auth-rejected)", got)
+	if got := broadcastsA.Load(); got != 7 {
+		t.Fatalf("APNs broadcast calls = %d, want 7", got)
 	}
-	if got := calls.Load(); got != 7 {
-		t.Fatalf("APNs calls = %d, want three provisions, one deletion, and three broadcasts", got)
+	if got := calls.Load(); got != 11 {
+		t.Fatalf("APNs calls = %d, want three provisions, one deletion, and seven broadcasts", got)
 	}
 }
 
