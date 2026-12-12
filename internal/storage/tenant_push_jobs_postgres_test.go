@@ -853,7 +853,7 @@ func TestPostgresTenantTopicSnapshotPageRecovery(t *testing.T) {
 	ctx := t.Context()
 	store := tenantKeyManagementStore(t)
 	tenant := tenantPushJobTestTenant(t, store)
-	const topic, first, total = "paged", 512, 1537
+	const topic, first, total = "paged", 256, 1537
 	if _, err := store.CreateTenantTopic(ctx, tenant, topic, topic); err != nil {
 		t.Fatal(err)
 	}
@@ -938,8 +938,8 @@ func TestPostgresTenantTopicSnapshotPageRecovery(t *testing.T) {
 		t.Fatalf("recover job with only staged recipients = %+v, %v", jobs, err)
 	}
 	for range 2 {
-		ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", first+1)
-		if err != nil || len(ids) != first+1 {
+		ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 513)
+		if err != nil || len(ids) != 513 {
 			t.Fatalf("recovered batch = %d IDs, %v", len(ids), err)
 		}
 		for i, id := range ids {

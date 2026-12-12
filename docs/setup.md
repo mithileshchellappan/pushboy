@@ -267,7 +267,7 @@ Migration 42 scans existing topic memberships once to populate the normal subscr
 
 ### Migration 43 upgrade and rollback
 
-Topic sends freeze the eligible registrations and their versions when Pushboy accepts the request. The first 512 recipients and any immediate skips have individual receipts. Pushboy saves later pending recipients in durable pages of up to 512 and expands them as dispatch needs them. Status and receipt reads include these pages immediately. Existing jobs, direct sends and Live Activities keep their individual receipts.
+Topic sends freeze the eligible registrations and their versions when Pushboy accepts the request. The first 256 recipients and any immediate skips have individual receipts. Pushboy saves later pending recipients in durable pages of up to 512 and expands them as dispatch needs them. Status and receipt reads include these pages immediately. Existing jobs, direct sends and Live Activities keep their individual receipts.
 
 Stop writers before downgrading. Migration 43 locks the page table and expands every remaining page into individual receipts before dropping it. Allow time and disk space for the outstanding audience and indexes. The rollback preserves receipt IDs, skip reasons and timestamps. Upgrade again before starting this build.
 

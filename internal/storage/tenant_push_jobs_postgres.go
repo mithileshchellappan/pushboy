@@ -90,6 +90,7 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 		return nil, Errors.NotFound
 	}
 
+	const initialTopicReceipts = 256
 	job, err := scanPublishJob(tx.QueryRowContext(ctx, `
 		WITH target_users AS MATERIALIZED (
 			SELECT $2::uuid AS uid, NULL::uuid AS normal_membership_id WHERE $2 IS NOT NULL
@@ -124,7 +125,7 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 				$1, device_id, ownership_version, registration_id, registration_version, provider_config_id,
 				credential_version, user_uid, normal_membership_id
 			FROM audience
-			WHERE $2 IS NOT NULL OR ordinal <= 512 OR skip_reason IS NOT NULL
+			WHERE $2 IS NOT NULL OR ordinal <= $7 OR skip_reason IS NOT NULL
 			RETURNING status
 		), pages AS (
 			INSERT INTO topic_push_pages (tenant_id, job_id, last_id, recipients)
@@ -132,8 +133,8 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 				array_agg(ROW(ordinal, token_id, device_id, ownership_version, registration_id, registration_version,
 					provider_config_id, credential_version, user_uid, normal_membership_id)::topic_push_recipient)
 			FROM audience
-			WHERE $2 IS NULL AND ordinal > 512 AND skip_reason IS NULL
-			GROUP BY (ordinal - 1) / 512
+			WHERE $2 IS NULL AND ordinal > $7 AND skip_reason IS NULL
+			GROUP BY (ordinal - $7 - 1) / 512
 			RETURNING cardinality(recipients) AS n
 		), counts AS (
 			SELECT count(*) + COALESCE((SELECT sum(n) FROM pages), 0) AS total,
@@ -145,7 +146,7 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
 		WHERE tenant_id = $1 AND id = $4
 		RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload, status, total_count, success_count, failure_count,
 			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`,
-		tenantID, userUID, topicID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed))
+		tenantID, userUID, topicID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed, initialTopicReceipts))
 	if err != nil {
 		return nil, fmt.Errorf("snapshot tenant push recipients: %w", err)
 	}
