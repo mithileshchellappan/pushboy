@@ -114,3 +114,75 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 	verify(`SELECT (SELECT count(*) FROM user_topic_subscriptions WHERE tenant_id IS NOT NULL) = 2
 	    AND to_regclass('live_activity_user_topic_subscriptions') IS NULL`)
 }
+
+func TestPostgresTopicSubscriberCountMigration(t *testing.T) {
+	m, db := newTenantMigrationFixture(t)
+	ctx := t.Context()
+	store := &PostgresStore{db: db}
+	if err := m.Migrate(41); err != nil {
+		t.Fatal(err)
+	}
+	tenant := createTenantResourceTestTenant(t, store)
+	if _, err := store.CreateTenantTopic(ctx, tenant, "alerts", "Alerts"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO users (id) VALUES ('legacy');
+		INSERT INTO topics (id, name) VALUES ('alerts', 'Legacy alerts');
+		INSERT INTO user_topic_subscriptions (user_id, topic_id, legacy_normal_subscription_id, normal_subscribed_at)
+		VALUES ('legacy', 'alerts', 'subscription', now());
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO users (tenant_id, uid, kind)
+		SELECT $1, lpad(to_hex(n), 32, '0')::uuid, 'anonymous' FROM generate_series(1, 64) n`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	subscribe := func(start, end int) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO user_topic_subscriptions (tenant_id, user_uid, topic_id, normal_subscribed_at, normal_membership_id)
+			SELECT $1, lpad(to_hex(n), 32, '0')::uuid, 'alerts', now(), gen_random_uuid()
+			FROM generate_series($2::int, $3::int) n`, tenant, start, end); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want int64) {
+		t.Helper()
+		topic, err := store.GetTenantTopic(ctx, tenant, "alerts")
+		if err != nil || topic.NormalSubscriberCount != want {
+			t.Fatalf("subscriber count = %d, want %d: %v", topic.NormalSubscriberCount, want, err)
+		}
+	}
+
+	subscribe(1, 32)
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	check(32)
+	subscribe(33, 64)
+	check(64)
+	if _, err := db.ExecContext(ctx, `DELETE FROM users WHERE tenant_id = $1 AND uid::text LIKE '%0'`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	check(60)
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	var dropped bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('topic_subscriber_counts') IS NULL`).Scan(&dropped); err != nil || !dropped {
+		t.Fatalf("subscriber counts not removed on rollback: %v", err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	check(60)
+	if err := store.DeleteTenantTopic(ctx, tenant, "alerts"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTenantTopic(ctx, tenant, "alerts", "Alerts"); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}

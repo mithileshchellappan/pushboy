@@ -26,8 +26,9 @@ type NotificationListQuery struct {
 }
 
 type Topic struct {
-	ID   string
-	Name string
+	ID                    string
+	Name                  string
+	NormalSubscriberCount int64
 }
 
 type TenantTopicMembership struct {
