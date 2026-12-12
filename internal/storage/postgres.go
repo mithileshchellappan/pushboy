@@ -20,7 +20,9 @@ import (
 )
 
 type PostgresStore struct {
-	db *sql.DB
+	db            *sql.DB
+	pushClaim     *sql.Stmt
+	pushAdmission *sql.Stmt
 }
 
 func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*PostgresStore, error) {
@@ -39,7 +41,25 @@ func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*Pos
 		_ = db.Close()
 		return nil, fmt.Errorf("prepare database: %w", err)
 	}
-	return &PostgresStore{db: db}, nil
+	store, err := newPostgresStore(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func newPostgresStore(db *sql.DB) (*PostgresStore, error) {
+	claim, err := db.Prepare(tenantPushClaim)
+	if err != nil {
+		return nil, fmt.Errorf("prepare push claim: %w", err)
+	}
+	admission, err := db.Prepare(tenantPushAdmissionSelect)
+	if err != nil {
+		_ = claim.Close()
+		return nil, fmt.Errorf("prepare push admission check: %w", err)
+	}
+	return &PostgresStore{db: db, pushClaim: claim, pushAdmission: admission}, nil
 }
 
 func prepareSchema(db *sql.DB, upgrade bool) error {

@@ -211,11 +211,8 @@ func TestPostgresQueueHandoffMigrationDownUp(t *testing.T) {
 
 func TestPostgresPushHandoffExhaustionSettlesOnlyUnsentRecipients(t *testing.T) {
 	ctx := t.Context()
-	m, db := newTenantMigrationFixture(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	store := &PostgresStore{db: db}
+	store := newIsolatedPushStore(t)
+	db := store.db
 	tenant := tenantPushJobTestTenant(t, store)
 	first := enrollPushRegistrationTestDevice(t, store, tenant)
 	second := enrollPushRegistrationTestDevice(t, store, tenant)

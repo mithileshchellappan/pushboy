@@ -64,7 +64,7 @@ type tenantPushDispatchStore interface {
 }
 
 type tenantPushDispatchRoutes interface {
-	SendPush(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, payload *model.NotificationPayload, admit dispatch.TenantAdmission) error
+	SendPush(ctx context.Context, attempt storage.TenantPushAttempt, payload *model.NotificationPayload, admit dispatch.TenantAdmission) error
 }
 
 func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, routes tenantPushDispatchRoutes, task model.SendTask, outcomes pipeline.Pipeline[model.SendOutcome]) error {
@@ -85,7 +85,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	}
 	var admittedRegistrationVersion int64
 	if err == nil {
-		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
+		err = routes.SendPush(ctx, attempt, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
 			current, e := checkTenantPushRecipient(ctx, store, job, id, claimID)
 			switch {
 			case errors.Is(e, storage.ErrTenantPushRecipientStale), errors.Is(e, storage.ErrTenantPushRecipientDone):

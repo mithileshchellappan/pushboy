@@ -11,6 +11,19 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
+func newIsolatedPushStore(t *testing.T) *PostgresStore {
+	t.Helper()
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := newPostgresStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 func tenantPushJobTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 	t.Helper()
 	tenant := pushRegistrationTestTenant(t, store)
@@ -427,6 +440,79 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 
 }
 
+func newPushClaimTarget(t *testing.T, ctx context.Context, store *PostgresStore) (*PublishJob, string, uuid.UUID) {
+	t.Helper()
+	tenant := tenantPushJobTestTenant(t, store)
+	device := enrollPushRegistrationTestDevice(t, store, tenant)
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "push-project")
+	if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: "endpoint",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateTenantUserJob(ctx, tenant, device.UID, &model.NotificationPayload{Title: "Hello"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 2)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("recipients: %v, %v", ids, err)
+	}
+	return job, ids[0], route
+}
+
+func TestPostgresTenantPushReusesEligibilityStatements(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	store.db.SetMaxOpenConns(1)
+	job, receiptID, _ := newPushClaimTarget(t, ctx, store)
+	claim := uuid.New()
+	for pass := range 2 {
+		if pass == 1 {
+			store.db.SetMaxIdleConns(0)
+			store.db.SetMaxIdleConns(1)
+		}
+		for range 2 {
+			if _, err := store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, claim); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, claim); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var reused int
+		if err := store.db.QueryRowContext(ctx, `
+			SELECT count(DISTINCT statement) FROM pg_prepared_statements
+			WHERE statement IN ($1, $2) AND generic_plans + custom_plans >= 2`,
+			tenantPushClaim, tenantPushAdmissionSelect).Scan(&reused); err != nil || reused != 2 {
+			t.Fatalf("reused eligibility statements = %d, want 2: %v", reused, err)
+		}
+	}
+}
+
+func TestPostgresTenantPushClaimCommitFailure(t *testing.T) {
+	ctx := t.Context()
+	store := newIsolatedPushStore(t)
+	job, receiptID, _ := newPushClaimTarget(t, ctx, store)
+	if _, err := store.db.ExecContext(ctx, `
+		CREATE FUNCTION reject_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'claim commit rejected';
+		END $$;
+		CREATE CONSTRAINT TRIGGER reject_claim AFTER UPDATE ON delivery_receipts
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_claim()`); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, uuid.New())
+	if attempt != (TenantPushAttempt{}) || err == nil || !strings.Contains(err.Error(), "claim commit rejected") {
+		t.Fatalf("claim despite failed commit: %+v, %v", attempt, err)
+	}
+	if pending, err := store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, "", 2); err != nil || len(pending) != 1 || pending[0] != receiptID {
+		t.Fatalf("lost pending receipt after failed commit: %v, %v", pending, err)
+	}
+}
+
 func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	ctx := t.Context()
 	store := tenantKeyManagementStore(t)
@@ -756,6 +842,115 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 	}
 }
 
+func waitForPushClaimLock(t *testing.T, ctx context.Context, store *PostgresStore, pid int) int {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waitingPID int
+		err := store.db.QueryRowContext(ctx, `SELECT COALESCE(min(pid), 0) FROM pg_stat_activity
+			WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&waitingPID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waitingPID != 0 {
+			return waitingPID
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("no transaction blocked by PID %d: %v", pid, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestPostgresTenantPushAdmissionRejectsRotationDuringClaim(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	job, receiptID, route := newPushClaimTarget(t, ctx, store)
+	blocker, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback() }()
+	var pid int
+	if err := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM delivery_receipts WHERE id = $1 FOR UPDATE`, receiptID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+
+	claimID := uuid.New()
+	claimed := make(chan error, 1)
+	var attempt TenantPushAttempt
+	go func() {
+		var err error
+		attempt, err = store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, claimID)
+		claimed <- err
+	}()
+	waitForPushClaimLock(t, ctx, store, pid)
+	if _, err := blocker.ExecContext(ctx, `
+		UPDATE provider_configs SET credential_version = credential_version + 1
+		WHERE tenant_id = $1 AND id = $2`, job.TenantID, route); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-claimed; err != nil || attempt.ProviderRef.RouteID != route || attempt.CredentialVersion != 1 {
+		t.Fatalf("claim snapshot: %+v, %v", attempt, err)
+	}
+	if _, err := store.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, claimID); !errors.Is(err, ErrTenantPushRecipientStale) {
+		t.Fatalf("admission after credential rotation: %v", err)
+	}
+}
+
+func TestPostgresTenantPushRetryWaitsBehindFanoutFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	job, receiptID, _ := newPushClaimTarget(t, ctx, store)
+	claimID := uuid.New()
+	original, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = original.Rollback() }()
+	var pid int
+	// Queue failure ahead of the retry instead of letting its shared lock pass the first claim.
+	if err := original.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM publish_jobs WHERE id = $1 FOR NO KEY UPDATE`, job.ID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	row := original.StmtContext(ctx, store.pushClaim).QueryRowContext(ctx, job.TenantID, job.ID, receiptID, claimID)
+	want, err := scanTenantPushAttempt(row, job.TenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failed := make(chan error, 1)
+	go func() { failed <- store.RecordTenantPushFanoutFailure(ctx, job.TenantID, job.ID) }()
+	failurePID := waitForPushClaimLock(t, ctx, store, pid)
+	retried := make(chan error, 1)
+	var attempt TenantPushAttempt
+	go func() {
+		var err error
+		attempt, err = store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, claimID)
+		retried <- err
+	}()
+	waitForPushClaimLock(t, ctx, store, failurePID)
+	if err := original.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-failed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-retried; err != nil || attempt != want {
+		t.Fatalf("same claim retry after fanout failure = %+v, %v; want %+v", attempt, err, want)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
+		t.Fatalf("different claim after fanout failure: %v", err)
+	}
+}
+
 func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -799,28 +994,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 		_, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], claimID)
 		firstClaim <- err
 	}()
-	waitForBlock := func(pid int) int {
-		t.Helper()
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			var waitingPID int
-			err := store.db.QueryRowContext(ctx, `SELECT COALESCE(min(pid), 0) FROM pg_stat_activity
-				WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&waitingPID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if waitingPID != 0 {
-				return waitingPID
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("no transaction blocked by PID %d: %v", pid, ctx.Err())
-			case <-ticker.C:
-			}
-		}
-	}
-	firstClaimPID := waitForBlock(blockerPID)
+	firstClaimPID := waitForPushClaimLock(t, ctx, store, blockerPID)
 
 	siblingClaim := uuid.New()
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[1], siblingClaim); err != nil {
@@ -830,7 +1004,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	go func() {
 		failure <- store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID)
 	}()
-	waitForBlock(firstClaimPID)
+	waitForPushClaimLock(t, ctx, store, firstClaimPID)
 	if err := blocker.Rollback(); err != nil {
 		t.Fatal(err)
 	}
@@ -844,6 +1018,12 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	if err != nil || updated.Status != model.NotificationJobStatusFailed || updated.SkippedCount != 0 {
 		t.Fatalf("enqueue failure unexpectedly skipped claimed receipts: %+v, %v", updated, err)
 	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], claimID); err != nil {
+		t.Fatalf("could not resume the same claim after enqueue failure: %v", err)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
+		t.Fatalf("another claim acquired a receipt after enqueue failure: %v", err)
+	}
 	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claimID); err != nil {
 		t.Fatalf("enqueue failure removed first claim: %v", err)
 	}
@@ -851,11 +1031,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 
 func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	ctx := t.Context()
-	m, db := newTenantMigrationFixture(t)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
-	store := &PostgresStore{db: db}
+	store := newIsolatedPushStore(t)
 
 	tenant := tenantPushJobTestTenant(t, store)
 	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
@@ -998,7 +1174,7 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].ID != schedJob.ID {
 		t.Fatalf("GetScheduledJobs = %+v, %v", due, err)
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM queue_handoffs WHERE lane = 'push' AND stage = 'job' AND dedupe_key = $1`, schedJob.ID); err != nil {
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM queue_handoffs WHERE lane = 'push' AND stage = 'job' AND dedupe_key = $1`, schedJob.ID); err != nil {
 		t.Fatal(err)
 	}
 	recovered, err = store.GetRecoverableTenantPushJobs(ctx, 0, 10)
