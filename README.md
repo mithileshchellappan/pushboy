@@ -37,7 +37,7 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
 | `BATCH_SIZE` | `5000` | Maximum recipient IDs per page. Pages shrink when active jobs outnumber fanout workers. |
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
-| `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
+| `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. A partial batch also flushes after 100 ms without a new outcome. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |
 | `LA_WORKER_COUNT` | `5` | Live Activity fanout workers. |
 | `LA_SENDER_COUNT` | `300` | Live Activity sender workers. |
