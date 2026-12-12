@@ -904,6 +904,53 @@ func TestPostgresTenantPushAdmissionRejectsRotationDuringClaim(t *testing.T) {
 	}
 }
 
+func TestPostgresTenantPushRetryWaitsBehindFanoutFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	job, receiptID, _ := newPushClaimTarget(t, ctx, store)
+	claimID := uuid.New()
+	original, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = original.Rollback() }()
+	var pid int
+	// Queue failure ahead of the retry instead of letting its shared lock pass the first claim.
+	if err := original.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM publish_jobs WHERE id = $1 FOR NO KEY UPDATE`, job.ID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	row := original.StmtContext(ctx, store.pushClaim).QueryRowContext(ctx, job.TenantID, job.ID, receiptID, claimID)
+	want, err := scanTenantPushAttempt(row, job.TenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failed := make(chan error, 1)
+	go func() { failed <- store.RecordTenantPushFanoutFailure(ctx, job.TenantID, job.ID) }()
+	failurePID := waitForPushClaimLock(t, ctx, store, pid)
+	retried := make(chan error, 1)
+	var attempt TenantPushAttempt
+	go func() {
+		var err error
+		attempt, err = store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, claimID)
+		retried <- err
+	}()
+	waitForPushClaimLock(t, ctx, store, failurePID)
+	if err := original.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-failed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-retried; err != nil || attempt != want {
+		t.Fatalf("same claim retry after fanout failure = %+v, %v; want %+v", attempt, err, want)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, receiptID, uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
+		t.Fatalf("different claim after fanout failure: %v", err)
+	}
+}
+
 func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

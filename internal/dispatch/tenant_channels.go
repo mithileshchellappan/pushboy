@@ -124,10 +124,21 @@ func (r *TenantChannelRouter) SendPush(ctx context.Context, attempt storage.Tena
 	if err != nil {
 		return err
 	}
+	checked := false
 	err = client.dispatcher.SendWithAdmission(ctx, attempt.Token, payload, func(ctx context.Context) error {
+		checked = true
 		return admit(ctx, ref, client.version)
 	})
-	return r.ObserveResult(ctx, ref, client.version, err)
+	// OAuth can fail before admission. Check eligibility before marking this route unready.
+	var admissionErr error
+	if !checked && attempt.Platform == model.FCM && (errors.Is(err, model.ErrProviderAuthorization) || errors.Is(err, model.ErrProviderUnavailable)) {
+		admissionErr = admit(ctx, ref, client.version)
+	}
+	err = r.ObserveResult(ctx, ref, client.version, err)
+	if errors.Is(admissionErr, model.ErrProviderAdmission) {
+		return model.ErrProviderAdmission
+	}
+	return err
 }
 
 func (r *TenantChannelRouter) SendPrivateLiveActivity(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, request *model.LiveActivityRequest, admit TenantAdmission) error {

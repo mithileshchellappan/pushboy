@@ -55,6 +55,60 @@ func TestTenantPushUsesClaimedVersionAndRechecksAdmission(t *testing.T) {
 	}
 }
 
+type cachedFCMDispatcher struct {
+	admittedDispatcher
+	checkFirst bool
+	result     error
+}
+
+func (d cachedFCMDispatcher) SendWithAdmission(ctx context.Context, _ string, _ *model.NotificationPayload, admit model.ProviderAdmission) error {
+	if d.checkFirst {
+		if err := admit(ctx); err != nil {
+			return err
+		}
+	}
+	return d.result
+}
+
+func TestTenantPushFCMRefreshBeforeAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		checkFirst              bool
+		result, admission, want error
+	}{
+		{"rotated during OAuth", false, model.ErrProviderUnavailable, model.ErrProviderAdmission, model.ErrProviderAdmission},
+		{"revoked old credentials", false, model.ErrProviderAuthorization, model.ErrProviderAdmission, model.ErrProviderAdmission},
+		{"rejected current credentials", false, model.ErrProviderAuthorization, nil, model.ErrProviderAuthorization},
+		{"inconclusive recheck", false, model.ErrProviderUnavailable, model.ErrProviderAdmissionCheck, model.ErrProviderUnavailable},
+		{"rejected after admission", true, model.ErrProviderAuthorization, nil, model.ErrProviderAuthorization},
+		{"refresh after initial send", true, model.ErrProviderUnavailable, nil, model.ErrProviderUnavailable},
+		{"accepted", true, nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			providers := &fakeTenantDispatchProviderStore{}
+			router := NewTenantChannelRouter(nil, &config.Config{})
+			router.providers = providers
+			ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
+			attempt := storage.TenantPushAttempt{ProviderRef: ref, Platform: model.FCM, CredentialVersion: 7, Token: "token"}
+			router.pushClients[ref] = tenantDeliveryClient{version: 7, dispatcher: cachedFCMDispatcher{checkFirst: tc.checkFirst, result: tc.result}}
+			checks := 0
+			err := router.SendPush(t.Context(), attempt, &model.NotificationPayload{}, func(_ context.Context, got model.ProviderRef, version int64) error {
+				checks++
+				if got != ref || version != 7 || providers.failedVersion != 0 {
+					t.Fatal("admission must check the claimed route before recording authorization failure")
+				}
+				return tc.admission
+			})
+			if !errors.Is(err, tc.want) || checks != 1 || providers.versionCalls != 0 || len(providers.credentialVersions) != 0 {
+				t.Fatalf("send result %v, checks %d, provider reads %+v", err, checks, providers)
+			}
+			if (providers.failedVersion == 7) != errors.Is(tc.result, model.ErrProviderAuthorization) {
+				t.Fatalf("authorization failure recorded for version %d", providers.failedVersion)
+			}
+		})
+	}
+}
+
 func testAPNsCredentials(t *testing.T) []byte {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -114,6 +168,7 @@ func TestPrivateLiveActivityRouteRetriesDatabaseReads(t *testing.T) {
 }
 
 type fakeTenantDispatchProviderStore struct {
+	failedVersion      int64
 	versionCalls       int
 	credentialVersions []int64
 	credential         []byte
@@ -142,6 +197,7 @@ func (s *fakeTenantDispatchProviderStore) DispatchCredentials(_ context.Context,
 	return storage.TenantProviderNamespace{ApplicationID: "test.app"}, s.credential, nil
 }
 
-func (s *fakeTenantDispatchProviderStore) MarkAuthorizationFailed(context.Context, model.ProviderRef, int64) error {
-	panic("unexpected authorization failure")
+func (s *fakeTenantDispatchProviderStore) MarkAuthorizationFailed(_ context.Context, _ model.ProviderRef, version int64) error {
+	s.failedVersion = version
+	return nil
 }

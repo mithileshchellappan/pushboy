@@ -384,10 +384,16 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	var token, platform sql.NullString
 	var route uuid.NullUUID
 	var credentialVersion, registrationVersion sql.NullInt64
-	err := s.pushClaim.QueryRowContext(ctx, tenantID, jobID, receiptID, claimID).
-		Scan(&token, &platform, &route, &credentialVersion, &registrationVersion)
+	claim := func() error {
+		return s.pushClaim.QueryRowContext(ctx, tenantID, jobID, receiptID, claimID).
+			Scan(&token, &platform, &route, &credentialVersion, &registrationVersion)
+	}
+	err := claim()
 	if errors.Is(err, sql.ErrNoRows) {
-		return TenantPushAttempt{}, ErrTenantPushRecipientDone
+		// After a lock wait, a retry can see a failed job but the receipt from before its own claim committed.
+		if err = claim(); errors.Is(err, sql.ErrNoRows) {
+			return TenantPushAttempt{}, ErrTenantPushRecipientDone
+		}
 	}
 	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("claim tenant push recipient: %w", err)
