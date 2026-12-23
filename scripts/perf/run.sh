@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 image=postgres:16-alpine
-rounds=${ROUNDS:-3}
+rounds=${ROUNDS:-4}
 scenario=${SCENARIO:-mixed}
 cpus=${CPUS:-1}
 [[ $rounds =~ ^[1-9][0-9]*$ && $cpus =~ ^[1-9][0-9]*$ ]] || { echo "Use whole positive ROUNDS and CPUS" >&2; exit 1; }
@@ -12,8 +12,8 @@ case "$scenario" in pr|mixed|solo|full) ;; *) echo "Use pr, mixed, solo or full"
 command -v jq >/dev/null
 base=$(git rev-parse --verify --end-of-options "${1:?pass base and candidate revisions}^{commit}")
 head=$(git rev-parse --verify --end-of-options "${2:?pass a candidate revision}^{commit}")
-if [[ $scenario == pr && ( $base == "$head" || $rounds -lt 3 ) ]]; then
-  echo "PR comparisons require distinct commits and at least three pairs" >&2
+if [[ $scenario == pr && ( $base == "$head" || $rounds -lt 4 || $((rounds % 2)) -ne 0 ) ]]; then
+  echo "PR comparisons require distinct commits and an even number of pairs (at least four)" >&2
   exit 1
 fi
 private=$(mktemp -d)
@@ -83,7 +83,7 @@ app() {
 start() {
   docker exec -d -u postgres -w "/lab/$revision" \
     -e "DATABASE_URL=postgres://postgres@127.0.0.1/$db?sslmode=disable" \
-    -e GOMAXPROCS="$cpus" -e SENDER_COUNT=24 -e DATABASE_MAX_OPEN_CONNS=8 \
+    -e GOMAXPROCS="$cpus" -e WORKER_COUNT=10 -e SENDER_COUNT=24 -e DATABASE_MAX_OPEN_CONNS=8 \
     -e BATCH_SIZE=256 -e TASK_QUEUE_SIZE=256 -e OUTCOME_BATCH_SIZE=250 -e OUTCOME_FLUSH_SECONDS=1 \
     "$name" sh -ec 'echo $$ >/tmp/push.pid; exec ./pushboy >/tmp/push.log 2>&1'
   for i in {1..40}; do

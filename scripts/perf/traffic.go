@@ -26,10 +26,12 @@ type campaign struct {
 }
 
 var (
-	mu        sync.Mutex
-	campaigns = map[string]*campaign{}
-	started   = make(chan struct{})
-	once      sync.Once
+	mu          sync.Mutex
+	campaigns   = map[string]*campaign{}
+	started     = make(chan struct{})
+	waveStarted int
+	waveReady   = make(chan struct{})
+	once        sync.Once
 )
 
 func provider(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +77,12 @@ func provider(w http.ResponseWriter, r *http.Request) {
 	job.last = job.outcome
 	if job.count == 1 {
 		job.first = job.last
+		if job.topic == "burst" {
+			waveStarted++
+			if waveStarted == 10 {
+				close(waveReady)
+			}
+		}
 	}
 	once.Do(func() { close(started) })
 	w.WriteHeader(http.StatusOK)
@@ -220,7 +228,15 @@ func run(scenario string) {
 			go func() { defer enrollments.Done(); enroll(route, i+1); latencies[i] = time.Since(scheduled) }()
 		}
 	}()
-	time.Sleep(250 * time.Millisecond)
+	if scenario == "mixed" {
+		select {
+		case <-waveReady:
+		case <-time.After(60 * time.Second):
+			log.Fatal("ten distinct campaigns did not reach the provider")
+		}
+	} else {
+		time.Sleep(250 * time.Millisecond)
+	}
 	tiny := publish(3, "all", "late", 100, time.Time{})
 	verify(db, tiny)
 	for _, j := range jobs {

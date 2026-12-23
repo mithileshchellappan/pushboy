@@ -32,12 +32,21 @@ GO
 git add query.go
 git commit -qm base
 printf '\nfunc wait() { select {} }\n' >> query.go
+cat >> query.go <<'GO'
+const guidance = "Select the server where one of the workers can join the pool"
+const summary = `Join the queue where one slot remains`
+GO
 mkdir -p .github/workflows
 cat > .github/workflows/report.yml <<'YAML'
 run: jq -r 'select(.metric) | select(length > 0) | .metric' results
 YAML
 git add .github/workflows/report.yml
 git commit -qam unrelated
+./check HEAD^ HEAD </dev/null
+
+printf 'echo "Select a worker to join the pool where one slot remains"\n' > helper.sh
+git add helper.sh
+git commit -qm prose
 ./check HEAD^ HEAD </dev/null
 
 sed 's/^  name/  email/' query.go > updated
@@ -83,6 +92,14 @@ reject '' Why
 PR
 printf 'const query2 = "DELETE FROM users WHERE expired"\n' >> query.go
 git commit -qam quoted
+reject '' Why
+cat >> query.go <<'GO'
+const predicate = `WHERE id = $1`
+GO
+git commit -qam filter
+reject '' Why
+printf 'psql -c "SELECT email FROM users JOIN devices d ON d.id=users.id"\n' >> helper.sh
+git commit -qam psql
 reject '' Why
 git branch base
 git switch -qc candidate HEAD^

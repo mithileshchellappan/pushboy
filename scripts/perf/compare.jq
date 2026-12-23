@@ -3,7 +3,7 @@ def median:
 
 if ($base | length) != $rounds or ($head | length) != $rounds then error("Missing performance results") end |
 ($ARGS.named.scenario == "pr") as $pr |
-if $pr and $rounds < 3 then error("PR comparisons require three or more pairs") end |
+if $pr and ($rounds < 4 or $rounds % 2 != 0) then error("PR comparisons require at least four balanced pairs") end |
 if $pr and $base_sha == $head_sha then error("PR comparisons require distinct commits") end |
 ($base[0] | keys) as $metrics |
 if ($metrics | length) == 0 or any(($base + $head)[];

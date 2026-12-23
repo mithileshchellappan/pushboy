@@ -14,8 +14,11 @@ import (
 	"strings"
 )
 
-var sql = regexp.MustCompile(`(?i)\b(SELECT\s*[(]|SELECT\s+[\w$*'"]|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+[\w."]+(\s+\w+)?\s+SET|` +
-	`WHERE\s+|JOIN\s+|RETURNING\s+|GROUP\s+BY|ORDER\s+BY|ON\s+CONFLICT|TRUNCATE\s+|FOR\s+UPDATE|(LIMIT|OFFSET)\s+[\d$]|` +
+var sql = regexp.MustCompile(`(?i)\b(SELECT\s*[(]|SELECT\s+(DISTINCT\s+)?([0-9$*'"]|[\w.]+\s*([(,]|\s+(AS|FROM)\b|$))|` +
+	`INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+[\w."]+(\s+\w+)?\s+SET|` +
+	`WHERE\s+(NOT\s+)?([(]|EXISTS\s*[(]|[\w."]+\s*([=<>!~]|\s+(IS|IN|LIKE|ILIKE|BETWEEN|AND|OR)\b))|` +
+	`JOIN\s+(LATERAL\b|[\w."]+(\s+(AS\s+)?\w+)?\s+(ON|USING)\b)|CROSS\s+JOIN\b|` +
+	`RETURNING\s+|GROUP\s+BY|ORDER\s+BY|ON\s+CONFLICT|TRUNCATE\s+|FOR\s+UPDATE|(LIMIT|OFFSET)\s+[\d$]|` +
 	`(CREATE|ALTER|DROP)\s+(UNIQUE\s+)?(DATABASE|TABLE|INDEX|SCHEMA|FUNCTION|TRIGGER|VIEW|TYPE|EXTENSION))`)
 
 var jqFilter = regexp.MustCompile(`\bselect\(\s*(?:\.[[:alpha:]_]|length\b|test\()`)

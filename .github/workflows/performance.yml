@@ -49,7 +49,7 @@ jobs:
           CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
           CPUSET: ${{ github.event_name == 'pull_request' && '0' || inputs.cpuset }}
           SCENARIO: ${{ github.event_name == 'pull_request' && 'pr' || inputs.scenario }}
-          ROUNDS: ${{ inputs.rounds || '3' }}
+          ROUNDS: ${{ inputs.rounds || '4' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -62,8 +62,8 @@ jobs:
         run: |
           {
             echo '### Push delivery latency (ms)'
-            echo '| Metric | Base | Candidate | Paired median change | Result |'
-            echo '| --- | ---: | ---: | ---: | --- |'
+            echo '| Metric | Base | Candidate | Paired changes | Median change | Result |'
+            echo '| --- | ---: | ---: | ---: | ---: | --- |'
             jq -Rr 'fromjson? | objects | select(.metric) |
-              "| \(.metric) | \(.base_ms) | \(.candidate_ms) | \(.median_change_ms) | \(.result) |"' "$RUNNER_TEMP/perf.log"
+              "| \(.metric) | \(.base_ms) | \(.candidate_ms) | \(.paired_ms | join(", ")) | \(.median_change_ms) | \(.result) |"' "$RUNNER_TEMP/perf.log"
           } >> "$GITHUB_STEP_SUMMARY"
