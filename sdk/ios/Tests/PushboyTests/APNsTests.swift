@@ -175,3 +175,78 @@ import Testing
     #expect(await resumed.owner?.ownershipVersion == 2)
     #expect(await resumed.pendingCount == 0)
 }
+
+@Test func sameTokenReconfirmationRetriesAfterAnotherInstallationClaimsIt() async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let id = UUID()
+    let token = Data([42])
+    let client = try sandbox.client { request, _ in
+        if request.operation == .enroll { return request.installed() }
+        await history.record(request)
+        if request.expectedRegistrationVersion == 1 {
+            return .registrationConflict(current: Registration(
+                id: id, providerConfigId: route, provider: "apns", registrationVersion: 2, valid: false
+            ))
+        }
+        return request.registered(id)
+    }
+    try await client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    try await client.didRegisterForRemoteNotifications(deviceToken: token, reconfirm: true)
+    try await client.sync()
+
+    let requests = await history.requests
+    #expect(await client.registration?.valid == true)
+    #expect(await client.registration?.registrationVersion == 3)
+    try #require(requests.count == 3)
+    #expect(requests[2].operation == requests[1].operation)
+    #expect(requests[2].operationId != requests[1].operationId)
+    #expect(requests[2].expectedRegistrationId == id)
+    #expect(requests[2].expectedRegistrationVersion == 2)
+}
+
+private enum ReconfirmationScenario: CaseIterable, Sendable {
+    case alreadyValid, queuedRotation, queuedInvalidation
+}
+
+@Test(arguments: ReconfirmationScenario.allCases)
+private func reconfirmationConflictSkipsUnneededRetries(_ scenario: ReconfirmationScenario) async throws {
+    let sandbox = Sandbox()
+    let id = UUID()
+    let token = Data([42])
+    let history = Recorder()
+    let client = try sandbox.client { request, _ in
+        if request.operation == .enroll { return request.installed() }
+        await history.record(request)
+        switch request.expectedRegistrationVersion {
+        case 0: return request.registered(id)
+        case 1:
+            return .registrationConflict(current: Registration(
+                id: id, providerConfigId: route, provider: "apns", registrationVersion: 2,
+                valid: scenario == .alreadyValid
+            ))
+        case 2:
+            #expect(request.expectedRegistrationId == id)
+            switch (scenario, request.operation) {
+            case (.queuedRotation, .register(let endpoint)) where endpoint.token == "ff":
+                return request.registered()
+            case (.queuedInvalidation, .invalidateRegistration):
+                return .accepted
+            default: throw Failure.unexpected
+            }
+        default: throw Failure.unexpected
+        }
+    }
+    try await client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    try await client.didRegisterForRemoteNotifications(deviceToken: token, reconfirm: true)
+    switch scenario {
+    case .alreadyValid: break
+    case .queuedRotation: try await client.didRegisterForRemoteNotifications(deviceToken: Data([255]))
+    case .queuedInvalidation: try await client.invalidateRegistration()
+    }
+    try await client.sync()
+    #expect(await history.requests.count == (scenario == .alreadyValid ? 2 : 3))
+    #expect(await client.registration?.valid == (scenario != .queuedInvalidation))
+}

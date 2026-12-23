@@ -105,7 +105,8 @@ struct InstallationState: Codable {
             throw PushboyError.invalidResponse
         }
         registration = current
-        if let requested = request.operation.endpoint, requested != endpoint, lastRegistrationChange == nil {
+        if let requested = request.operation.endpoint, lastRegistrationChange == nil,
+           !current.valid || requested != endpoint {
             pending.insert(Pending(.register(requested)), at: 0)
         }
     }
