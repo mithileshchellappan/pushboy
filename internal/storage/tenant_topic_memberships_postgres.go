@@ -77,14 +77,16 @@ func (s *PostgresStore) SetTenantTopicMembership(ctx context.Context, tenantID, 
 	return nil
 }
 
-func (s *PostgresStore) ListTenantTopicMemberships(ctx context.Context, tenantID, uid uuid.UUID) ([]TenantTopicMembership, error) {
+func (s *PostgresStore) ListTenantTopicMemberships(ctx context.Context, tenantID, uid uuid.UUID, query TopicListQuery) ([]TenantTopicMembership, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT s.topic_id, s.normal_subscribed_at, s.la_subscribed_at
 		FROM users u
 		LEFT JOIN user_topic_subscriptions s ON s.tenant_id = u.tenant_id AND s.user_uid = u.uid
+			AND ($3::text IS NULL OR s.topic_id > $3)
 		WHERE u.tenant_id = $1 AND u.uid = $2 AND u.deleted_at IS NULL
 		ORDER BY s.topic_id
-	`, tenantID, uid)
+		LIMIT NULLIF($4::int, 0)
+	`, tenantID, uid, query.AfterID, query.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant topic memberships: %w", err)
 	}

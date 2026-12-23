@@ -371,15 +371,20 @@ paths:
       summary: List a tenant user's topic memberships
       description: Requires read scope. A membership appears while either lane is subscribed.
       security: [{TenantKey: []}]
+      parameters:
+        - $ref: "#/components/parameters/TopicPageLimit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
-          description: Topic memberships. An existing user with no memberships returns an empty array.
+          description: Topic memberships. An existing user with no memberships has an empty list.
+          headers:
+            Link: {$ref: "#/components/headers/NextTopicPage"}
           content:
             application/json:
               schema:
                 type: array
-                items:
-                  $ref: "#/components/schemas/TopicMembership"
+                items: {$ref: "#/components/schemas/TopicMembership"}
+        "400": {$ref: "#/components/responses/TextError"}
         "401": {$ref: "#/components/responses/TextError"}
         "403": {$ref: "#/components/responses/TextError"}
         "404": {$ref: "#/components/responses/TextError"}
@@ -1125,15 +1130,20 @@ paths:
       description: Requires read scope.
       security:
         - TenantKey: []
+      parameters:
+        - $ref: "#/components/parameters/TopicPageLimit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Topics.
+          headers:
+            Link: {$ref: "#/components/headers/NextTopicPage"}
           content:
             application/json:
               schema:
                 type: array
-                items:
-                  $ref: "#/components/schemas/Topic"
+                items: {$ref: "#/components/schemas/Topic"}
+        "400": {$ref: "#/components/responses/TextError"}
         "401":
           $ref: "#/components/responses/TextError"
         "403":
@@ -1860,6 +1870,10 @@ paths:
         "500": {$ref: "#/components/responses/TextError"}
 
 components:
+  headers:
+    NextTopicPage:
+      description: An RFC 8288 link with rel="next" for the next page in ascending topic ID order. Omitted on the last page and for unpaged requests. Resolve the relative target against the request URL.
+      schema: {type: string}
   securitySchemes:
     TenantKey:
       type: http
@@ -1948,6 +1962,12 @@ components:
         minimum: 1
         maximum: 200
         default: 50
+    TopicPageLimit:
+      name: limit
+      in: query
+      required: false
+      description: Supplying a limit opts into a paginated response. A cursor without a limit uses a page size of 50. Omit both to receive the full array.
+      schema: {type: integer, minimum: 1, maximum: 200}
     NotificationStatus:
       name: status
       in: query
@@ -2017,13 +2037,17 @@ components:
 
     PrivateLiveActivityDispatch:
       type: object
-      required: [id, action, status, totalCount, successCount, failureCount, skippedCount, unknownCount, createdAt]
+      required: [id, action, status, totalCount, successCount, failureCount, failedCount, skippedCount, unknownCount, createdAt]
       properties:
         id: {type: string, format: uuid}
         action: {type: string, enum: [start, update, end]}
         status: {type: string, enum: [DISPATCHED, COMPLETED, FAILED]}
         totalCount: {type: integer, minimum: 0}
         successCount: {type: integer, minimum: 0}
+        failedCount:
+          type: integer
+          minimum: 0
+          description: Recipients with a final FAILED outcome. Together with successCount, skippedCount and unknownCount, this counts each terminal recipient once.
         failureCount:
           type: integer
           minimum: 0
@@ -2271,7 +2295,7 @@ components:
           type: string
 
     SendNotificationRequest:
-      description: A single JSON object up to 16 KiB. Top-level field names are case-sensitive. Unknown or repeated top-level fields are rejected.
+      description: A single JSON object up to 16 KiB. Strings and object keys must be free of U+0000. Top-level field names are case-sensitive. Unknown or repeated top-level fields are rejected.
       unevaluatedProperties: false
       allOf:
         - $ref: "#/components/schemas/NotificationPayload"
@@ -2300,10 +2324,15 @@ components:
 
     QueuedJobResponse:
       type: object
-      required: [status, job_id]
+      required: [status, job_id, job_status]
       properties:
+        job_status:
+          type: string
+          enum: [QUEUED, SCHEDULED]
+          description: Stored job state at acceptance. Read the notification by job_id for its current state.
         status:
           type: string
+          description: Acknowledges durable acceptance for immediate and scheduled jobs.
           example: queued
         job_id:
           type: string

@@ -434,8 +434,14 @@ func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, 
 	return topic, nil
 }
 
-func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID) ([]Topic, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM topics WHERE tenant_id = $1 ORDER BY id`, tenantID)
+func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID, query TopicListQuery) ([]Topic, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name
+		FROM topics
+		WHERE tenant_id = $1 AND ($2::text IS NULL OR id > $2)
+		ORDER BY id
+		LIMIT NULLIF($3::int, 0)
+	`, tenantID, query.AfterID, query.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant topics: %w", err)
 	}
