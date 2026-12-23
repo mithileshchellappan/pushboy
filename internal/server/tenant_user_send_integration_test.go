@@ -446,6 +446,10 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"reason":"InvalidProviderToken"}`))
 			return
+		case expected.id == b.id && payload.APS.Alert != nil && payload.APS.Alert.Title == "wrong topic":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"reason":"DeviceTokenNotForTopic"}`)
+			return
 		case expected.id == b.id && payload.APS.Alert != nil && payload.APS.Alert.Title == "expired":
 			w.WriteHeader(http.StatusGone)
 			if ts := invalidSince.Load(); ts > 0 {
@@ -560,6 +564,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 
 	validBody := `{"title":"tenant A"}`
+	request(http.MethodPost, userSendPath(a.uid.String()), a.bearer, fmt.Sprintf(`{"title":"test","collapse_id":%q}`, strings.Repeat("é", 33)), http.StatusBadRequest, nil)
 	request(http.MethodPost, userSendPath(a.uid.String()), a.bearer, `{}`, http.StatusBadRequest, nil)
 	request(http.MethodPost, userSendPath(a.uid.String()), "", validBody, http.StatusUnauthorized, nil)
 	request(http.MethodPost, userSendPath(a.uid.String()), "invalid-key", validBody, http.StatusUnauthorized, nil)
@@ -725,6 +730,23 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	if registration := getRegistration(b, phoneID); registration != bPhoneReg {
 		t.Fatalf("unknown outcome changed tenant B registration: %+v", registration)
+	}
+
+	for _, check := range []struct{ body, reason string }{
+		{fmt.Sprintf(`{"title":%q}`, strings.Repeat("x", 4096)), model.TenantPushReasonPayloadTooLarge},
+		{`{"title":"wrong topic"}`, model.TenantPushReasonRegistrationMismatch},
+	} {
+		job := submit(b, check.body, 1)
+		dispatchTasks(fanout(job, 1))
+		var page listResponse[storage.TenantJobReceipt]
+		request(http.MethodGet, jobPath(job.ID)+"/receipts", b.bearer, "", http.StatusOK, &page)
+		if len(page.Items) != 1 {
+			t.Fatalf("expected one receipt, got %d", len(page.Items))
+		}
+		assertReceipt(page.Items[0], phoneID, bPhoneReg.ID, model.DeliveryStatusFailed, check.reason)
+	}
+	if getRegistration(b, phoneID).Valid || !getRegistration(a, phoneID).Valid {
+		t.Fatal("mismatch should invalidate only the matching tenant and registration")
 	}
 
 	priorInvalidation := time.Now().UnixMilli()

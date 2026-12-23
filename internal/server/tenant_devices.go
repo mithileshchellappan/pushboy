@@ -275,8 +275,18 @@ func parseNonzeroUUID(raw string) (uuid.UUID, bool) {
 }
 
 func decodeTenantObjectRequest(w http.ResponseWriter, r *http.Request, limit int64, fields map[string]any, nullableFields ...string) bool {
+	return readTenantObjectRequest(w, r, limit, fields, nullableFields...) == nil
+}
+
+func readTenantObjectRequest(w http.ResponseWriter, r *http.Request, limit int64, fields map[string]any, nullableFields ...string) error {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	return err == nil && validJSONUnicode(body) && decodeTenantObject(body, fields, nullableFields...)
+	if err != nil {
+		return err
+	}
+	if !validJSONUnicode(body) || !decodeTenantObject(body, fields, nullableFields...) {
+		return errors.New("invalid request object")
+	}
+	return nil
 }
 
 func decodeTenantObject(body []byte, fields map[string]any, nullableFields ...string) bool {

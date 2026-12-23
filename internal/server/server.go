@@ -249,6 +249,10 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	if len(payload.CollapseID) > model.MaxCollapseIDBytes {
+		http.Error(w, "collapse_id exceeds 64 UTF-8 bytes", http.StatusBadRequest)
+		return
+	}
 	if payload.Title == "" && payload.Body == "" && !payload.Silent {
 		http.Error(w, "title or body is required (unless silent notification)", http.StatusBadRequest)
 		return

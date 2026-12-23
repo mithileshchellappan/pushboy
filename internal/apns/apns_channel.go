@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -15,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
+	"github.com/mithileshchellappan/pushboy/internal/providerhttp"
 )
 
 const (
@@ -84,7 +84,7 @@ func (c *Client) SendLiveActivityBroadcastWithAdmission(ctx context.Context, cha
 	headers["apns-expiration"] = "0"
 
 	endpoint := fmt.Sprintf("%s/4/broadcasts/apps/%s", c.broadcastEndpoint, url.PathEscape(c.bundleID))
-	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, body, headers, admit, false))
+	return safeAdmittedError(c.sendWithRetryAdmission(ctx, endpoint, body, maxBroadcastPayloadBytes, headers, admit, false))
 }
 
 func (c *Client) channelManagementRequest(
@@ -159,8 +159,7 @@ func (c *Client) doChannelManagementRequest(ctx context.Context, method string, 
 		}
 		return nil, errors.New("APNs channel request failed")
 	}
-	responseBody, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+	responseBody := providerhttp.ReadResponseBody(resp.Body)
 
 	expectedStatus := http.StatusCreated
 	if method == http.MethodDelete {

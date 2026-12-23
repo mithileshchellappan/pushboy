@@ -9,15 +9,19 @@ import (
 )
 
 var (
-	ErrProviderAuthorization    = errors.New("provider authorization failed")
-	ErrProviderUnavailable      = errors.New("provider unavailable before submission")
-	ErrProviderTransientRefusal = errors.New("provider temporarily refused delivery")
-	ErrProviderRouteUnavailable = errors.New("tenant provider route unavailable")
-	ErrProviderAdmission        = errors.New("provider delivery is no longer eligible")
-	ErrProviderAdmissionCheck   = errors.New("provider delivery eligibility check failed")
-	ErrProviderInvalidToken     = errors.New("provider rejected the registration token")
-	ErrProviderFailed           = errors.New("provider request failed")
-	ErrProviderOutcomeUnknown   = errors.New("provider delivery outcome unknown")
+	ErrProviderAuthorization        = errors.New("provider authorization failed")
+	ErrProviderUnavailable          = errors.New("provider unavailable before submission")
+	ErrProviderTransientRefusal     = errors.New("provider temporarily refused delivery")
+	ErrProviderRouteUnavailable     = errors.New("tenant provider route unavailable")
+	ErrProviderAdmission            = errors.New("provider delivery is no longer eligible")
+	ErrProviderAdmissionCheck       = errors.New("provider delivery eligibility check failed")
+	ErrProviderInvalidToken         = errors.New("provider rejected the registration token")
+	ErrProviderRegistrationMismatch = errors.New("registration does not match provider route")
+	ErrProviderThirdPartyAuth       = errors.New("third-party push credentials rejected")
+	ErrProviderPayloadTooLarge      = errors.New("notification exceeds provider payload limit")
+	ErrProviderBadCollapseID        = errors.New("invalid provider collapse identifier")
+	ErrProviderFailed               = errors.New("provider request failed")
+	ErrProviderOutcomeUnknown       = errors.New("provider delivery outcome unknown")
 )
 
 type TokenInvalidSince struct {
@@ -69,6 +73,7 @@ func SafeProviderError(err error) error {
 	for _, safe := range []error{
 		ErrProviderOutcomeUnknown, ErrProviderAdmission, ErrProviderAdmissionCheck, ErrProviderAuthorization,
 		ErrProviderRouteUnavailable, ErrProviderUnavailable, ErrProviderTransientRefusal, ErrProviderInvalidToken,
+		ErrProviderRegistrationMismatch, ErrProviderThirdPartyAuth, ErrProviderPayloadTooLarge, ErrProviderBadCollapseID,
 	} {
 		if errors.Is(err, safe) {
 			return safe
