@@ -569,7 +569,10 @@ func TestPostgresPushRegistrationInvalidationMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
-	tenant := pushRegistrationTestTenant(t, store)
+	tenant := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'registration migration')`, tenant); err != nil {
+		t.Fatal(err)
+	}
 	device := enrollPushRegistrationTestDevice(t, store, tenant)
 	provider := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "test-project")
 	registrationID := uuid.New()
