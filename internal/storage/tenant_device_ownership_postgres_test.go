@@ -14,9 +14,9 @@ func ownershipTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 	tenant := createTenantResourceTestTenant(t, store)
 	t.Cleanup(func() {
 		for _, query := range []string{
-			`UPDATE tenant_devices SET last_ownership_operation_id = NULL WHERE tenant_id = $1`,
+			`UPDATE devices SET last_ownership_operation_id = NULL WHERE tenant_id = $1`,
 			`DELETE FROM device_ownership_operations WHERE tenant_id = $1`,
-			`DELETE FROM tenant_devices WHERE tenant_id = $1`,
+			`DELETE FROM devices WHERE tenant_id = $1`,
 		} {
 			if _, err := store.db.Exec(query, tenant); err != nil {
 				t.Error(err)
@@ -145,7 +145,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 		t.Fatalf("cross-tenant installation = %v", err)
 	}
 	var firstOS string
-	if err := store.db.QueryRowContext(ctx, `SELECT os FROM tenant_devices WHERE tenant_id = $1 AND id = $2`, tenant, first.ID).Scan(&firstOS); err != nil || firstOS != "iOS" {
+	if err := store.db.QueryRowContext(ctx, `SELECT os FROM devices WHERE tenant_id = $1 AND id = $2`, tenant, first.ID).Scan(&firstOS); err != nil || firstOS != "iOS" {
 		t.Fatalf("installation metadata changed: %q, %v", firstOS, err)
 	}
 	if current, _, err := store.EnrollInstallation(ctx, tenant, second.ID, InstallationObservations{}, nil); err != nil || current != otherA {
@@ -175,13 +175,13 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if replay, err := store.LogoutInstallation(ctx, tenant, first.ID, secondLogout); err != nil || replay != newGeneration {
 		t.Fatalf("logout replay after deleting B = %+v, %v", replay, err)
 	}
-	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET retired_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, tenant, first.ID); err != nil {
+	if _, err := store.db.ExecContext(ctx, `UPDATE devices SET retired_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, tenant, first.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.LogoutInstallation(ctx, tenant, first.ID, change(6)); !errors.Is(err, ErrTenantInstallationRetired) {
 		t.Fatalf("retired installation logout = %v", err)
 	}
-	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET origin = 'legacy' WHERE tenant_id = $1 AND id = $2`, tenant, second.ID); err != nil {
+	if _, err := store.db.ExecContext(ctx, `UPDATE devices SET origin = 'legacy' WHERE tenant_id = $1 AND id = $2`, tenant, second.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.IdentifyInstallation(ctx, tenant, second.ID, change(2), accountB); !errors.Is(err, Errors.NotFound) {
@@ -196,7 +196,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	err = store.db.QueryRowContext(ctx, `
 		SELECT d.user_uid, d.ownership_version, (SELECT COUNT(*) FROM device_ownership_operations
 			WHERE tenant_id = d.tenant_id AND device_id = d.id)
-		FROM tenant_devices d WHERE d.tenant_id = $1 AND d.id = $2
+		FROM devices d WHERE d.tenant_id = $1 AND d.id = $2
 	`, tenant, second.ID).Scan(&owner, &version, &operations)
 	if err != nil || owner != otherA.UID || version != otherA.OwnershipVersion || operations != 1 {
 		t.Fatalf("legacy installation changed: owner %v, version %d, operations %d, err %v", owner, version, operations, err)

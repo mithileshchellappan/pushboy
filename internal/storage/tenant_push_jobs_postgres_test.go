@@ -246,7 +246,7 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.db.ExecContext(ctx, `
-		UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`, otherTenant, foreignDevice.ID, device.UID); err != nil {
+		UPDATE devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`, otherTenant, foreignDevice.ID, device.UID); err != nil {
 		t.Fatal(err)
 	}
 	register(otherTenant, foreignDevice.ID, otherRoute)
@@ -630,7 +630,7 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 	store := tenantKeyManagementStore(t)
 	const changeOwner = `
-		UPDATE tenant_devices SET user_uid = $3, ownership_version = ownership_version + 1
+		UPDATE devices SET user_uid = $3, ownership_version = ownership_version + 1
 		WHERE tenant_id = $1 AND id = $2`
 	for _, tt := range []struct {
 		name     string
@@ -763,7 +763,7 @@ func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	tenant := tenantPushJobTestTenant(t, store)
 	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
 	siblingDevice := enrollPushRegistrationTestDevice(t, store, tenant)
-	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
+	if _, err := store.db.ExecContext(ctx, `UPDATE devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
 		tenant, siblingDevice.ID, firstDevice.UID); err != nil {
 		t.Fatal(err)
 	}
@@ -860,7 +860,7 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	tenant := tenantPushJobTestTenant(t, store)
 	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
 	secondDevice := enrollPushRegistrationTestDevice(t, store, tenant)
-	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
+	if _, err := store.db.ExecContext(ctx, `UPDATE devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
 		tenant, secondDevice.ID, firstDevice.UID); err != nil {
 		t.Fatal(err)
 	}

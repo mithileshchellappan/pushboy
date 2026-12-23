@@ -209,7 +209,7 @@ func TestPostgresPushHandoffExhaustionSettlesOnlyUnsentRecipients(t *testing.T) 
 	tenant := tenantPushJobTestTenant(t, store)
 	first := enrollPushRegistrationTestDevice(t, store, tenant)
 	second := enrollPushRegistrationTestDevice(t, store, tenant)
-	if _, err := db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`, tenant, second.ID, first.UID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`, tenant, second.ID, first.UID); err != nil {
 		t.Fatal(err)
 	}
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "handoff-exhaustion")

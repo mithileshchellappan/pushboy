@@ -69,7 +69,7 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 	var owner uuid.UUID
 	var retired bool
 	err = tx.QueryRowContext(ctx, `
-		SELECT user_uid, retired_at IS NOT NULL FROM tenant_devices WHERE tenant_id = $1 AND id = $2
+		SELECT user_uid, retired_at IS NOT NULL FROM devices WHERE tenant_id = $1 AND id = $2
 	`, tenantID, deviceID).Scan(&owner, &retired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantInstallation{}, Errors.NotFound
@@ -103,7 +103,7 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 	var origin string
 	err = tx.QueryRowContext(ctx, `
 		SELECT user_uid, ownership_version, last_ownership_operation_id, retired_at IS NOT NULL, origin
-		FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE
+		FROM devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE
 	`, tenantID, deviceID).Scan(&device.UID, &device.OwnershipVersion, &latest, &retired, &origin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantInstallation{}, Errors.NotFound
@@ -159,7 +159,7 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 			UPDATE device_ownership_operations SET request_digest = decode(repeat('00', 32), 'hex')
 			WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $6
 		)
-		UPDATE tenant_devices SET user_uid = $3, ownership_version = $4, last_ownership_operation_id = $5
+		UPDATE devices SET user_uid = $3, ownership_version = $4, last_ownership_operation_id = $5
 		WHERE tenant_id = $1 AND id = $2
 	`, tenantID, deviceID, device.UID, device.OwnershipVersion, change.OperationID, latest); err != nil {
 		return TenantInstallation{}, fmt.Errorf("update installation ownership: %w", err)

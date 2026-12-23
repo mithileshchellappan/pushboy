@@ -108,6 +108,10 @@ drive() {
 db=fixture
 revision=$base
 app migrate
+schema_version=$(sql -d fixture -c 'SELECT version FROM schema_migrations WHERE NOT dirty')
+[[ $schema_version =~ ^[0-9]+$ ]] || { echo "Invalid fixture schema" >&2; exit 1; }
+table_prefix=''
+if ((schema_version < 43)); then table_prefix=tenant_; fi
 sql -d fixture -c 'CREATE EXTENSION pg_stat_statements'
 for i in 1 2 3; do app bootstrap "perf-$i" > "$work/keys/t$i"; done
 start
@@ -121,10 +125,11 @@ for i in 1 2 3; do
   for ((first=1; first<=users; first+=50000)); do
     count=$((users-first+1))
     if ((count>50000)); then count=50000; fi
-    sql -d fixture -v tenant="$tenant" -v route="$route" -v prefix="$i" -v start="$first" -v n="$count" < scripts/perf/seed.sql
+    sql -d fixture -v tenant="$tenant" -v route="$route" -v prefix="$i" -v start="$first" -v n="$count" \
+      -v devices="${table_prefix}devices" -v operations="${table_prefix}push_registration_operations" < scripts/perf/seed.sql
     echo "Tenant $i seeded through $((first+count-1))" >&2
   done
-  actual=$(sql -d fixture -c "SELECT count(*) FROM users u JOIN tenant_devices d ON d.tenant_id=u.tenant_id AND d.user_uid=u.uid JOIN tokens t ON t.tenant_id=u.tenant_id AND t.device_id=d.id WHERE u.tenant_id='$tenant' AND NOT t.is_deleted")
+  actual=$(sql -d fixture -c "SELECT count(*) FROM users u JOIN ${table_prefix}devices d ON d.tenant_id=u.tenant_id AND d.user_uid=u.uid JOIN tokens t ON t.tenant_id=u.tenant_id AND t.device_id=d.id WHERE u.tenant_id='$tenant' AND NOT t.is_deleted")
   [[ "$actual" == "$users" ]] || { echo "Incorrect fixture for tenant $i" >&2; exit 1; }
 done
 sql -d fixture -c 'VACUUM (ANALYZE)'

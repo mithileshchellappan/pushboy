@@ -84,10 +84,16 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 					LIKE '% USING btree (tenant_id, job_id, id) WHERE (tenant_id IS NOT NULL)'`)
 		}
 	}
+	if err := m.Migrate(43); err != nil {
+		t.Fatal(err)
+	}
 	store := &PostgresStore{db: db}
 	job, err := store.CreateTenantTopicJob(ctx, tenant, "shared-topic", &model.NotificationPayload{Title: "Migration"}, nil)
 	if err != nil || job.TopicID != "shared-topic" {
 		t.Fatalf("publish after migration = %+v, %v", job, err)
+	}
+	if err := m.Migrate(33); err != nil {
+		t.Fatal(err)
 	}
 	var migrationErr database.Error
 	var pgErr *pq.Error
