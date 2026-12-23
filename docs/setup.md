@@ -151,7 +151,7 @@ Migration 30 combines both legacy subscription tables in `user_topic_subscriptio
 
 Migration 33 supports tenant topic jobs. Before the first such job is accepted, the down migration can restore schema 32. Once a tenant topic job exists, the down migration refuses to discard its delivery history. To return to schema 32 at that point, restore the pre-upgrade backup.
 
-Migration 44 replaces the two generated topic keys for unassigned memberships with one key. Both the upgrade and rollback rewrite `user_topic_subscriptions` under an exclusive lock. Schedule downtime and allow space for the table and rebuilt indexes. Each subscription keeps its original ID, lane and timestamp.
+Migration 44 replaces the two generated topic keys for unassigned memberships with one key. Both the upgrade and rollback take an `ACCESS EXCLUSIVE` lock on `topics` and `user_topic_subscriptions` and rewrite the membership table. Schedule downtime and allow space for the table and rebuilt indexes. Each subscription keeps its original ID, lane and timestamp.
 
 ### Backfill legacy registrations
 
