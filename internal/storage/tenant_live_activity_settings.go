@@ -24,18 +24,31 @@ func (s *PostgresStore) GetLiveActivitySetting(ctx context.Context, tenantID, de
 	if !validLAActivityType(activityType) {
 		return TenantLiveActivitySetting{}, ErrInvalidTenantResource
 	}
+	return readLiveActivitySetting(ctx, s.db, tenantID, deviceID, activityType)
+}
+
+func readLiveActivitySetting(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, tenantID, deviceID uuid.UUID, activityType string) (TenantLiveActivitySetting, error) {
 	var origin string
 	var retired bool
 	var selectedID uuid.NullUUID
 	setting := TenantLiveActivitySetting{ActivityType: activityType}
-	err := s.db.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT d.origin, d.retired_at IS NOT NULL, COALESCE(s.auto_start_enabled, false),
-		       COALESCE(s.binding_version, 0), s.selected_start_registration_id
+		       COALESCE(s.binding_version, 0), s.selected_start_registration_id,
+               COALESCE(s.auto_start_enabled AND d.notification_permission IN ('authorized', 'provisional', 'ephemeral')
+                    AND t.id IS NOT NULL AND p.enabled AND NOT p.authorization_failed AND a.disabled_at IS NULL, false)
 		FROM tenant_devices d
 		LEFT JOIN device_live_activity_settings s
 		  ON s.tenant_id = d.tenant_id AND s.device_id = d.id AND s.activity_type = $3 AND d.origin = 'registered'
-		WHERE d.tenant_id = $1 AND d.id = $2
-	`, tenantID, deviceID, activityType).Scan(&origin, &retired, &setting.AutoStartEnabled, &setting.BindingVersion, &selectedID)
+		LEFT JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id AND t.id = s.selected_start_registration_id
+            AND t.superseded_at IS NULL AND t.invalidated_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp())
+            AND ((t.platform = 'apns' AND t.token_type = 'start') OR (t.platform = 'fcm' AND t.token_type = 'update'))
+        LEFT JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
+        JOIN tenants a ON a.id = d.tenant_id
+        WHERE d.tenant_id = $1 AND d.id = $2
+	`, tenantID, deviceID, activityType).Scan(&origin, &retired, &setting.AutoStartEnabled, &setting.BindingVersion, &selectedID, &setting.AutoStartAvailable)
 	if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
 		return TenantLiveActivitySetting{}, err
 	}
@@ -82,15 +95,11 @@ func (s *PostgresStore) UpdateLiveActivitySetting(ctx context.Context, tenantID,
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return TenantLiveActivitySetting{}, fmt.Errorf("read current live activity setting: %w", err)
 	}
-	setting := TenantLiveActivitySetting{
-		ActivityType: activityType, AutoStartEnabled: change.AutoStartEnabled,
-		SelectedStartRegistrationID: change.SelectedStartRegistrationID, BindingVersion: currentVersion,
-	}
 	if replay {
 		if currentOperation != change.OperationID || currentVersion-1 != change.ExpectedBindingVersion {
 			return TenantLiveActivitySetting{}, ErrLiveActivityRegistrationConflict
 		}
-		return setting, nil
+		return readLiveActivitySetting(ctx, tx, tenantID, deviceID, activityType)
 	}
 	if currentVersion != change.ExpectedBindingVersion || currentVersion == math.MaxInt64 {
 		return TenantLiveActivitySetting{}, ErrLiveActivityRegistrationConflict
@@ -116,7 +125,7 @@ func (s *PostgresStore) UpdateLiveActivitySetting(ctx context.Context, tenantID,
 			return TenantLiveActivitySetting{}, ErrInvalidTenantResource
 		}
 	}
-	setting.BindingVersion++
+	currentVersion++
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO device_live_activity_settings
 		    (tenant_id, device_id, activity_type, auto_start_enabled, selected_start_registration_id, binding_version, last_operation_id)
@@ -126,8 +135,12 @@ func (s *PostgresStore) UpdateLiveActivitySetting(ctx context.Context, tenantID,
 		    selected_start_registration_id = EXCLUDED.selected_start_registration_id,
 		    binding_version = EXCLUDED.binding_version,
 		    last_operation_id = EXCLUDED.last_operation_id
-	`, tenantID, deviceID, activityType, change.AutoStartEnabled, selected, setting.BindingVersion, change.OperationID); err != nil {
+	`, tenantID, deviceID, activityType, change.AutoStartEnabled, selected, currentVersion, change.OperationID); err != nil {
 		return TenantLiveActivitySetting{}, fmt.Errorf("write live activity setting: %w", err)
+	}
+	setting, err := readLiveActivitySetting(ctx, tx, tenantID, deviceID, activityType)
+	if err != nil {
+		return TenantLiveActivitySetting{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return TenantLiveActivitySetting{}, fmt.Errorf("commit live activity setting: %w", err)

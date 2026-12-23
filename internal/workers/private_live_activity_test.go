@@ -117,7 +117,7 @@ func TestPrivateLASenderUsesStoredRequestAndSettlesOutcome(t *testing.T) {
 					ProviderRef: model.ProviderRef{TenantID: tenantID, RouteID: routeID}, CredentialVersion: 3},
 				PrivateLiveActivityIdentity: identity,
 				Job:                         model.LAJobItem{Action: model.LiveActivityActionStart, ActivityID: "order", Activity: "Order", Payload: []byte(`{"private":true}`)},
-				TokenID:                     "b7d38c10-1454-46ff-af18-82f047829664", SupportsBroadcastChannels: true,
+				TokenID:                     "b7d38c10-1454-46ff-af18-82f047829664", SupportsUpdateToken: true,
 			}}
 			store.check = func() (storage.PrivateLAAttempt, error) {
 				if tc.change != nil {

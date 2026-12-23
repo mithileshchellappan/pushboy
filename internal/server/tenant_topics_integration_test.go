@@ -98,6 +98,24 @@ func TestTenantTopicCRUD(t *testing.T) {
 	if got := request(http.MethodGet, topic, b, "", http.StatusOK); got != topicJSON {
 		t.Fatalf("second tenant topic = %s, want %s", got, topicJSON)
 	}
+	request(http.MethodPost, topics, a, body, http.StatusCreated)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO live_activity_jobs (id, tenant_id, tenant_topic_id, activity_id, activity_type, status, latest_payload,
+		    created_at, updated_at, expires_at, delivery_class, private_dispatch_version)
+		VALUES ($1, $2, 'release/%notes', 'private-match', 'match', 'ACTIVE', '{}', now(), now(), now() + interval '1 hour', 'private', 1)
+	`, uuid.NewString(), actor.TenantID); err != nil {
+		t.Fatal(err)
+	}
+	_, writeOnly, err := store.IssueServerKey(ctx, actor, []string{"topics:write"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := request(http.MethodDelete, topic, writeOnly, "", http.StatusConflict); got != "Topic is still referenced" {
+		t.Fatalf("write-only conflict = %s", got)
+	}
+	if got := request(http.MethodDelete, topic, a, "", http.StatusConflict); got != `{"activityId":"private-match"}` {
+		t.Fatalf("reader conflict = %s", got)
+	}
 }
 
 func TestTenantTopicPublish(t *testing.T) {

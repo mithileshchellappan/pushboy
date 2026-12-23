@@ -30,7 +30,9 @@ type PrivateLADispatchRequest struct {
 }
 
 const privateLAJobColumns = `j.id, j.tenant_id, j.activity_id, j.activity_type, j.user_uid,
-	COALESCE(j.tenant_topic_id, ''), j.status, j.latest_payload, j.options, j.created_at, j.updated_at, j.expires_at, j.closed_at`
+	COALESCE(j.tenant_topic_id, ''), CASE WHEN j.status = 'ACTIVE' AND j.expires_at <= statement_timestamp() THEN 'CLOSED' ELSE j.status END,
+    j.latest_payload, j.options, j.created_at, j.updated_at, j.expires_at,
+    CASE WHEN j.status = 'ACTIVE' AND j.expires_at <= statement_timestamp() THEN j.expires_at ELSE j.closed_at END`
 
 func scanPrivateLAJob(row interface{ Scan(...any) error }) (*LiveActivityJob, error) {
 	var job LiveActivityJob
@@ -149,6 +151,16 @@ func (s *PostgresStore) CreatePrivateLADispatch(ctx context.Context, req Private
 	}
 	if err := snapshotPrivateLADispatch(ctx, tx, req, job.ID, dispatch.ID); err != nil {
 		return nil, nil, err
+	}
+	if req.Action == model.LiveActivityActionStart && req.ExpiresAt != nil && job.ExpiresAt.After(job.CreatedAt.Add(8*time.Hour)) {
+		job, err = scanPrivateLAJob(tx.QueryRowContext(ctx, `
+            UPDATE live_activity_jobs AS j SET expires_at = CASE WHEN EXISTS (
+                SELECT 1 FROM live_activity_token_activities i WHERE i.tenant_id = j.tenant_id AND i.job_id = j.id AND i.platform = 'fcm'
+            ) THEN expires_at ELSE LEAST(expires_at, created_at + INTERVAL '8 hours') END
+            WHERE tenant_id = $1 AND id = $2 RETURNING `+privateLAJobColumns, req.TenantID, job.ID))
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	if req.Action == model.LiveActivityActionStart && !options.ValidAPNsStart() {
 		var hasAPNs bool
@@ -319,17 +331,12 @@ func startPrivateLAJob(ctx context.Context, tx *sql.Tx, req PrivateLADispatchReq
 		return nil, err
 	}
 
-	now := time.Now().UTC()
-	expiry := now.Add(8 * time.Hour)
-	if req.ExpiresAt != nil {
-		expiry = *req.ExpiresAt
-	}
-	if !expiry.After(now) {
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(time.Now()) {
 		return nil, ErrInvalidTenantResource
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = statement_timestamp(), updated_at = statement_timestamp()
+		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = expires_at, updated_at = statement_timestamp()
 		WHERE tenant_id = $1 AND activity_type = $2 AND status = 'ACTIVE'
 		    AND ending_at IS NULL AND closed_at IS NULL
 		    AND expires_at <= statement_timestamp()
@@ -340,10 +347,10 @@ func startPrivateLAJob(ctx context.Context, tx *sql.Tx, req PrivateLADispatchReq
 		INSERT INTO live_activity_jobs AS j
 		    (id, tenant_id, activity_id, activity_type, user_uid, tenant_topic_id, status, latest_payload,
 		     options, created_at, updated_at, expires_at, delivery_class, private_dispatch_version)
-		VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, now(), now(), $9, 'private', 1)
+		VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, now(), now(), COALESCE($9, now() + INTERVAL '8 hours'), 'private', 1)
 		ON CONFLICT DO NOTHING
 		RETURNING `+privateLAJobColumns, uuid.NewString(), req.TenantID, req.ActivityID, req.ActivityType, userUID,
-		nullableString(req.TopicID), req.Payload, nullableJSONRawMessage(req.Options), expiry))
+		nullableString(req.TopicID), req.Payload, nullableJSONRawMessage(req.Options), req.ExpiresAt))
 	if errors.Is(err, Errors.NotFound) {
 		return nil, Errors.Conflict
 	}
@@ -487,7 +494,7 @@ func redactDeletedUserPrivateLA(ctx context.Context, tx *sql.Tx, tenantID, userU
 		WITH jobs AS (
 		    UPDATE live_activity_jobs SET latest_payload = '{}'::jsonb, options = NULL,
 		        status = CASE WHEN status = 'ACTIVE' THEN 'CLOSED' ELSE status END,
-		        closed_at = COALESCE(closed_at, now()), updated_at = now()
+		        closed_at = COALESCE(closed_at, LEAST(expires_at, now())), updated_at = now()
 		    WHERE tenant_id = $1 AND user_uid = $2 AND delivery_class = 'private'
 		    RETURNING id
 		)

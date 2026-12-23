@@ -22,9 +22,9 @@ var (
 type PrivateLAAttempt struct {
 	TenantPushAttempt
 	model.PrivateLiveActivityIdentity
-	Job                       model.LAJobItem
-	TokenID                   string
-	SupportsBroadcastChannels bool
+	Job                 model.LAJobItem
+	TokenID             string
+	SupportsUpdateToken bool
 }
 
 func (s *PostgresStore) GetPendingPrivateLADispatches(ctx context.Context, limit int, excluded ...string) ([]model.LAJobItem, error) {
@@ -154,7 +154,7 @@ func (s *PostgresStore) AdmitPrivateLAAttempt(ctx context.Context, tenantID uuid
 func (a PrivateLAAttempt) MatchesAdmission(current PrivateLAAttempt) bool {
 	return a.Job.Action == current.Job.Action && a.TenantPushAttempt == current.TenantPushAttempt && a.TokenID == current.TokenID &&
 		a.PrivateLiveActivityIdentity == current.PrivateLiveActivityIdentity &&
-		a.SupportsBroadcastChannels == current.SupportsBroadcastChannels
+		a.SupportsUpdateToken == current.SupportsUpdateToken
 }
 
 func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, startOutcome bool) (PrivateLAAttempt, error) {
@@ -166,7 +166,7 @@ func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, ten
 	err := db.QueryRowContext(ctx, readPrivateLAAttemptSQL, tenantID, dispatchID, receiptID, claimID, startOutcome).Scan(
 		&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion,
 		&attempt.TokenID, &attempt.InstanceID, &attempt.InstallationID, &attempt.OwnershipVersion, &attempt.DispatchVersion,
-		&attempt.SupportsBroadcastChannels, &attempt.Job.JobID, &attempt.Job.ActivityID, &attempt.Job.Activity,
+		&attempt.SupportsUpdateToken, &attempt.Job.JobID, &attempt.Job.ActivityID, &attempt.Job.Activity,
 		&attempt.Job.Action, &payload, &options, &attempt.Job.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PrivateLAAttempt{}, ErrPrivateLAAttemptStale
@@ -228,7 +228,7 @@ const readPrivateLAAttemptSQL = `
 	    )
 	    FOR SHARE OF i
 	), registration AS MATERIALIZED (
-	    SELECT i.*, t.token, t.supports_broadcast_channels
+	    SELECT i.*, t.token, COALESCE(t.supports_update_token, t.supports_broadcast_channels) AS supports_update_token
 	    FROM participation i
 	    JOIN live_activity_tokens t ON t.tenant_id = i.tenant_id AND t.device_id = i.device_id
 	        AND t.id = i.token_id AND t.id = i.registration_id::text
@@ -249,7 +249,7 @@ const readPrivateLAAttemptSQL = `
 	)
 	SELECT r.token, r.platform, r.provider_config_id, r.credential_version, r.token_id, r.la_instance_id,
 	       r.device_id, r.ownership_version, r.private_version,
-	       r.supports_broadcast_channels, r.id, r.activity_id, r.activity_type, r.action, r.payload, r.options, r.created_at
+	       r.supports_update_token, r.id, r.activity_id, r.activity_type, r.action, r.payload, r.options, r.created_at
 	FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
 	FOR SHARE OF a`
 
@@ -425,19 +425,33 @@ func privateLAOutcomeReason(receipt model.DeliveryReceipt) string {
 func completePrivateLADispatch(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, dispatchID string) error {
 	var action model.LiveActivityAction
 	var jobID string
+	var noPossibleAcceptance bool
+	var completedAt time.Time
 	err := tx.QueryRowContext(ctx, `
-		UPDATE live_activity_dispatches SET status = 'COMPLETED', completed_at = now()
+		UPDATE live_activity_dispatches SET status = 'COMPLETED', completed_at = statement_timestamp()
 		WHERE tenant_id = $1 AND id = $2 AND status = 'DISPATCHED' AND total_count = success_count + failure_count
-		RETURNING action, live_activity_job_id`, tenantID, dispatchID).Scan(&action, &jobID)
+		RETURNING action, live_activity_job_id, success_count = 0 AND unknown_count = 0, completed_at`, tenantID, dispatchID).Scan(&action, &jobID, &noPossibleAcceptance, &completedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	if err != nil || action != model.LiveActivityActionEnd {
+	if err != nil {
 		return err
 	}
+	if action == model.LiveActivityActionStart && noPossibleAcceptance {
+		_, err = tx.ExecContext(ctx, `
+            UPDATE live_activity_jobs j SET status = CASE WHEN expires_at <= $3 THEN 'CLOSED' ELSE 'FAILED' END,
+                closed_at = LEAST(expires_at, $3), updated_at = $3
+            WHERE tenant_id = $1 AND id = $2 AND status = 'ACTIVE' AND ending_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM live_activity_token_activities i
+                    WHERE i.tenant_id = j.tenant_id AND i.job_id = j.id AND i.state = 'active')`, tenantID, jobID, completedAt)
+		return err
+	}
+	if action != model.LiveActivityActionEnd {
+		return nil
+	}
 	_, err = tx.ExecContext(ctx, `
-		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = now(), updated_at = now()
-		WHERE tenant_id = $1 AND id = $2 AND status = 'ACTIVE'`, tenantID, jobID)
+		UPDATE live_activity_jobs SET status = 'CLOSED', closed_at = LEAST(expires_at, $3), updated_at = $3
+		WHERE tenant_id = $1 AND id = $2 AND status = 'ACTIVE'`, tenantID, jobID, completedAt)
 	return err
 }
 
