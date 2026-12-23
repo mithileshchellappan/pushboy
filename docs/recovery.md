@@ -12,7 +12,7 @@ Pushboy persists accepted work, queue handoff instructions, recipient claims, an
 ## Stage Acknowledgements, Bounded Retries & Dead-Lettering
 
 - **Pipeline contract:** `pipeline.Delivery[T]` exposes `ID()`, `Attempt()`, `Ack(ctx)`, and `Nack(ctx, cause) (requeued, err)`.
-  - `MasterWorker` and `SenderWorker` call `Ack` only after fanout/dispatch succeeds, and `Nack` on non-shutdown failures (keeping scheduler tracking reservations alive until final settlement).
+  - Masters and senders call `Ack` only after fanout/dispatch succeeds, and `Nack` on non-shutdown failures (keeping scheduler tracking reservations alive until final settlement).
   - `OutcomeWorker` calls `Ack` only after PostgreSQL commits the outcome batch, and `Nack`s items that exhaust local flush retries or are evicted from the retry buffer.
 - **Bounded retries & dead-lettering:**
   - Failed publications are retried with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). If a `QUEUED` or `IN_PROGRESS` normal push job exhausts publication retries with unclaimed recipients, the same transaction records `DEAD_LETTERED`, moves the job to `FAILED`, and marks pending receipts `SKIPPED` with `enqueue_failed`. In-flight claims can still record outcomes, and the job records its completion time once every receipt settles.

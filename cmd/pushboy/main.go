@@ -137,10 +137,10 @@ func main() {
 		master.SetOnSettled(func(job model.JobItem) {
 			pushScheduler.FanoutComplete(job.ID)
 		})
-		go func(m workers.MasterWorker[model.JobItem, model.SendTask]) {
+		go func() {
 			defer masterWg.Done()
-			m.Start(workerCtx)
-		}(master)
+			master.Start(workerCtx)
+		}()
 	}
 
 	for range cfg.SenderCount {
@@ -153,10 +153,10 @@ func main() {
 				pushScheduler.TaskComplete(task.Job.ID)
 			}
 		})
-		go func(m workers.SenderWorker[model.SendTask]) {
+		go func() {
 			defer senderWg.Done()
-			m.Start(workerCtx)
-		}(sender)
+			sender.Start(workerCtx)
+		}()
 	}
 
 	outcomeWorker := workers.NewPushOutcomeWorker(store, dlqPipeline, cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds)
