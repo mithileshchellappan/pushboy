@@ -137,7 +137,6 @@ func (p *MemoryPipeline[T]) Receive(ctx context.Context) (Delivery[T], error) {
 		case <-p.requeueNotify:
 			continue
 		case <-p.done:
-			// Drain buffered deliveries before reporting ErrClosed.
 			if msg, ok := p.popRequeue(); ok {
 				return &memoryDelivery[T]{pipeline: p, msg: msg}, nil
 			}

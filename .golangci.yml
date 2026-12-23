@@ -9,17 +9,16 @@ linters:
   enable:
     - errcheck
     - errorlint
+    - ineffassign
     - staticcheck
     - unparam
     - unused
   exclusions:
     rules:
-      # Deferred cleanup follows an explicit Commit or preserves the operation's error.
       - path: ^internal/storage/
         linters: [errcheck]
         source: '^\s*defer tx\.Rollback\(\)\s*$'
         text: 'Error return value of `tx\.Rollback` is not checked'
-      # Rows.Next closes exhausted results. Rows.Err reports iteration failures.
       - path: ^internal/storage/
         linters: [errcheck]
         source: '^\s*defer rows\.Close\(\)\s*$'

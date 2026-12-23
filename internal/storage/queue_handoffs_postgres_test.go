@@ -21,7 +21,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 	device := enrollPushRegistrationTestDevice(t, store, tenant)
 	payload := &model.NotificationPayload{Title: "Hello", Body: "World"}
 
-	// 1. Immediate job commits a PENDING queue_handoffs row in the same transaction.
 	immJob, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, nil)
 	if err != nil {
 		t.Fatalf("CreateTenantUserJob (immediate): %v", err)
@@ -32,7 +31,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// 2. Scheduled job does NOT commit a handoff until GetScheduledJobs promotes it.
 	past := time.Now().UTC().Add(-time.Minute)
 	schedJob, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, &past)
 	if err != nil {
@@ -46,7 +44,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 	if len(claimed1) != 1 || claimed1[0].DedupeKey != immJob.ID {
 		t.Fatalf("claimed1 = %+v, want single handoff for immediate job %s", claimed1, immJob.ID)
 	}
-	// Second concurrent relay must skip the leased row.
 	claimed2, err := store.ClaimPendingQueueHandoffs(ctx, QueueLanePush, QueueStageJob, "relay-2", 30*time.Second, 10)
 	if err != nil {
 		t.Fatalf("ClaimPendingQueueHandoffs (relay-2): %v", err)
@@ -55,7 +52,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("claimed2 = %d rows, want 0 while leased by relay-1", len(claimed2))
 	}
 
-	// Simulate lease expiry (relay-1 crashed before publishing) and verify relay-2 reclaims with the SAME handoff ID.
 	if _, err := store.db.ExecContext(ctx, `UPDATE queue_handoffs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, claimed1[0].ID); err != nil {
 		t.Fatalf("expire lease: %v", err)
 	}
@@ -67,7 +63,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("reclaimed = %+v, want same ID %s", reclaimed, claimed1[0].ID)
 	}
 
-	// Mark immediate handoff PUBLISHED (and verify idempotency).
 	if err := store.MarkQueueHandoffPublished(ctx, reclaimed[0].ID, "relay-2"); err != nil {
 		t.Fatalf("MarkQueueHandoffPublished: %v", err)
 	}
@@ -75,7 +70,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("second MarkQueueHandoffPublished: %v", err)
 	}
 
-	// 3. GetScheduledJobs promotes scheduled job AND inserts its PENDING handoff atomically.
 	promoted, err := store.GetScheduledJobs(ctx)
 	if err != nil {
 		t.Fatalf("GetScheduledJobs: %v", err)
@@ -84,7 +78,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("promoted = %+v, want [%s]", promoted, schedJob.ID)
 	}
 
-	// Set max_attempts=2 on the scheduled handoff and verify bounded retry -> DEAD_LETTERED.
 	if _, err := store.db.ExecContext(ctx, `UPDATE queue_handoffs SET max_attempts = 2 WHERE dedupe_key = $1`, schedJob.ID); err != nil {
 		t.Fatalf("set max_attempts: %v", err)
 	}
@@ -106,7 +99,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("second failure = (%q, %v), want DEAD_LETTERED", status, err)
 	}
 
-	// 4. PrunePublishedQueueHandoffs deletes old PUBLISHED rows but preserves DEAD_LETTERED rows.
 	if _, err := store.db.ExecContext(ctx, `UPDATE queue_handoffs SET published_at = clock_timestamp() - interval '48 hours' WHERE id = $1`, claimed1[0].ID); err != nil {
 		t.Fatalf("age published_at: %v", err)
 	}
@@ -127,7 +119,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		t.Fatalf("remaining = (%d, %q), want (1, DEAD_LETTERED)", remaining, dlStatus)
 	}
 
-	// Dead-lettered handoff must be excluded from GetRecoverableTenantPushJobs.
 	recoverable, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10)
 	if err != nil {
 		t.Fatalf("GetRecoverableTenantPushJobs: %v", err)
@@ -138,7 +129,6 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 		}
 	}
 
-	// 5. GetTenantPublishJobByID returns the persisted job cleanly and 404s for another tenant.
 	gotJob, err := store.GetTenantPublishJobByID(ctx, tenant, immJob.ID)
 	if err != nil || gotJob.ID != immJob.ID || gotJob.TenantID != tenant {
 		t.Fatalf("GetTenantPublishJobByID = (%+v, %v), want %s", gotJob, err, immJob.ID)

@@ -27,14 +27,12 @@ const (
 	handoffUpdateTimeout        = 5 * time.Second
 )
 
-// PushJobHandoffStore coordinates fast-path publication with the relay.
 type PushJobHandoffStore interface {
 	ClaimPushJobHandoff(ctx context.Context, tenantID uuid.UUID, jobID, leaseOwner string, leaseTTL time.Duration) (uuid.UUID, error)
 	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
 	RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error)
 }
 
-// PublishPushJob attempts to publish a durably accepted job ahead of the relay.
 func PublishPushJob(ctx context.Context, store PushJobHandoffStore, queue pipeline.Pipeline[model.JobItem], job model.JobItem, timeout time.Duration) error {
 	submitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

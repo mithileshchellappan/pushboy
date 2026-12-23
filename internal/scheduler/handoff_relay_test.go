@@ -290,7 +290,6 @@ func TestTrackedLAJobPipelinePreventsDuplicateRelayAndPollerEnqueue(t *testing.T
 	if err := wrapped.SubmitWithID(context.Background(), "handoff-1", item); err != nil {
 		t.Fatalf("first SubmitWithID: %v", err)
 	}
-	// Second submission for the same in-flight dispatch must be a no-op.
 	if err := wrapped.SubmitWithID(context.Background(), "handoff-1", item); err != nil {
 		t.Fatalf("second SubmitWithID: %v", err)
 	}

@@ -24,19 +24,19 @@ type NotificationPayload struct {
 	Title string `json:"title"`
 	Body  string `json:"body"`
 
-	ImageURL string `json:"image_url,omitempty"` // URL to image (FCM: native, APNs: via mutable-content)
-	Sound    string `json:"sound,omitempty"`     // "default" or custom sound filename
-	Badge    *int   `json:"badge,omitempty"`     // App icon badge (nil = don't change, 0 = clear)
+	ImageURL string `json:"image_url,omitempty"`
+	Sound    string `json:"sound,omitempty"`
+	Badge    *int   `json:"badge,omitempty"`
 
 	Data map[string]string `json:"data,omitempty"`
 
-	Silent     bool   `json:"silent,omitempty"`      // Background/silent notification (no visible alert)
-	CollapseID string `json:"collapse_id,omitempty"` // Replace previous notification with same ID
-	Priority   string `json:"priority,omitempty"`    // "high" (default) or "normal"
-	TTL        int    `json:"ttl,omitempty"`         // Seconds until notification expires (0 = no expiry)
+	Silent     bool   `json:"silent,omitempty"`
+	CollapseID string `json:"collapse_id,omitempty"`
+	Priority   string `json:"priority,omitempty"`
+	TTL        int    `json:"ttl,omitempty"`
 
-	ThreadID string `json:"thread_id,omitempty"` // Group related notifications together
-	Category string `json:"category,omitempty"`  // Actionable notification category ID
+	ThreadID string `json:"thread_id,omitempty"`
+	Category string `json:"category,omitempty"`
 }
 
 func ParseNotificationJobStatus(s string) (NotificationJobStatus, error) {
