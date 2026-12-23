@@ -32,6 +32,11 @@ GO
 git add query.go
 git commit -qm base
 printf '\nfunc wait() { select {} }\n' >> query.go
+mkdir -p .github/workflows
+cat > .github/workflows/report.yml <<'YAML'
+run: jq -r 'select(.metric) | select(length > 0) | .metric' results
+YAML
+git add .github/workflows/report.yml
 git commit -qam unrelated
 ./check HEAD^ HEAD </dev/null
 

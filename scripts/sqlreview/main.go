@@ -18,6 +18,8 @@ var sql = regexp.MustCompile(`(?i)\b(SELECT\s*[(]|SELECT\s+[\w$*'"]|INSERT\s+INT
 	`WHERE\s+|JOIN\s+|RETURNING\s+|GROUP\s+BY|ORDER\s+BY|ON\s+CONFLICT|TRUNCATE\s+|FOR\s+UPDATE|(LIMIT|OFFSET)\s+[\d$]|` +
 	`(CREATE|ALTER|DROP)\s+(UNIQUE\s+)?(DATABASE|TABLE|INDEX|SCHEMA|FUNCTION|TRIGGER|VIEW|TYPE|EXTENSION))`)
 
+var jqFilter = regexp.MustCompile(`\bselect\(\s*(?:\.[[:alpha:]_]|length\b|test\()`)
+
 func git(args ...string) []byte {
 	out, err := exec.Command("git", args...).Output()
 	if err != nil {
@@ -37,7 +39,7 @@ func queries(blob, path string) []string {
 		result = blocks.FindAllString(string(src), -1)
 		fragments := regexp.MustCompile(`"[^"]*"|'[^']*'|[^\n"']+`).FindAllString(string(src), -1)
 		for _, line := range fragments {
-			if sql.MatchString(line) {
+			if sql.MatchString(jqFilter.ReplaceAllString(line, "")) {
 				result = append(result, line)
 			}
 		}
