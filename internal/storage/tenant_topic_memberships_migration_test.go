@@ -102,12 +102,50 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 		}
 	}
 
-	exec(`DELETE FROM topics WHERE tenant_id IS NULL AND id = 'shared-topic'`)
-	verify(`SELECT NOT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE tenant_id IS NULL)
-	    AND (SELECT count(*) FROM user_topic_subscriptions WHERE tenant_id IS NOT NULL) = 2`)
-
-	var migrationErr database.Error
+	if err := m.Migrate(43); err != nil {
+		t.Fatal(err)
+	}
+	var normalID, laID uuid.UUID
+	if err := db.QueryRowContext(ctx, `SELECT normal_membership_id, la_membership_id
+		FROM user_topic_subscriptions WHERE tenant_id = $1 AND user_uid = $2 AND topic_id = 'shared-topic'`,
+		first, sharedUID).Scan(&normalID, &laID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	verify(`SELECT count(*) = 5 AND count(legacy_topic_id) = 3
+		AND bool_and((tenant_id IS NULL) = (legacy_topic_id IS NOT NULL))
+		FROM user_topic_subscriptions`)
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	verify(`SELECT count(legacy_normal_topic_id) = 2 AND count(legacy_la_topic_id) = 2
+		AND bool_and((legacy_normal_topic_id IS NOT NULL) = (tenant_id IS NULL AND normal_subscribed_at IS NOT NULL))
+		AND bool_and((legacy_la_topic_id IS NOT NULL) = (tenant_id IS NULL AND la_subscribed_at IS NOT NULL))
+		FROM user_topic_subscriptions`)
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
 	var pgErr *pq.Error
+	_, err := db.ExecContext(ctx, `INSERT INTO user_topic_subscriptions
+		(user_id, topic_id, legacy_la_subscription_id, la_subscribed_at)
+		VALUES ('la', 'second-only', 'unassigned', now())`)
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		t.Fatalf("unassigned membership in tenant topic = %v", err)
+	}
+
+	exec(`DELETE FROM topics WHERE tenant_id IS NULL AND id = 'shared-topic'`)
+	verify(`SELECT count(*) = 2
+		AND count(*) FILTER (WHERE tenant_id = $1 AND normal_membership_id = $3 AND la_membership_id = $4
+			AND normal_subscribed_at = $5 AND la_subscribed_at = $5) = 1
+		AND count(*) FILTER (WHERE tenant_id = $2 AND normal_subscribed_at = $5 AND la_subscribed_at IS NULL) = 1
+		FROM user_topic_subscriptions WHERE user_uid = $6`, first, second, normalID, laID, now, sharedUID)
+	verify(`SELECT NOT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE tenant_id IS NULL)`)
+	if err := m.Migrate(30); err != nil {
+		t.Fatal(err)
+	}
+	var migrationErr database.Error
 	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
 		t.Fatalf("rollback with tenant memberships = %v", err)
 	}

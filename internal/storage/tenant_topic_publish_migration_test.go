@@ -84,7 +84,7 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 					LIKE '% USING btree (tenant_id, job_id, id) WHERE (tenant_id IS NOT NULL)'`)
 		}
 	}
-	if err := m.Migrate(43); err != nil {
+	if err := m.Migrate(44); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
