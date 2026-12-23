@@ -552,7 +552,6 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	bDelete.kid = "BBBB000004"
-	// APNs confirms the broadcast feature is disabled and the old ID is absent.
 	checkError(channels.Delete(ctx, tenantB, activity), nil)
 	expectProvider(bDelete)
 	_, err = channels.Get(ctx, tenantB, activity)

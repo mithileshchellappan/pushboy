@@ -62,7 +62,6 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if err != nil || a.UID != first.UID || a.OwnershipVersion != 2 {
 		t.Fatalf("anonymous promotion = %+v, %v", a, err)
 	}
-	// Simulate a lost response by resubmitting the exact identify operation.
 	if replay, err := store.IdentifyInstallation(ctx, tenant, first.ID, promote, accountA); err != nil || replay != a {
 		t.Fatalf("promotion replay = %+v, %v", replay, err)
 	}
@@ -118,7 +117,6 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if replay, err := store.LogoutInstallation(ctx, tenant, first.ID, logout); err != nil || replay != anonymous {
 		t.Fatalf("logout replay = %+v, %v", replay, err)
 	}
-	// The identify request was prepared before a second logout arrived.
 	delayedIdentify := change(anonymous.OwnershipVersion)
 	secondLogout := change(anonymous.OwnershipVersion)
 	newGeneration, err := store.LogoutInstallation(ctx, tenant, first.ID, secondLogout)
@@ -128,7 +126,6 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	if replay, err := store.LogoutInstallation(ctx, tenant, first.ID, secondLogout); err != nil || replay != newGeneration {
 		t.Fatalf("already anonymous logout replay = %+v, %v", replay, err)
 	}
-	// A later logout invalidates this replay even when the anonymous owner stays the same.
 	if _, err := store.LogoutInstallation(ctx, tenant, first.ID, logout); !errors.Is(err, ErrInstallationOwnershipConflict) {
 		t.Fatalf("overtaken logout replay = %v", err)
 	}

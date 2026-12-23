@@ -26,7 +26,6 @@ func NewSender[T any](taskPipeline pipeline.Pipeline[T], dispatchFunc DispatchFu
 	}
 }
 
-// SetOnSettled runs once per delivery after its final attempt.
 func (s *SenderWorker[T]) SetOnSettled(fn func(T)) {
 	s.onSettled = fn
 }

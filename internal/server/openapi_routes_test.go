@@ -38,7 +38,6 @@ func TestOpenAPIRoutesMatchRouter(t *testing.T) {
 		}
 	}
 
-	// Use production storage capabilities and enable the optional admin routes.
 	srv := New(&storage.PostgresStore{}, nil, nil, nil)
 	if err := srv.EnableAdmin("https://admin.example.test"); err != nil {
 		t.Fatal(err)
@@ -46,7 +45,6 @@ func TestOpenAPIRoutesMatchRouter(t *testing.T) {
 	router := srv.setupRouter()
 	mounted := make(map[string]bool)
 	err = chi.Walk(router, func(method, path string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
-		// Nested Chi group roots may be exposed both with and without a trailing slash.
 		if bare := strings.TrimSuffix(path, "/"); bare != "" && bare != path {
 			ctx := chi.NewRouteContext()
 			if router.Match(ctx, method, bare) && ctx.RoutePattern() == bare {

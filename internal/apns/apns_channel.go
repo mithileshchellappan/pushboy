@@ -49,7 +49,6 @@ func (c *Client) DeleteLiveActivityChannel(ctx context.Context, channelID string
 	if errors.As(err, &apnsErr) && apnsErr.status == http.StatusBadRequest {
 		switch apnsErr.reason {
 		case "ChannelNotRegistered", "FeatureNotEnabled":
-			// Disabling broadcast capability invalidates all channels for the topic.
 			return nil
 		}
 	}
@@ -140,7 +139,6 @@ func (c *Client) doChannelManagementRequest(ctx context.Context, method string, 
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	// A refusal proves non-delivery only before the transport acquires its first connection.
 	var gotConnection atomic.Bool
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) { gotConnection.Store(true) },
@@ -149,8 +147,9 @@ func (c *Client) doChannelManagementRequest(ctx context.Context, method string, 
 	c.release()
 	if err != nil {
 		if !gotConnection.Load() {
-			dialErr, ok := errors.Unwrap(err).(*net.OpError) //nolint:errorlint // Only a direct dial failure proves the request was never sent.
-			if ok && dialErr.Op == "dial" &&
+			cause := errors.Unwrap(err)
+			var dialErr *net.OpError
+			if errors.As(cause, &dialErr) && errors.Is(dialErr, cause) && dialErr.Op == "dial" &&
 				strings.HasPrefix(dialErr.Net, "tcp") && errors.Is(dialErr, syscall.ECONNREFUSED) {
 				return nil, fmt.Errorf("%w: APNs TCP connection refused", ErrChannelRequestRejected)
 			}

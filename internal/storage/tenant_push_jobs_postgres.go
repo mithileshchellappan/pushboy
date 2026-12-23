@@ -465,7 +465,6 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	return tx.Commit()
 }
 
-// skipPendingTenantPushRecipients runs with the publish job locked.
 func skipPendingTenantPushRecipients(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string, fanoutFailed bool) (int64, error) {
 	var skipped int64
 	err := tx.QueryRowContext(ctx, `

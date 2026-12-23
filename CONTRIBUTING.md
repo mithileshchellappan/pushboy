@@ -8,15 +8,17 @@ Follow the [local Go](docs/setup.md#option-2-local-go-process) or [Docker Compos
 
 ## Verification
 
-Set `PUSHBOY_TEST_DATABASE_URL` to a disposable PostgreSQL database whose role can create schemas. `make test` migrates that database and runs the normal and race suites. It requires the named integration tests to pass. Install `jq`, `make`, and [golangci-lint v2.11.4](https://github.com/golangci/golangci-lint/releases/tag/v2.11.4). The deadcode tool uses Go 1.26.11. The server builds with the version in `go.mod`.
+Set `PUSHBOY_TEST_DATABASE_URL` to a disposable PostgreSQL database whose role can create schemas. `make test` migrates that database and runs the normal and race suites. It requires the named integration tests to pass. Install `jq`, `make`, ShellCheck and [golangci-lint v2.11.4](https://github.com/golangci/golangci-lint/releases/tag/v2.11.4). The deadcode tool uses Go 1.26.11. The server builds with the version in `go.mod`.
 
 ```bash
-make lint deadcode test
+make check
 npx --yes @redocly/cli@2.30.6 lint docs/openapi.yaml
 git diff --check
 ```
 
-Run `make hooks` once in a clone to use the tracked pre-commit hook. It runs the same three Make targets and requires the disposable database. This sets the clone's `core.hooksPath` to `.githooks`.
+Run `make hooks` once in a clone to use the tracked pre-commit hook. It runs `make check` and requires the disposable database. This sets the clone's `core.hooksPath` to `.githooks`.
+
+CI allows new linters and removal of existing exclusions. Other changes to lint policy require an explicit update to the guard in CI. Any dead-code finding fails verification.
 
 Add or update focused automated tests for changed behavior. For a reported bug, include a regression test that fails before the fix. Build the Docker image or run a Compose smoke test when deployment files change.
 
@@ -39,11 +41,23 @@ Migration expectations:
 - Keep migrations readable by the non-root Docker user.
 - Test migrations through `docker compose up --build` from a clean volume.
 
+### SQL Performance Review
+
+Every SQL change needs a reason and before/after evidence in the PR, including embedded queries, indexes and migrations. Use the same representative fixture, parameters and limits on both revisions. Report rows, latency, buffer reads, CPU or locks where relevant, and the query plans. For new operations, compare against the previous user flow. For DDL, measure migration duration, locks and the affected queries. Run `EXPLAIN (ANALYZE, BUFFERS)` on disposable data only. Test fresh and analyzed tables for changes sensitive to planner statistics. The [PR check](.github/workflows/pr-evidence.yml) flags SQL files and recognizable statements. Under `## SQL performance`, fill in the `Why`, `Before` and `After` lines in the PR template. Include the full base commit SHA on the Before line and the full head SHA on the After line. Each measurement needs a time with units and either plan details with rows and buffers, a link to the plan, or DDL lock details. Review dynamic fragments and the quality of the evidence manually.
+
 ## Pull Request Workflow
 
 1. Open a PR for the implementation and link its issue or describe the agreed plan. Have an independent reviewer compare the diff against the PR’s base branch and check it against the agreed scope. Fix any deviations and summarize the scope check in the PR.
 2. Get a completed Codex code review on GitHub for the current PR head. Use an existing completed review for that commit or comment `@codex review` and wait for the review. Address actionable findings.
 3. Exercise the changed behavior with dummy data. For API changes, start Pushboy against disposable PostgreSQL, call the affected routes over HTTP and pass returned IDs into subsequent calls where the workflow uses them. Check tenant isolation where relevant and rehearse changed migrations against a populated disposable database. For docs-only PRs, check the changed instructions and links. Record the tested commit SHA, what you ran, and the result in the PR.
 4. Read the diff line by line and remove redundancy, unnecessary helpers, and unnecessary comments. If cleanup or a later push changes behavior covered by the live check, rerun the affected paths and update the result and tested SHA.
-5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the final review link and commit SHA in the PR.
-6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit (Lint, Deadcode, Go and PostgreSQL, OpenAPI, and Docker and Compose). When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
+5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the full tested SHA and results under `## Verification` and link the bot’s completed Codex Review Summary comment. Saving the description reruns the [PR evidence checks](.github/workflows/pr-evidence.yml). The reviewed head check will fail until the current commit has a completed review with no unresolved findings and the summary is linked.
+6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit and the SQL performance evidence and push delivery latency checks to pass. When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
+
+## Push delivery performance
+
+[Performance CI](.github/workflows/performance.yml) builds the PR base and head from Git archives. It runs four alternating pairs so each revision runs first twice against fresh PostgreSQL 16 clones and an isolated HTTP/2 APNs stub. Run `SCENARIO=pr CPUSET=0 bash scripts/perf/run.sh origin/main HEAD` locally with Docker, Go, Bash, jq and OpenSSL. Use the actual base branch. Only committed changes are measured.
+
+Each PR trial seeds 20,000, 5,000 and 100 users across three apps. It schedules twelve jobs of 500 across ten masters, registers 120 devices during delivery and verifies retries and invalidations. The third app publishes its late job after ten distinct campaigns reach the provider. Compare the individual paired changes in the job summary to identify timing variation. First acceptance includes scheduler delay. Drain measures time from first to last acceptance. Correctness failures block the PR. For each latency metric, CI blocks a paired median increase of at least 5 ms and 10% of the base median. Investigate smaller increases reported as `review`. Record both SHAs, workload, limits, results and any regressions.
+
+Larger manual comparisons use `SCENARIO=mixed`, `solo` or `full` with a million users in the largest app. Only `full` sends to a million recipients. Manual runs flag every positive median change. Compare a revision to itself for calibration. Provider acceptance does not confirm device delivery.

@@ -47,7 +47,7 @@ type PublishJob struct {
 	ID           string
 	TopicID      string
 	UserID       string
-	Payload      *model.NotificationPayload // Full notification content
+	Payload      *model.NotificationPayload
 	Status       model.NotificationJobStatus
 	TotalCount   int
 	SuccessCount int

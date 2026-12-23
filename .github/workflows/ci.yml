@@ -49,14 +49,38 @@ jobs:
       - name: Run tests and race tests against PostgreSQL
         run: make test
 
-      - name: Build binary
-        run: go build -trimpath -o /tmp/pushboy ./cmd/pushboy
+      - name: Build all packages
+        run: make build
 
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prevent weaker lint rules on pull requests
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE:.golangci.yml" > "$RUNNER_TEMP/base-lint.yml"
+          ruby -ryaml - "$RUNNER_TEMP/base-lint.yml" .golangci.yml <<'RUBY'
+          before, after = ARGV.map { |path| YAML.safe_load(File.read(path)) }
+          old, current = [before, after].map { |config| config.fetch("linters") }
+          removed = old.fetch("enable") - current.fetch("enable")
+          abort "Removed linters: #{removed.join(', ')}" unless removed.empty?
+          original, proposed = [old, current].map do |linters|
+            linters.delete("enable")
+            exclusions = linters.delete("exclusions") || {}
+            rules = Array(exclusions.delete("rules"))
+            linters["exclusions"] = exclusions unless exclusions.empty?
+            rules
+          end
+          abort "Lint exclusions cannot grow" unless (proposed - original).empty?
+          abort "Review changes to the lint policy in CI" unless before == after
+          RUBY
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -74,14 +98,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.11'
       - run: make deadcode
-        env:
-          DEADCODE_BASE: ${{ github.event.pull_request.base.sha }}
 
   openapi:
     name: OpenAPI

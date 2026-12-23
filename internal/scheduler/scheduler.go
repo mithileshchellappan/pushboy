@@ -27,7 +27,6 @@ const (
 	recoverySubmitTimeout  = 2 * time.Second
 )
 
-// Claims must outlive the outcome writer’s flush and retry window.
 func ClaimTimeoutForOutcomeFlush(outcomeFlushSeconds int) time.Duration {
 	if outcomeFlushSeconds < 1 {
 		return minPushClaimTimeout
@@ -85,7 +84,6 @@ func (s *Scheduler) SetClaimTimeout(timeout time.Duration) {
 	s.claimTimeout = timeout
 }
 
-// JobPipeline tracks submissions from every normal-push producer.
 func (s *Scheduler) JobPipeline() pipeline.Pipeline[model.JobItem] {
 	return s.jobPipeline
 }

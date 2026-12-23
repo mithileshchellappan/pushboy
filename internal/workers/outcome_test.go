@@ -98,7 +98,6 @@ func TestPushOutcomeWorkerIsolatesPoisonReceiptAndDropsAfterMaxAttempts(t *testi
 		t.Fatalf("applied healthy receipts = %v, want [ok-1 ok-2 ok-3]", gotApplied)
 	}
 
-	// Exhaust remaining retry attempts; item must be dropped after maxOutcomeFlushAttempts.
 	retry = worker.processChunkQueue(context.Background(), retry)
 	if len(retry) != 1 || len(retry[0]) != 1 || retry[0][0].attempts != 2 {
 		t.Fatalf("retry after second flush = %+v, want attempts=2", retry)

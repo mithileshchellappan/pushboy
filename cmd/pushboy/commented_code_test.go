@@ -1,18 +1,17 @@
 package main
 
 import (
-	"go/ast"
-	"go/parser"
 	"go/scanner"
 	"go/token"
 	"io/fs"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func TestNoMostlyCommentedOutSourceFiles(t *testing.T) {
+func TestSourceComments(t *testing.T) {
 	repo := os.DirFS("../..")
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -34,12 +33,13 @@ func TestNoMostlyCommentedOutSourceFiles(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		var live, commented int
 		if goFile {
-			live, commented = goCodeLines(src)
-		} else {
-			live, commented = markedCodeLines(string(src), prefix, pattern)
+			for _, line := range disallowedGoComments(src) {
+				t.Errorf("%s:%d: remove Go comment or use a standalone reference URL", path, line)
+			}
+			return nil
 		}
+		live, commented := markedCodeLines(string(src), prefix, pattern)
 		if commented > live {
 			t.Errorf("%s has %d commented-out code lines and %d live code lines", path, commented, live)
 		}
@@ -50,39 +50,43 @@ func TestNoMostlyCommentedOutSourceFiles(t *testing.T) {
 	}
 }
 
-func goCodeLines(src []byte) (live, commented int) {
-	fset := token.NewFileSet()
-	file := fset.AddFile("", -1, len(src))
+var goDirective = regexp.MustCompile(`^//(?:(?:go:(?:build|debug|embed|generate|linkname|wasmimport|wasmexport)| \+build)[ \t]+\S.*|go:(?:noescape|noinline|nosplit|norace|nocheckptr|uintptrescapes))$`)
+var sourceLink = regexp.MustCompile(`^https?://[^\s/?#]+(?:[/?#]\S*)?$`)
+
+func disallowedGoComments(src []byte) []int {
+	file := token.NewFileSet().AddFile("", -1, len(src))
 	var lexer scanner.Scanner
 	lexer.Init(file, src, nil, scanner.ScanComments)
 
-	var comments []string
-	lastLiveLine := 0
+	var lines []int
 	for {
 		pos, kind, literal := lexer.Scan()
-		if kind == token.COMMENT {
-			body := strings.TrimPrefix(literal, "//")
-			body = strings.TrimSuffix(strings.TrimPrefix(body, "/*"), "*/")
-			comments = append(comments, strings.Split(body, "\n")...)
-			continue
-		}
-		if kind == token.SEMICOLON && literal == "\n" {
-			continue
-		}
-		commented += countGoCommentLines(comments)
-		comments = comments[:0]
 		if kind == token.EOF {
-			return live, commented
+			return lines
 		}
-		line := file.Line(pos)
-		endLine := line + strings.Count(literal, "\n")
-		live += endLine - max(line, lastLiveLine+1) + 1
-		lastLiveLine = endLine
+		if kind != token.COMMENT || goDirective.MatchString(literal) {
+			continue
+		}
+		link := strings.TrimPrefix(literal, "//")
+		if strings.HasPrefix(literal, "/*") {
+			link = strings.TrimSuffix(literal[2:], "*/")
+		}
+		if !sourceLink.MatchString(strings.TrimSpace(link)) {
+			lines = append(lines, file.PositionFor(pos, false).Line)
+		}
 	}
 }
 
-func TestGoCommentedCodeAfterProse(t *testing.T) {
-	live, commented := goCodeLines([]byte(`package main
+func TestGoCommentRules(t *testing.T) {
+	src := []byte(`//go:build linux
+// +build linux
+
+package test
+//go:embed data.json
+var contents string
+var text = "// literal /* ignored */"
+// https://example.com/doc#format
+/* https://example.com/doc */
 // Old worker implementation retained for reference.
 // func work() {
 //     if ready() {
@@ -90,63 +94,21 @@ func TestGoCommentedCodeAfterProse(t *testing.T) {
 //     }
 //     cleanup()
 // }
-`))
-	if live != 1 || commented != 6 {
-		t.Fatalf("got %d live and %d commented-out lines, want 1 and 6", live, commented)
+var answer = 42 // prose
+/* disabled
+code */
+// https://example.com/doc with extra words
+//go:invented
+//nolint:errorlint
+`)
+	want := []int{10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22}
+	if got := disallowedGoComments(src); !slices.Equal(got, want) {
+		t.Fatalf("unexpected comment lines %v, want %v", got, want)
 	}
-}
-
-func countGoCommentLines(lines []string) int {
-	for index, line := range lines {
-		if index > 0 && !goDeclaration.MatchString(strings.TrimSpace(line)) {
-			continue
-		}
-		if !parsesAsGo(strings.Join(lines[index:], "\n")) {
-			continue
-		}
-		count := 0
-		for _, line := range lines[index:] {
-			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "//") {
-				count++
-			}
-		}
-		return count
-	}
-	return 0
 }
 
 var isWorkflowRun = regexp.MustCompile(`^(?:-\s+)?run:\s*[|>][+\-0-9]*(?:\s+#.*)?$`)
 
-var goDeclaration = regexp.MustCompile(`^(?:package|import|var|const|type|func)\s`)
-
-func parsesAsGo(source string) bool {
-	program := source
-	if !strings.HasPrefix(strings.TrimSpace(program), "package ") {
-		program = "package comment\n" + program
-	}
-	if file, err := parser.ParseFile(token.NewFileSet(), "", program, parser.SkipObjectResolution); err == nil && len(file.Decls) > 0 {
-		return true
-	}
-
-	expr, err := parser.ParseExpr("func() {\n" + source + "\n}")
-	if err != nil {
-		return false
-	}
-	for _, stmt := range expr.(*ast.FuncLit).Body.List {
-		switch stmt := stmt.(type) {
-		case *ast.EmptyStmt:
-		case *ast.ExprStmt:
-			if _, ok := stmt.X.(*ast.CallExpr); ok {
-				return true
-			}
-		default:
-			return true
-		}
-	}
-	return false
-}
-
-// Recognize explicit command/statement forms rather than prose after a marker.
 var (
 	shellCode     = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*=|(?:export|readonly)\s+\w+=|(?:if|elif|while)\s+.*;\s*(?:then|do)\b|(?:then|else|fi|do|done|esac)\s*$|(?:echo|printf|exit|cd|mkdir|rm|cp|mv|curl|exec|set|trap)\s+(?:["'$-]|[./]|[0-9]+\s*$)|(?:git\s+(?:add|commit|fetch|init|push)|go\s+(?:build|fmt|mod|run|test|vet)|docker\s+(?:build|compose|push|run))\b)`)
 	sqlCode       = regexp.MustCompile(`(?i)^(?:SELECT\s+.*(?:\bFROM\b|;)|WITH\s+\w+\s+AS\s*\(|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET|(?:CREATE|DROP|ALTER|TRUNCATE)\s+(?:TABLE|SCHEMA|TYPE|INDEX|UNIQUE\s+INDEX|VIEW|FUNCTION|TRIGGER|EXTENSION)|(?:BEGIN|COMMIT|ROLLBACK);|DO\s+\$)`)

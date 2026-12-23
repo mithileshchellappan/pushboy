@@ -36,12 +36,10 @@ func NewMaster[J any, T any](jobPipeline pipeline.Pipeline[J], taskPipeline pipe
 	}
 }
 
-// SetOnStart registers a callback invoked once when a delivery begins its first attempt.
 func (m *MasterWorker[J, T]) SetOnStart(fn func(J)) {
 	m.onStart = fn
 }
 
-// SetOnSettled runs once per delivery after its final attempt.
 func (m *MasterWorker[J, T]) SetOnSettled(fn func(J)) {
 	m.onSettled = fn
 }

@@ -161,61 +161,24 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		log.Printf("Warning: Silent notification sent without data payload")
 	}
 
-	android := &AndroidConfig{}
-	hasAndroidConfig := false
-
-	if payload.CollapseID != "" {
-		android.CollapseKey = payload.CollapseID
-		hasAndroidConfig = true
+	android := &AndroidConfig{CollapseKey: payload.CollapseID, Priority: "HIGH"}
+	if payload.Silent && payload.Priority == "high" {
+		log.Printf("Warning: Silent notification requested with high priority - forcing NORMAL per FCM requirements")
 	}
-
-	if payload.Silent {
-		if payload.Priority == "high" {
-			log.Printf("Warning: Silent notification requested with high priority - forcing NORMAL per FCM requirements")
-		}
+	if payload.Silent || payload.Priority == "normal" {
 		android.Priority = "NORMAL"
-		hasAndroidConfig = true
-	} else if payload.Priority == "normal" {
-		android.Priority = "NORMAL"
-		hasAndroidConfig = true
-	} else {
-		android.Priority = "HIGH"
-		hasAndroidConfig = true
 	}
-
 	if payload.TTL > 0 {
 		android.TTL = fmt.Sprintf("%ds", payload.TTL)
-		hasAndroidConfig = true
 	}
-
-	if !payload.Silent {
-		androidNotif := &AndroidNotification{}
-		hasAndroidNotif := false
-
-		if payload.Sound != "" {
-			androidNotif.Sound = payload.Sound
-			hasAndroidNotif = true
-		}
-
-		if payload.ThreadID != "" {
-			androidNotif.Tag = payload.ThreadID
-			hasAndroidNotif = true
-		}
-
-		if payload.Category != "" {
-			androidNotif.ClickAction = payload.Category
-			hasAndroidNotif = true
-		}
-
-		if hasAndroidNotif {
-			android.Notification = androidNotif
-			hasAndroidConfig = true
+	if !payload.Silent && (payload.Sound != "" || payload.ThreadID != "" || payload.Category != "") {
+		android.Notification = &AndroidNotification{
+			Sound:       payload.Sound,
+			Tag:         payload.ThreadID,
+			ClickAction: payload.Category,
 		}
 	}
-
-	if hasAndroidConfig {
-		message.Android = android
-	}
+	message.Android = android
 
 	err := c.sendMessageWithAdmission(ctx, message, admit, false)
 	if admit != nil {
@@ -295,7 +258,6 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 					retryInline = false
 				}
 			} else if resp.StatusCode == http.StatusTooManyRequests {
-				// FCM’s 60-second default cooldown for 429 exceeds the inline retry budget.
 				retryInline = false
 			}
 			if retryInline {

@@ -12,7 +12,6 @@ type Delivery[T any] interface {
 	Attempt() int
 	Get() T
 	Ack(ctx context.Context) error
-	// Nack returns true when the delivery was queued for another attempt.
 	Nack(ctx context.Context, cause error) (requeued bool, err error)
 }
 

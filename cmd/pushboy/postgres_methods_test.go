@@ -36,7 +36,6 @@ func TestPostgresStoreMethodsHaveProductionCallers(t *testing.T) {
 	roots := []*ssa.Function{command.Func("main"), command.Func("init")}
 	graph := rta.Analyze(roots, true).CallGraph
 
-	// RTA also marks exported methods as reachable through reflection.
 	seen := make(map[*callgraph.Node]bool)
 	var visit func(*callgraph.Node)
 	visit = func(node *callgraph.Node) {
