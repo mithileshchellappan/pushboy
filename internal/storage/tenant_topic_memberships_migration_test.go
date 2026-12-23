@@ -124,10 +124,19 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 		AND bool_and((legacy_normal_topic_id IS NOT NULL) = (tenant_id IS NULL AND normal_subscribed_at IS NOT NULL))
 		AND bool_and((legacy_la_topic_id IS NOT NULL) = (tenant_id IS NULL AND la_subscribed_at IS NOT NULL))
 		FROM user_topic_subscriptions`)
-	if err := m.Steps(1); err != nil {
+	if err := m.Migrate(45); err != nil {
 		t.Fatal(err)
 	}
 	var pgErr *pq.Error
+	for _, query := range []string{
+		`UPDATE user_topic_subscriptions SET user_id = 'normal' WHERE user_id = 'both'`,
+		`UPDATE user_topic_subscriptions SET legacy_normal_subscription_id = 'historical-id' WHERE user_id = 'both'`,
+		`UPDATE user_topic_subscriptions SET legacy_la_subscription_id = 'historical-id' WHERE user_id = 'both'`,
+	} {
+		if _, err := db.ExecContext(ctx, query); !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			t.Fatalf("expected duplicate key for %s, got %v", query, err)
+		}
+	}
 	_, err := db.ExecContext(ctx, `INSERT INTO user_topic_subscriptions
 		(user_id, topic_id, legacy_la_subscription_id, la_subscribed_at)
 		VALUES ('la', 'second-only', 'unassigned', now())`)

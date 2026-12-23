@@ -153,9 +153,11 @@ Migration 33 supports tenant topic jobs. Before the first such job is accepted, 
 
 Migration 44 replaces the two generated topic keys for unassigned memberships with one key. Both the upgrade and rollback take an `ACCESS EXCLUSIVE` lock on `topics` and `user_topic_subscriptions` and rewrite the membership table. Schedule downtime and allow space for the table and rebuilt indexes. Each subscription keeps its original ID, lane and timestamp.
 
+Migrations 45 and 46 rebuild indexes on historical user and subscription IDs. Schedule downtime for `ACCESS EXCLUSIVE` locks on `user_topic_subscriptions` (45) and on `tokens`, `live_activity_tokens` and `publish_jobs` (46). Rollback takes the same locks except that `publish_jobs` takes a `SHARE` lock, which permits reads and blocks writes. Allow extra disk space to restore the full indexes.
+
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 44. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 46. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 
