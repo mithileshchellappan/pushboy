@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
@@ -289,7 +290,7 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatalf("snapshot wrong devices: %+v, %+v", movedReceipt, retainedReceipt)
 	}
 
-	forged := model.DeliveryReceipt{ID: uuid.NewString(), JobID: job.ID, TokenID: "legacy-token", Status: model.DeliveryStatusFailed}
+	forged := model.DeliveryReceipt{ID: uuid.NewString(), JobID: job.ID, ClaimID: uuid.New(), Status: model.DeliveryStatusFailed}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{forged}); err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +361,9 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 		t.Fatalf("admit reconfirmed sibling: %+v, %v", attempt, err)
 	}
 	success := model.DeliveryReceipt{TenantID: tenant, JobID: job.ID, ID: retainedReceipt.ID, ClaimID: retainedClaim, Status: model.DeliveryStatusSuccess}
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{success, success}); err != nil {
+	unscoped := success
+	unscoped.TenantID = uuid.Nil
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{unscoped, success, success}); err != nil {
 		t.Fatal(err)
 	}
 	finished, err := store.GetTenantJob(ctx, tenant, job.ID)
@@ -429,7 +432,11 @@ func TestPostgresTenantPushScheduledSnapshotAndLegacyIsolation(t *testing.T) {
 
 func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	ctx := t.Context()
-	store := tenantKeyManagementStore(t)
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
 	tenant := tenantPushJobTestTenant(t, store)
 	device := enrollPushRegistrationTestDevice(t, store, tenant)
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "push-project")
@@ -582,6 +589,21 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	invalid.JobID, invalid.ID, invalid.ClaimID = jobID, receiptID, claimID
 	invalid.TokenInvalidSince = nil
 	pendingJobID, pendingReceiptID := createJob(model.NotificationJobStatusDispatched)
+	if _, err := db.ExecContext(ctx, `
+		ALTER TABLE publish_jobs ADD CONSTRAINT reject_test_completion CHECK (status <> 'COMPLETED') NOT VALID
+	`); err != nil {
+		t.Fatal(err)
+	}
+	var pgErr *pq.Error
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); !errors.As(err, &pgErr) || pgErr.Constraint != "reject_test_completion" {
+		t.Fatalf("apply invalidation with completion blocked: %v", err)
+	}
+	if _, err := store.CheckTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID); err != nil {
+		t.Fatalf("rolled-back invalidation changed claim or registration: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE publish_jobs DROP CONSTRAINT reject_test_completion"); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
 		t.Fatal(err)
 	}
@@ -596,6 +618,9 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 	}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{invalid}); err != nil {
 		t.Fatal(err)
+	}
+	if job, err := store.GetTenantJob(ctx, tenant, jobID); err != nil || job.FailureCount != 1 || job.Status != model.NotificationJobStatusCompleted {
+		t.Fatalf("invalidation retry settled incorrectly: %+v, %v", job, err)
 	}
 	if replay, err := store.RegisterPush(ctx, tenant, device.ID, confirmation); err != nil || replay != current {
 		t.Fatalf("replay changed provider invalidation evidence: %+v, %v", replay, err)
