@@ -15,6 +15,27 @@ import (
 
 const tenantPushSuccessBatchLimit = 1000
 
+func (s *PostgresStore) ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error {
+	for len(receipts) > 0 {
+		if receipts[0].Status != model.DeliveryStatusSuccess {
+			if err := s.applyTenantPushOutcome(ctx, receipts[0]); err != nil {
+				return err
+			}
+			receipts = receipts[1:]
+			continue
+		}
+		n := 1
+		for n < min(len(receipts), tenantPushSuccessBatchLimit) && receipts[n].Status == model.DeliveryStatusSuccess {
+			n++
+		}
+		if err := s.applyTenantPushSuccesses(ctx, receipts[:n]); err != nil {
+			return err
+		}
+		receipts = receipts[n:]
+	}
+	return nil
+}
+
 func (s *PostgresStore) applyTenantPushSuccesses(ctx context.Context, receipts []model.DeliveryReceipt) error {
 	type jobKey struct {
 		tenantID uuid.UUID
@@ -23,7 +44,7 @@ func (s *PostgresStore) applyTenantPushSuccesses(ctx context.Context, receipts [
 	var jobs []jobKey
 	byJob := make(map[jobKey][]model.DeliveryReceipt)
 	for _, receipt := range receipts {
-		if receipt.ClaimID == uuid.Nil {
+		if receipt.TenantID == uuid.Nil || receipt.ClaimID == uuid.Nil {
 			continue
 		}
 		key := jobKey{receipt.TenantID, receipt.JobID}
@@ -95,7 +116,7 @@ func (s *PostgresStore) applyTenantPushJobSuccesses(ctx context.Context, tenantI
 
 func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt model.DeliveryReceipt) error {
 	status, reason := tenantPushReceiptResult(receipt)
-	if status == "" || receipt.ClaimID == uuid.Nil {
+	if status == "" || receipt.TenantID == uuid.Nil || receipt.ClaimID == uuid.Nil {
 		return nil
 	}
 

@@ -60,7 +60,6 @@ type SendOutcome struct {
 type DeliveryReceipt struct {
 	ID                          string
 	JobID                       string
-	TokenID                     string
 	Status                      DeliveryStatus
 	StatusReason                string
 	DispatchedAt                time.Time
