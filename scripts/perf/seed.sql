@@ -6,7 +6,7 @@ INSERT INTO users (tenant_id, uid, kind)
 SELECT :'tenant', (:'tenant_hex' || '-0001-4000-8000-0000' || lpad(to_hex(i), 8, '0'))::uuid, 'anonymous'
 FROM generate_series(:start::int, :last_id::int) AS i;
 
-INSERT INTO tenant_devices (tenant_id, id, user_uid, origin, notification_permission, os)
+INSERT INTO :"devices" (tenant_id, id, user_uid, origin, notification_permission, os)
 SELECT :'tenant',
     (:'tenant_hex' || '-0002-4000-8000-0000' || lpad(to_hex(i), 8, '0'))::uuid,
     (:'tenant_hex' || '-0001-4000-8000-0000' || lpad(to_hex(i), 8, '0'))::uuid,
@@ -19,7 +19,7 @@ SELECT :'tenant',
     (:'tenant_hex' || '-0003-4000-8000-0000' || lpad(to_hex(i), 8, '0'))::uuid
 FROM generate_series(:start::int, :last_id::int) AS i;
 
-INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+INSERT INTO :"operations" (tenant_id, device_id, operation_id, request_digest)
 SELECT :'tenant',
     (:'tenant_hex' || '-0002-4000-8000-0000' || lpad(to_hex(i), 8, '0'))::uuid,
     (:'tenant_hex' || '-0004-4000-8000-0000' || lpad(to_hex(i), 8, '0'))::uuid,

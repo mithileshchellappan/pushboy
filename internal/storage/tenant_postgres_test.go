@@ -32,7 +32,7 @@ func TestBootstrapTenantCreatesOneAppAndHashedKey(t *testing.T) {
 	var tenantExists, keyExists bool
 	err = store.db.QueryRowContext(t.Context(), `
 		SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1),
-		       EXISTS (SELECT 1 FROM tenant_api_keys WHERE tenant_id = $1)
+		       EXISTS (SELECT 1 FROM api_keys WHERE tenant_id = $1)
 	`, attemptedID).Scan(&tenantExists, &keyExists)
 	if err != nil || tenantExists || keyExists {
 		t.Fatalf("after failed handoff: tenant = %t, key = %t, error = %v", tenantExists, keyExists, err)
@@ -48,7 +48,7 @@ func TestBootstrapTenantCreatesOneAppAndHashedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := store.db.Exec(`DELETE FROM tenant_api_keys WHERE tenant_id = $1`, tenant.ID); err != nil {
+		if _, err := store.db.Exec(`DELETE FROM api_keys WHERE tenant_id = $1`, tenant.ID); err != nil {
 			t.Errorf("delete test key: %v", err)
 		}
 		if _, err := store.db.Exec(`DELETE FROM tenants WHERE id = $1`, tenant.ID); err != nil {
@@ -73,7 +73,7 @@ func TestBootstrapTenantCreatesOneAppAndHashedKey(t *testing.T) {
 	var scopes []string
 	err = store.db.QueryRow(`
 		SELECT t.id, k.secret_hash, k.scopes
-		FROM tenants t JOIN tenant_api_keys k ON k.tenant_id = t.id
+		FROM tenants t JOIN api_keys k ON k.tenant_id = t.id
 		WHERE t.name = $1 AND k.id = $2`, name, keyID,
 	).Scan(&storedTenantID, &storedHash, pq.Array(&scopes))
 	if err != nil {
@@ -110,8 +110,8 @@ func TestBootstrapTenantCreatesOneAppAndHashedKey(t *testing.T) {
 		set   string
 		clear string
 	}{
-		{"revoked", keyID, `UPDATE tenant_api_keys SET revoked_at = statement_timestamp() WHERE id = $1`, `UPDATE tenant_api_keys SET revoked_at = NULL WHERE id = $1`},
-		{"expired", keyID, `UPDATE tenant_api_keys SET created_at = statement_timestamp() - interval '2 seconds', expires_at = statement_timestamp() - interval '1 second' WHERE id = $1`, `UPDATE tenant_api_keys SET expires_at = NULL WHERE id = $1`},
+		{"revoked", keyID, `UPDATE api_keys SET revoked_at = statement_timestamp() WHERE id = $1`, `UPDATE api_keys SET revoked_at = NULL WHERE id = $1`},
+		{"expired", keyID, `UPDATE api_keys SET created_at = statement_timestamp() - interval '2 seconds', expires_at = statement_timestamp() - interval '1 second' WHERE id = $1`, `UPDATE api_keys SET expires_at = NULL WHERE id = $1`},
 		{"tenant disabled", tenant.ID, `UPDATE tenants SET disabled_at = statement_timestamp() WHERE id = $1`, `UPDATE tenants SET disabled_at = NULL WHERE id = $1`},
 	} {
 		t.Run(state.name, func(t *testing.T) {
@@ -137,7 +137,7 @@ func TestBootstrapTenantCreatesOneAppAndHashedKey(t *testing.T) {
 		t.Fatalf("duplicate name error = %v, want AlreadyExists", err)
 	}
 	var keys int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM tenant_api_keys WHERE tenant_id = $1`, tenant.ID).Scan(&keys); err != nil {
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM api_keys WHERE tenant_id = $1`, tenant.ID).Scan(&keys); err != nil {
 		t.Fatal(err)
 	}
 	if keys != 1 {
@@ -172,7 +172,7 @@ func bootstrapKeyManagementTenant(t *testing.T, store *PostgresStore) (ServerKey
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := store.db.Exec(`DELETE FROM tenant_api_keys WHERE tenant_id = $1`, tenant.ID); err != nil {
+		if _, err := store.db.Exec(`DELETE FROM api_keys WHERE tenant_id = $1`, tenant.ID); err != nil {
 			t.Errorf("delete test keys: %v", err)
 		}
 		if _, err := store.db.Exec(`DELETE FROM tenants WHERE id = $1`, tenant.ID); err != nil {
@@ -212,14 +212,14 @@ func TestServerKeyRotationOverlapAndTenantIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var revokedAt time.Time
-	if err := store.db.QueryRow(`SELECT revoked_at FROM tenant_api_keys WHERE id = $1`, first.KeyID).Scan(&revokedAt); err != nil {
+	if err := store.db.QueryRow(`SELECT revoked_at FROM api_keys WHERE id = $1`, first.KeyID).Scan(&revokedAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RevokeServerKey(ctx, access, first.KeyID); err != nil {
 		t.Fatalf("repeat revocation: %v", err)
 	}
 	var repeatedAt time.Time
-	if err := store.db.QueryRow(`SELECT revoked_at FROM tenant_api_keys WHERE id = $1`, first.KeyID).Scan(&repeatedAt); err != nil {
+	if err := store.db.QueryRow(`SELECT revoked_at FROM api_keys WHERE id = $1`, first.KeyID).Scan(&repeatedAt); err != nil {
 		t.Fatal(err)
 	}
 	if !revokedAt.Equal(repeatedAt) {
@@ -243,7 +243,7 @@ func TestServerKeyRotationOverlapAndTenantIsolation(t *testing.T) {
 	}
 	hash := sha256.Sum256(secret)
 	var storedHash []byte
-	if err := store.db.QueryRow(`SELECT secret_hash FROM tenant_api_keys WHERE id = $1`, id).Scan(&storedHash); err != nil {
+	if err := store.db.QueryRow(`SELECT secret_hash FROM api_keys WHERE id = $1`, id).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(storedHash, hash[:]) {
@@ -265,13 +265,13 @@ func TestServerKeyManagementRevalidatesAuthorizationAndBoundsDelegation(t *testi
 		{name: "duplicate scopes", scopes: []string{"read", "read"}, want: ErrInvalidKeyRequest},
 		{name: "unknown scope", scopes: []string{"admin"}, want: ErrInvalidKeyRequest},
 		{name: "expired request", scopes: []string{"read"}, expiryOffset: -time.Hour, want: ErrInvalidKeyRequest},
-		{name: "scope escalation", update: `UPDATE tenant_api_keys SET scopes = ARRAY['keys:manage', 'read'] WHERE id = $1`, scopes: []string{"send"}, want: ErrInsufficientKeyScope},
-		{name: "missing management scope", update: `UPDATE tenant_api_keys SET scopes = ARRAY['read'] WHERE id = $1`, scopes: []string{"read"}, want: ErrInsufficientKeyScope},
-		{name: "unbounded expiry escalation", update: `UPDATE tenant_api_keys SET expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, scopes: []string{"read"}, want: ErrInsufficientKeyScope},
-		{name: "later expiry escalation", update: `UPDATE tenant_api_keys SET expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, scopes: []string{"read"}, expiryOffset: 2 * time.Hour, want: ErrInsufficientKeyScope},
-		{name: "revoked actor", update: `UPDATE tenant_api_keys SET revoked_at = clock_timestamp() WHERE id = $1`, scopes: []string{"read"}, want: ErrInvalidServerKey},
-		{name: "expired actor", update: `UPDATE tenant_api_keys SET created_at = clock_timestamp() - interval '2 hours', expires_at = clock_timestamp() - interval '1 hour' WHERE id = $1`, scopes: []string{"read"}, want: ErrInvalidServerKey},
-		{name: "disabled tenant", update: `UPDATE tenants SET disabled_at = clock_timestamp() WHERE id = (SELECT tenant_id FROM tenant_api_keys WHERE id = $1)`, scopes: []string{"read"}, want: ErrInvalidServerKey},
+		{name: "scope escalation", update: `UPDATE api_keys SET scopes = ARRAY['keys:manage', 'read'] WHERE id = $1`, scopes: []string{"send"}, want: ErrInsufficientKeyScope},
+		{name: "missing management scope", update: `UPDATE api_keys SET scopes = ARRAY['read'] WHERE id = $1`, scopes: []string{"read"}, want: ErrInsufficientKeyScope},
+		{name: "unbounded expiry escalation", update: `UPDATE api_keys SET expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, scopes: []string{"read"}, want: ErrInsufficientKeyScope},
+		{name: "later expiry escalation", update: `UPDATE api_keys SET expires_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, scopes: []string{"read"}, expiryOffset: 2 * time.Hour, want: ErrInsufficientKeyScope},
+		{name: "revoked actor", update: `UPDATE api_keys SET revoked_at = clock_timestamp() WHERE id = $1`, scopes: []string{"read"}, want: ErrInvalidServerKey},
+		{name: "expired actor", update: `UPDATE api_keys SET created_at = clock_timestamp() - interval '2 hours', expires_at = clock_timestamp() - interval '1 hour' WHERE id = $1`, scopes: []string{"read"}, want: ErrInvalidServerKey},
+		{name: "disabled tenant", update: `UPDATE tenants SET disabled_at = clock_timestamp() WHERE id = (SELECT tenant_id FROM api_keys WHERE id = $1)`, scopes: []string{"read"}, want: ErrInvalidServerKey},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			actor, _ := bootstrapKeyManagementTenant(t, store)
@@ -290,7 +290,7 @@ func TestServerKeyManagementRevalidatesAuthorizationAndBoundsDelegation(t *testi
 				t.Fatalf("issue error = %v, want %v, credential returned = %v", err, tc.want, id != uuid.Nil || key != "")
 			}
 			var count int
-			if err := store.db.QueryRow(`SELECT count(*) FROM tenant_api_keys WHERE tenant_id = $1`, actor.TenantID).Scan(&count); err != nil {
+			if err := store.db.QueryRow(`SELECT count(*) FROM api_keys WHERE tenant_id = $1`, actor.TenantID).Scan(&count); err != nil {
 				t.Fatal(err)
 			}
 			if count != 1 {
@@ -305,7 +305,7 @@ func TestServerKeyManagementRevalidatesAuthorizationAndBoundsDelegation(t *testi
 	}
 	actor, _ := bootstrapKeyManagementTenant(t, store)
 	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Microsecond)
-	if _, err := store.db.Exec(`UPDATE tenant_api_keys SET expires_at = $2, scopes = ARRAY['keys:manage', 'read'] WHERE id = $1`, actor.KeyID, expires); err != nil {
+	if _, err := store.db.Exec(`UPDATE api_keys SET expires_at = $2, scopes = ARRAY['keys:manage', 'read'] WHERE id = $1`, actor.KeyID, expires); err != nil {
 		t.Fatal(err)
 	}
 	id, key, err := store.IssueServerKey(ctx, actor, []string{"keys:manage", "read"}, &expires)
@@ -313,7 +313,7 @@ func TestServerKeyManagementRevalidatesAuthorizationAndBoundsDelegation(t *testi
 		t.Fatalf("bounded delegation: %v", err)
 	}
 	var gotExpiry time.Time
-	if err := store.db.QueryRow(`SELECT expires_at FROM tenant_api_keys WHERE id = $1`, id).Scan(&gotExpiry); err != nil {
+	if err := store.db.QueryRow(`SELECT expires_at FROM api_keys WHERE id = $1`, id).Scan(&gotExpiry); err != nil {
 		t.Fatal(err)
 	}
 	if !gotExpiry.Equal(expires) {
@@ -361,7 +361,7 @@ func TestServerKeyConcurrentRevocationAndIssuance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE tenant_api_keys SET revoked_at = clock_timestamp() WHERE id = $1`, actor.KeyID); err != nil {
+	if _, err := tx.Exec(`UPDATE api_keys SET revoked_at = clock_timestamp() WHERE id = $1`, actor.KeyID); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

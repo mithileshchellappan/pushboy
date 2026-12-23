@@ -77,7 +77,6 @@ func TestPostgresTenantMigrationRollback(t *testing.T) {
 	if err := m.Migrate(18); err != nil {
 		t.Fatalf("apply migration 18: %v", err)
 	}
-	store := &PostgresStore{db: db}
 
 	rollBack := func(from uint, blocked bool) {
 		t.Helper()
@@ -96,12 +95,12 @@ func TestPostgresTenantMigrationRollback(t *testing.T) {
 		}
 	}
 
-	var tenant Tenant
-	var key string
-	if err := store.BootstrapTenant(ctx, "Rollback test", func(created Tenant, secret string) error {
-		tenant, key = created, secret
-		return nil
-	}); err != nil {
+	tenant := Tenant{ID: uuid.New()}
+	keyID := uuid.New()
+	if _, err := db.ExecContext(ctx, `
+		WITH app AS (INSERT INTO tenants (id, name) VALUES ($1, 'Rollback test') RETURNING id)
+		INSERT INTO tenant_api_keys (id, tenant_id, secret_hash, scopes)
+		SELECT $2, id, sha256('rollback key'), ARRAY['read'] FROM app`, tenant.ID, keyID); err != nil {
 		t.Fatal(err)
 	}
 	priorUID := uuid.New()
@@ -372,8 +371,11 @@ func TestPostgresTenantMigrationRollback(t *testing.T) {
 	}
 
 	rollBack(17, true)
-	if _, err := store.AuthenticateServerKey(ctx, key); err != nil {
-		t.Fatalf("bootstrap key after blocked rollback: %v", err)
+	var valid bool
+	if err := db.QueryRowContext(ctx, `
+		SELECT secret_hash = sha256('rollback key') AND scopes = ARRAY['read'] AND revoked_at IS NULL
+		FROM tenant_api_keys WHERE tenant_id = $1 AND id = $2`, tenant.ID, keyID).Scan(&valid); err != nil || !valid {
+		t.Fatalf("bootstrap key after blocked rollback = %t, %v", valid, err)
 	}
 	if err := m.Force(17); err != nil {
 		t.Fatalf("restore recorded migration version 17: %v", err)
@@ -573,34 +575,47 @@ func TestPostgresPushRegistrationInvalidationMigration(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'registration migration')`, tenant); err != nil {
 		t.Fatal(err)
 	}
-	device := enrollPushRegistrationTestDevice(t, store, tenant)
+	deviceID := uuid.New()
+	if _, err := db.ExecContext(ctx, `
+		WITH owner AS (INSERT INTO users (tenant_id, uid, kind) VALUES ($1, gen_random_uuid(), 'anonymous') RETURNING uid)
+		INSERT INTO tenant_devices (tenant_id, id, user_uid, origin) SELECT $1, $2, uid, 'registered' FROM owner`, tenant, deviceID); err != nil {
+		t.Fatal(err)
+	}
 	provider := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "test-project")
 	registrationID := uuid.New()
 	const endpoint = "historical-endpoint"
+	operationID := uuid.New()
+	digest := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%s\x00%s", uuid.Nil, 0, provider, endpoint))
 	fingerprint := sha256.Sum256([]byte(endpoint))
 	confirmedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	if _, err := db.ExecContext(ctx, `
 		WITH op AS (
 			INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
-			VALUES ($1, $2, gen_random_uuid(), decode(repeat('00', 32), 'hex')) RETURNING *
+			VALUES ($1, $2, $8, $9) RETURNING tenant_id, device_id, operation_id
 		)
 		INSERT INTO tokens (id, tenant_id, device_id, provider_config_id, registration_id, platform, token,
 		    token_fingerprint, registration_version, registration_operation_id, created_at, registration_confirmed_at, is_deleted)
 		SELECT gen_random_uuid()::text, tenant_id, device_id, $3, $4, 'fcm', $6,
 		    $7, 1, operation_id, $5, $5, TRUE FROM op`,
-		tenant, device.ID, provider, registrationID, confirmedAt, endpoint, fingerprint[:]); err != nil {
+		tenant, deviceID, provider, registrationID, confirmedAt, endpoint, fingerprint[:], operationID, digest[:]); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Steps(1); err != nil {
+	if err := m.Migrate(43); err != nil {
 		t.Fatalf("upgrade populated migration 28: %v", err)
 	}
 	want := TenantPushRegistration{
 		ID: registrationID, ProviderConfigID: provider, Provider: model.FCM, RegistrationVersion: 1, ConfirmedAt: confirmedAt,
 	}
-	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || current != want {
+	if current, err := store.GetPushRegistration(ctx, tenant, deviceID); err != nil || current != want {
 		t.Fatalf("historically invalid registration after upgrade: %+v, %v", current, err)
 	}
-	if err := m.Steps(-1); err != nil {
+	replay, err := store.RegisterPush(ctx, tenant, deviceID, TenantPushRegistrationChange{
+		OperationID: operationID, ProviderConfigID: provider, Token: endpoint,
+	})
+	if err != nil || replay != want {
+		t.Fatalf("historical registration replay after upgrade: %+v, %v", replay, err)
+	}
+	if err := m.Migrate(28); err != nil {
 		t.Fatalf("rollback with unknown invalidation evidence: %v", err)
 	}
 	if err := m.Steps(1); err != nil {
@@ -616,7 +631,13 @@ func TestPostgresPushRegistrationInvalidationMigration(t *testing.T) {
 	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
 		t.Fatalf("rollback with known invalidation evidence: %v", err)
 	}
-	if current, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil ||
+	if err := m.Force(29); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Migrate(43); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := store.GetPushRegistration(ctx, tenant, deviceID); err != nil ||
 		current.Valid || current.InvalidationReason != "backend_request" || current.InvalidatedAt.IsZero() {
 		t.Fatalf("invalidation evidence after blocked rollback: %+v, %v", current, err)
 	}

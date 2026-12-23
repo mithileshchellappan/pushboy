@@ -176,7 +176,7 @@ func TestPostgresTenantPushFanoutFailureSettlesDispatchedPendingReceipts(t *test
 	otherTenant := tenantPushJobTestTenant(t, store)
 	firstDevice := enrollPushRegistrationTestDevice(t, store, tenant)
 	secondDevice := enrollPushRegistrationTestDevice(t, store, tenant)
-	if _, err := db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
+	if _, err := db.ExecContext(ctx, `UPDATE devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`,
 		tenant, secondDevice.ID, firstDevice.UID); err != nil {
 		t.Fatal(err)
 	}
