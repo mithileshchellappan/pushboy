@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -878,6 +879,105 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPost, usersPath, b.bearer, identifiedRequest, http.StatusCreated, &otherReplay)
 	if recreated.UID == uuid.Nil || recreated.UID == a.uid || recreated.Kind != "identified" || otherReplay.UID != b.uid {
 		t.Fatalf("account deletion did not release its own identity and creation request ID: new=%+v other=%+v", recreated, otherReplay)
+	}
+
+	request(http.MethodPost, bUserPath+"/identities", b.bearer, `{"namespace":"store","externalId":"customer"}`, http.StatusNoContent, nil)
+	const reinstallToken = "00abff"
+	old, registration := enroll(b, uuid.New(), reinstallToken)
+	request(http.MethodPost, devicePath(old.ID)+"/logout", b.bearer, ownershipBody(old.OwnershipVersion, uuid.Nil), http.StatusOK, nil)
+	for range 4 {
+		registration = replaceRegistration(b, old.ID, reinstallToken, registration)
+	}
+	t.Run("iOS reinstall", func(t *testing.T) {
+		checkSDKReinstall(t, b.uid, registration, func(method, path, body string) *httptest.ResponseRecorder {
+			return requestRouter(ctx, method, path, b.bearer, body)
+		})
+	})
+}
+
+func checkSDKReinstall(t *testing.T, accountID uuid.UUID, registration storage.TenantPushRegistration, send func(string, string, string) *httptest.ResponseRecorder) {
+	data, err := os.ReadFile("sdk/ios/Tests/PushboyTests/Fixtures/reinstall.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture map[string]struct {
+		Request, Response map[string]any
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	id := func(object map[string]any, field string) string {
+		t.Helper()
+		value, _ := object[field].(string)
+		if parsed, err := uuid.Parse(value); err != nil || parsed == uuid.Nil {
+			t.Fatalf("invalid %s in %v", field, object)
+		}
+		return value
+	}
+	path := "/v1/devices/" + id(fixture["enrollInstallation"].Response, "id")
+	register := fixture["registerInstallationPush"]
+	claim := fixture["claimInstallationPush"]
+	provider := id(claim.Response, "providerConfigId")
+	if register.Request["providerConfigId"] != provider || claim.Request["providerConfigId"] != provider {
+		t.Fatal("fixture changed providers during reinstall")
+	}
+	register.Request["providerConfigId"] = registration.ProviderConfigID.String()
+	claim.Request["providerConfigId"] = registration.ProviderConfigID.String()
+	claim.Response["providerConfigId"] = registration.ProviderConfigID.String()
+	source, ok := register.Response["source"].(map[string]any)
+	if !ok || !reflect.DeepEqual(source, claim.Request["source"]) {
+		t.Fatal("fixture claim does not use the exact conflict source")
+	}
+	if id(source, "registrationId") == id(claim.Response, "id") {
+		t.Fatal("fixture claim reuses the source registration")
+	}
+	source["registrationId"] = registration.ID.String()
+
+	exchange := func(name, method, suffix string, status int, generated string) map[string]any {
+		t.Helper()
+		step := fixture[name]
+		body, err := json.Marshal(step.Request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := send(method, path+suffix, string(body))
+		if res.Code != status || res.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("%s: got %d %q, want %d JSON: %s", name, res.Code, res.Header().Get("Content-Type"), status, res.Body)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if generated != "" {
+			id(step.Response, generated)
+			step.Response[generated] = id(got, generated)
+		}
+		if timestamp, ok := got["confirmedAt"].(string); name == "claimInstallationPush" && ok {
+			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil {
+				t.Fatalf("invalid confirmation timestamp: %v", err)
+			}
+			delete(got, "confirmedAt")
+		}
+		if !reflect.DeepEqual(got, step.Response) {
+			t.Fatalf("%s: got %v, want %v", name, got, step.Response)
+		}
+		return got
+	}
+
+	anonymous := exchange("enrollInstallation", http.MethodPut, "", http.StatusCreated, "uid")["uid"]
+	account := exchange("identifyInstallation", http.MethodPost, "/identify", http.StatusOK, "uid")["uid"]
+	if account != accountID.String() || anonymous == account {
+		t.Fatalf("identify changed owner from %s to %s, want existing account %s", anonymous, account, accountID)
+	}
+	bound := exchange("registerInstallationPush", http.MethodPut, "/push-registration", http.StatusConflict, "")
+	claim.Request["source"] = bound["source"]
+	claimed := exchange("claimInstallationPush", http.MethodPost, "/push-registration/claim", http.StatusOK, "id")
+	if claimed["id"] == registration.ID.String() {
+		t.Fatal("claim reused the source registration")
+	}
+	loggedOut := exchange("logoutInstallation", http.MethodPost, "/logout", http.StatusOK, "uid")["uid"]
+	if loggedOut == anonymous || loggedOut == account {
+		t.Fatal("logout did not issue a fresh anonymous UID")
 	}
 }
 
