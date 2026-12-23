@@ -16,7 +16,7 @@ import (
 func TestPostgresMappedLiveActivityMigration(t *testing.T) {
 	ctx := t.Context()
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Migrate(36); err != nil {
+	if err := migration.Migrate(43); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
@@ -32,10 +32,14 @@ func TestPostgresMappedLiveActivityMigration(t *testing.T) {
 		    INSERT INTO users (tenant_id, uid, kind, deleted_at)
 		    VALUES ($1, $3, 'identified', '2026-01-03Z'), ($2, $3, 'identified', NULL)
 		)
-		INSERT INTO tenant_devices (tenant_id, id, user_uid, origin, retired_at)
+		INSERT INTO devices (tenant_id, id, user_uid, origin, retired_at)
 		VALUES ($1, $4, $3, 'legacy', '2026-01-02Z'), ($1, $5, $3, 'registered', '2026-01-02Z'),
 		       ($2, $4, $3, 'legacy', NULL)
 	`, tenant, foreignTenant, owner, legacyDevice, nativeDevice); err != nil {
+		t.Fatal(err)
+	}
+	mapperID := privateLAToken(t, store, foreignTenant, legacyDevice, foreignRoute, model.FCM, "update", "mapped-active-endpoint", "")
+	if err := migration.Migrate(36); err != nil {
 		t.Fatal(err)
 	}
 	legacyUUID, nativeID, foreignID := uuid.NewString(), uuid.NewString(), uuid.NewString()
@@ -61,7 +65,6 @@ func TestPostgresMappedLiveActivityMigration(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	mapperID := privateLAToken(t, store, foreignTenant, legacyDevice, foreignRoute, model.FCM, "update", "mapped-active-endpoint", "")
 	if err := migration.Migrate(37); err != nil {
 		t.Fatal(err)
 	}
@@ -164,10 +167,10 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 		fingerprint := sha256.Sum256([]byte(token))
 		if _, err := store.db.ExecContext(ctx, `
 		WITH device AS (
-		    INSERT INTO tenant_devices (tenant_id, id, user_uid, origin) VALUES ($1, $2, $3, 'legacy')
+		    INSERT INTO devices (tenant_id, id, user_uid, origin) VALUES ($1, $2, $3, 'legacy')
 		    RETURNING tenant_id, id
 		), operation AS (
-		    INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+		    INSERT INTO push_registration_operations (tenant_id, device_id, operation_id, request_digest)
 		    SELECT tenant_id, id, $4, $5 FROM device RETURNING tenant_id, device_id, operation_id
 		)
 		INSERT INTO tokens (id, tenant_id, device_id, provider_config_id, registration_id, platform, token,
@@ -246,7 +249,7 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 	if err := store.db.QueryRowContext(ctx, `
 		SELECT d.retired_at IS NOT NULL AND t.registration_version = 2 AND t.is_deleted
 		    AND t.invalidation_reason = 'endpoint_claimed'
-		FROM tenant_devices d JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
+		FROM devices d JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 		WHERE d.tenant_id = $1 AND d.id = $2 AND t.id = 'mapped-normal-id' AND t.registration_id = $3
 	`, tenant, source, registrationID).Scan(&retired); err != nil || !retired {
 		t.Fatalf("mapped endpoint and installation retirement: %t, %v", retired, err)
@@ -321,10 +324,10 @@ func TestPostgresMappedLegacyLiveActivityClaim(t *testing.T) {
 	fingerprint := sha256.Sum256([]byte(rawID))
 	if _, err := store.db.ExecContext(ctx, `
 		WITH device AS (
-		    INSERT INTO tenant_devices (tenant_id, id, user_uid, origin) VALUES ($1, $2, $3, 'legacy')
+		    INSERT INTO devices (tenant_id, id, user_uid, origin) VALUES ($1, $2, $3, 'legacy')
 		    RETURNING tenant_id, id
 		), operation AS (
-		    INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+		    INSERT INTO push_registration_operations (tenant_id, device_id, operation_id, request_digest)
 		    SELECT tenant_id, id, $4, $5 FROM device RETURNING tenant_id, device_id, operation_id
 		), normal_registration AS (
 		    INSERT INTO tokens (id, tenant_id, device_id, provider_config_id, registration_id, platform, token,
@@ -392,7 +395,7 @@ func TestPostgresMappedLegacyLiveActivityClaim(t *testing.T) {
 		    AND EXISTS (SELECT 1 FROM live_activity_token_activities WHERE token_id = t.id AND activity_id = 'legacy-instance')
 		    AND NOT EXISTS (SELECT 1 FROM device_live_activity_settings WHERE tenant_id = $1 AND device_id = $5)
 		    AND NOT EXISTS (SELECT 1 FROM live_activity_token_activities WHERE tenant_id = $1 AND device_id = $5)
-		FROM tenant_devices d JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
+		FROM devices d JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 		WHERE d.tenant_id = $1 AND d.id = $2 AND t.id = $3 AND t.public_registration_id = $4
 	`, tenant, source, rawID, publicID, target.ID).Scan(&preserved); err != nil || !preserved {
 		t.Fatalf("LA claim lost history or created settings or activity instances: %t, %v", preserved, err)

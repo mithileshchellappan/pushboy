@@ -45,8 +45,8 @@ func checkPushEndpointBinding(ctx context.Context, tx *sql.Tx, tenantID, deviceI
 		SELECT t.registration_id, t.registration_version, d.ownership_version, t.token,
 		       d.retired_at IS NULL AND (d.origin = 'registered' OR d.user_uid = target.user_uid)
 		FROM tokens t
-		JOIN tenant_devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
-		JOIN tenant_devices target ON target.tenant_id = t.tenant_id AND target.id = $4
+		JOIN devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
+		JOIN devices target ON target.tenant_id = t.tenant_id AND target.id = $4
 		WHERE t.tenant_id = $1 AND t.provider_config_id = $2 AND t.token_fingerprint = $3
 		  AND t.device_id <> $4 AND t.superseded_at IS NULL AND NOT t.is_deleted
 	`, tenantID, providerConfigID, fingerprint, deviceID).Scan(&source.RegistrationID, &source.RegistrationVersion,
@@ -68,10 +68,10 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 	var sourceID, sourceOwner uuid.NullUUID
 	err := tx.QueryRowContext(ctx, `
 		SELECT d.user_uid, source.id, source.user_uid
-		FROM tenant_devices d
+		FROM devices d
 		LEFT JOIN tokens t ON t.tenant_id = d.tenant_id AND t.registration_id = $3
 		  AND t.provider_config_id = $4 AND t.superseded_at IS NULL AND NOT t.is_deleted
-		LEFT JOIN tenant_devices source ON source.tenant_id = t.tenant_id AND source.id = t.device_id
+		LEFT JOIN devices source ON source.tenant_id = t.tenant_id AND source.id = t.device_id
 		WHERE d.tenant_id = $1 AND d.id = $2
 	`, tenantID, targetID, claim.Source.RegistrationID, providerConfigID).Scan(&targetOwner, &sourceID, &sourceOwner)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -87,7 +87,7 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, user_uid, ownership_version, origin, retired_at IS NOT NULL
-		FROM tenant_devices
+		FROM devices
 		WHERE tenant_id = $1 AND ((id = $2 AND user_uid = $4) OR (id = $3 AND user_uid = $5))
 		ORDER BY id FOR UPDATE
 	`, tenantID, targetID, sourceID, targetOwner, sourceOwner)
@@ -153,7 +153,7 @@ func invalidatePushClaimSource(ctx context.Context, tx *sql.Tx, tenantID, device
 
 func retireLegacyInstallationIfUnused(ctx context.Context, tx *sql.Tx, tenantID, deviceID uuid.UUID) error {
 	_, err := tx.ExecContext(ctx, `
-		UPDATE tenant_devices d SET retired_at = clock_timestamp()
+		UPDATE devices d SET retired_at = clock_timestamp()
 		WHERE d.tenant_id = $1 AND d.id = $2 AND d.origin = 'legacy' AND d.retired_at IS NULL
 		  AND NOT EXISTS (
 		    SELECT 1 FROM tokens t WHERE t.tenant_id = d.tenant_id AND t.device_id = d.id

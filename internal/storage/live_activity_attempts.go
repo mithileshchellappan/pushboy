@@ -200,7 +200,7 @@ const readPrivateLAAttemptSQL = `
 	), installation AS MATERIALIZED (
 	    SELECT r.*, d.user_uid AS current_owner
 	    FROM claimed r
-	    JOIN tenant_devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
+	    JOIN devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
 	        AND d.ownership_version = r.ownership_version AND d.origin = 'registered' AND d.retired_at IS NULL
 	        AND d.notification_permission IN ('authorized', 'provisional', 'ephemeral')
 	    FOR SHARE OF d
@@ -330,7 +330,7 @@ func (s *PostgresStore) ApplyPrivateLAOutcome(ctx context.Context, receipt model
 	if invalidates || (receipt.Status == model.DeliveryStatusSuccess && action == model.LiveActivityActionStart) {
 		var locked int
 		err = tx.QueryRowContext(ctx, `
-			SELECT 1 FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, receipt.TenantID, deviceID).Scan(&locked)
+			SELECT 1 FROM devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, receipt.TenantID, deviceID).Scan(&locked)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -368,7 +368,7 @@ func applyCurrentPrivateLAOutcome(ctx context.Context, tx *sql.Tx, receipt model
 		_, err := tx.ExecContext(ctx, `
 			WITH current_endpoint AS MATERIALIZED (
 			    SELECT t.id FROM delivery_receipts r
-			    JOIN tenant_devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
+			    JOIN devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
 			        AND d.ownership_version = r.ownership_version AND d.retired_at IS NULL AND d.origin = 'registered'
 			    JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id AND t.id = r.token_id
 			        AND t.id = r.registration_id::text AND t.registration_version = r.registration_version AND t.provider_config_id = r.provider_config_id

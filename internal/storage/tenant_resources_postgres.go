@@ -337,14 +337,14 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE tenant_devices
+		UPDATE devices
 		SET retired_at = COALESCE(retired_at, clock_timestamp()),
 		    installation_created_at = NULL, last_seen_at = NULL, last_ownership_operation_id = NULL,
 		    os = NULL, os_version = NULL, app_version = NULL, locale = NULL, timezone = NULL,
 		    notification_permission = NULL, location_latitude = NULL, location_longitude = NULL,
 		    location_source = NULL, location_observed_at = NULL
 		WHERE tenant_id = $1 AND id IN (
-			SELECT id FROM tenant_devices WHERE tenant_id = $1 AND user_uid = $2 ORDER BY id FOR UPDATE
+			SELECT id FROM devices WHERE tenant_id = $1 AND user_uid = $2 ORDER BY id FOR UPDATE
 		)
 	`, tenantID, uid); err != nil {
 		return fmt.Errorf("retire tenant user installations: %w", err)
@@ -355,11 +355,11 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 		query string
 	}{
 		{"push registrations", `
-			DELETE FROM tokens t USING tenant_devices d
+			DELETE FROM tokens t USING devices d
 			WHERE t.tenant_id = $1 AND d.tenant_id = t.tenant_id AND d.id = t.device_id AND d.user_uid = $2
 		`},
 		{"live activity settings", `
-			DELETE FROM device_live_activity_settings s USING tenant_devices d
+			DELETE FROM device_live_activity_settings s USING devices d
 			WHERE s.tenant_id = $1 AND d.tenant_id = s.tenant_id AND d.id = s.device_id AND d.user_uid = $2
 		`},
 		{"live activity endpoints", `
@@ -371,15 +371,15 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 			    token = '', token_fingerprint = NULL, registration_operation_id = NULL,
 			    superseded_at = COALESCE(t.superseded_at, statement_timestamp()),
 			    invalidated_at = COALESCE(t.invalidated_at, statement_timestamp())
-			FROM tenant_devices d
+			FROM devices d
 			WHERE t.tenant_id = $1 AND d.tenant_id = t.tenant_id AND d.id = t.device_id AND d.user_uid = $2
 		`},
 		{"push registration operations", `
-			DELETE FROM tenant_push_registration_operations o USING tenant_devices d
+			DELETE FROM push_registration_operations o USING devices d
 			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
 		`},
 		{"installation ownership operations", `
-			DELETE FROM device_ownership_operations o USING tenant_devices d
+			DELETE FROM device_ownership_operations o USING devices d
 			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
 		`},
 		{"identities", `DELETE FROM user_identities WHERE tenant_id = $1 AND user_uid = $2`},

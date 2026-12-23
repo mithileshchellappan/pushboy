@@ -76,7 +76,7 @@ func (s *PostgresStore) BindPrivateLAUpdate(ctx context.Context, req PrivateLAUp
 
 	var userUID uuid.UUID
 	err = tx.QueryRowContext(ctx, `
-		SELECT d.user_uid FROM tenant_devices d JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid
+		SELECT d.user_uid FROM devices d JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid
 		WHERE d.tenant_id = $1 AND d.id = $2 AND d.ownership_version = $3 AND d.origin = 'registered'
 		    AND d.retired_at IS NULL AND u.deleted_at IS NULL
 		    AND d.notification_permission IN ('authorized', 'provisional', 'ephemeral') FOR UPDATE OF d`,

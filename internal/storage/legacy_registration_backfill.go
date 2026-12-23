@@ -15,7 +15,7 @@ import (
 	"github.com/lib/pq"
 )
 
-const legacyRegistrationBackfillSchemaVersion = 42
+const legacyRegistrationBackfillSchemaVersion = 43
 
 func BackfillLegacyRegistrations(ctx context.Context, db *sql.DB, tenantID uuid.UUID, records *csv.Reader) (int64, int64, error) {
 	if db == nil || tenantID == uuid.Nil || records == nil {
@@ -79,11 +79,11 @@ func BackfillLegacyRegistrations(ctx context.Context, db *sql.DB, tenantID uuid.
 		mapsRegistrations bool
 	}{
 		{"create legacy installations", `
-			INSERT INTO tenant_devices (tenant_id, id, user_uid, origin)
+			INSERT INTO devices (tenant_id, id, user_uid, origin)
 			SELECT $1, device_id, user_uid, 'legacy' FROM pg_temp.legacy_registration_candidates WHERE new_mapping
 		`, false},
 		{"record mapping provenance", `
-			INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+			INSERT INTO push_registration_operations (tenant_id, device_id, operation_id, request_digest)
 			SELECT $1, device_id, operation_id, request_digest FROM pg_temp.legacy_registration_candidates WHERE new_mapping
 		`, false},
 		{"map push registrations", `
@@ -334,8 +334,8 @@ const classifyLegacyRegistrationMappings = `
 		       END AS failure
 		FROM source s
 		JOIN provider_configs p ON p.tenant_id = $1 AND p.id = s.provider_config_id
-		LEFT JOIN tenant_devices d ON d.tenant_id = s.source_tenant_id AND d.id = s.source_device_id
-		LEFT JOIN tenant_push_registration_operations o ON o.tenant_id = s.source_tenant_id
+		LEFT JOIN devices d ON d.tenant_id = s.source_tenant_id AND d.id = s.source_device_id
+		LEFT JOIN push_registration_operations o ON o.tenant_id = s.source_tenant_id
 		         AND o.device_id = s.source_device_id AND o.operation_id = s.source_operation_id
 	)
 	SELECT record_line, lane, legacy_registration_id, user_uid, provider_config_id, request_digest, failure,

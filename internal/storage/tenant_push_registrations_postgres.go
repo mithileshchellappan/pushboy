@@ -56,7 +56,7 @@ func (s *PostgresStore) GetPushRegistration(ctx context.Context, tenantID, devic
 		SELECT d.origin, d.retired_at IS NOT NULL, t.registration_id, t.provider_config_id,
 		       COALESCE(t.platform, ''), COALESCE(t.registration_version, 0), COALESCE(NOT t.is_deleted, false),
 		       t.registration_confirmed_at, t.invalidated_at, COALESCE(t.invalidation_reason, '')
-		FROM tenant_devices d
+		FROM devices d
 		LEFT JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id AND t.superseded_at IS NULL
 		WHERE d.tenant_id = $1 AND d.id = $2
 	`, tenantID, deviceID).Scan(&origin, &retired, &id, &providerConfigID,
@@ -78,7 +78,7 @@ func (s *PostgresStore) ListTenantUserPushRegistrations(ctx context.Context, ten
 		SELECT t.registration_id, t.provider_config_id, COALESCE(t.platform, ''), COALESCE(t.registration_version, 0),
 		       COALESCE(d.ownership_version, 0), t.registration_confirmed_at
 		FROM users u
-		LEFT JOIN (tenant_devices d
+		LEFT JOIN (devices d
 			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 				AND t.superseded_at IS NULL AND NOT t.is_deleted)
 			ON d.tenant_id = u.tenant_id AND d.user_uid = u.uid AND d.retired_at IS NULL
@@ -129,7 +129,7 @@ func (s *PostgresStore) InvalidateTenantUserPushRegistration(ctx context.Context
 	err = tx.QueryRowContext(ctx, `
 		SELECT d.id, d.ownership_version
 		FROM tokens t
-		JOIN tenant_devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
+		JOIN devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
 		WHERE t.tenant_id = $1 AND t.registration_id = $3 AND t.superseded_at IS NULL AND NOT t.is_deleted
 		  AND d.user_uid = $2 AND d.retired_at IS NULL
 		FOR UPDATE OF d
@@ -192,7 +192,7 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 		var origin string
 		var retired bool
 		err = tx.QueryRowContext(ctx, `
-			SELECT origin, retired_at IS NOT NULL FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE
+			SELECT origin, retired_at IS NOT NULL FROM devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE
 		`, tenantID, deviceID).Scan(&origin, &retired)
 		if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
 			return TenantPushRegistration{}, err
@@ -252,7 +252,7 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 
 	var priorDigest []byte
 	err = tx.QueryRowContext(ctx, `
-		SELECT request_digest FROM tenant_push_registration_operations
+		SELECT request_digest FROM push_registration_operations
 		WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
 	`, tenantID, deviceID, change.OperationID).Scan(&priorDigest)
 	if err == nil {
@@ -288,7 +288,7 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+		INSERT INTO push_registration_operations (tenant_id, device_id, operation_id, request_digest)
 		VALUES ($1, $2, $3, $4)
 	`, tenantID, deviceID, change.OperationID, digest[:]); err != nil {
 		return TenantPushRegistration{}, fmt.Errorf("record push registration operation: %w", err)
