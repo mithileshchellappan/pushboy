@@ -1,7 +1,6 @@
 #!/bin/bash
 set -e
 
-# Use current directory if PUSHBOY_DIR not set
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="${PUSHBOY_DIR:-$(dirname "$SCRIPT_DIR")}"
 
@@ -12,7 +11,6 @@ go build -o pushboy ./cmd/pushboy
 echo "==> Installing systemd service..."
 sudo cp deploy/pushboy.service /etc/systemd/system/pushboy.service
 
-# Update paths in service file to match install directory
 sudo sed -i "s|/opt/pushboy|$INSTALL_DIR|g" /etc/systemd/system/pushboy.service
 
 echo "==> Reloading systemd..."

@@ -125,7 +125,6 @@ func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	defer workerCancel()
 
-	// Unbuffered queue with no reader forces scheduler Submit to block until workerCtx is canceled.
 	fullPipe := pipeline.NewMemoryPipeline[model.JobItem](0)
 	tid := uuid.New()
 	inSubmit := make(chan struct{})

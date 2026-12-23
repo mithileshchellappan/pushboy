@@ -89,7 +89,6 @@ func TestRuntimeEnvMatchesDocumentation(t *testing.T) {
 	}
 }
 
-// Env access uses os directly or helpers named get*Env that take the key first.
 func isEnvRead(expr ast.Expr) bool {
 	switch expr := expr.(type) {
 	case *ast.SelectorExpr:

@@ -241,7 +241,6 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 		t.Fatalf("submitted = %#v, want orphan-1", pipe.submitted)
 	}
 
-	// Simulate master starting fanout and queueing a task; second recovery pass must exclude orphan-1.
 	s.FanoutStarted("orphan-1")
 	s.TaskQueued("orphan-1")
 	s.FanoutComplete("orphan-1")
@@ -257,7 +256,6 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 		t.Fatalf("minAges = %v, want [0 %v]", gotMinAges, pushRecoveryMinAge)
 	}
 
-	// Complete the task and expire cooldown; orphan-1 is no longer excluded.
 	s.TaskComplete("orphan-1")
 	s.mu.Lock()
 	s.tracked["orphan-1"].cooldownUntil = time.Now().Add(-time.Second)
@@ -267,7 +265,6 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 		t.Fatalf("excluded after cooldown = %v, want empty", excluded)
 	}
 
-	// Submit failure during recovery must NOT fail the job in storage.
 	failPipe := &fakeJobPipeline{submitErr: errors.New("queue full")}
 	s2 := New(store, failPipe, 10)
 	s2.recoverTenantPushJobs(context.Background(), 0)
@@ -306,17 +303,14 @@ func TestJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
 	s := New(store, backing, 10)
 	wrapped := s.JobPipeline()
 
-	// Submit an immediate job that sits buffered waiting for a master worker.
 	if err := wrapped.Submit(context.Background(), model.JobItem{ID: "imm-1", TenantID: tid}); err != nil {
 		t.Fatalf("wrapped Submit error: %v", err)
 	}
-	// A periodic recovery sweep must see imm-1 in excluded and NOT enqueue a duplicate copy.
 	s.recoverTenantPushJobs(context.Background(), pushRecoveryMinAge)
 	if len(seenExcluded) != 1 || len(seenExcluded[0]) != 1 || seenExcluded[0][0] != "imm-1" {
 		t.Fatalf("excluded = %#v, want [[imm-1]]", seenExcluded)
 	}
 
-	// Failed submission (queue full) must release the reservation immediately.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if err := wrapped.Submit(ctx, model.JobItem{ID: "imm-failed", TenantID: tid}); err == nil {

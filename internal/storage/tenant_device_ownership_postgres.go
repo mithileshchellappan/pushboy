@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// Only the latest ownership change can be replayed with its original operation ID, version, and target.
 type InstallationOwnershipChange struct {
 	OperationID              uuid.UUID
 	ExpectedOwnershipVersion int64

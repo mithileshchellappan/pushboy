@@ -148,7 +148,6 @@ func (s *PostgresStore) MarkQueueHandoffPublishedByDedupeKey(ctx context.Context
 	return nil
 }
 
-// ClaimPushJobHandoff gives a fast-path publisher the same exclusive lease as the relay.
 func (s *PostgresStore) ClaimPushJobHandoff(ctx context.Context, tenantID uuid.UUID, jobID, leaseOwner string, leaseTTL time.Duration) (uuid.UUID, error) {
 	if tenantID == uuid.Nil || jobID == "" || strings.TrimSpace(leaseOwner) == "" || leaseTTL <= 0 {
 		return uuid.Nil, ErrInvalidTenantResource
@@ -261,7 +260,6 @@ func (s *PostgresStore) RecordQueueHandoffFailure(ctx context.Context, id uuid.U
 }
 
 func settlePushJobHandoffFailure(ctx context.Context, tx *sql.Tx, id, tenantID uuid.UUID, jobID string) (bool, error) {
-	// Recipient claims and outcome writes lock the parent before touching receipts.
 	var status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2
@@ -282,7 +280,6 @@ func settlePushJobHandoffFailure(ctx context.Context, tx *sql.Tx, id, tenantID u
 			return false, err
 		}
 	case "DISPATCHED", "COMPLETED":
-		// A completed fanout is durable evidence of an earlier successful submission.
 	default:
 		return false, nil
 	}

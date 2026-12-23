@@ -873,7 +873,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		}
 	}
 
-	// 1. Immediate job left QUEUED after crash: skipped when minAge=30s, recovered on startup (minAge=0) or after aging, and excluded when tracked.
 	queuedJob, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Orphaned queued"}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -899,7 +898,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		t.Fatalf("startup recovery = %+v, %v, want [%s]", recovered, err, queuedJob.ID)
 	}
 
-	// 2. Partial dispatch: first receipt claimed and succeeded, job marked DISPATCHED, second receipt left PENDING.
 	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, queuedJob.ID, "", 10)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("recipients = %v, %v", ids, err)
@@ -929,7 +927,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		t.Fatalf("remaining pending recipients = %v, %v, want [%s]", remaining, err, ids[1])
 	}
 
-	// 3. Stuck SENDING claim: fresh claim is untouched; custom claimTimeout (e.g. for long OUTCOME_FLUSH_SECONDS) preserves claims within the window; expired claim transitions to UNKNOWN (never PENDING) and completes the job.
 	claim2 := uuid.New()
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, queuedJob.ID, ids[1], claim2); err != nil {
 		t.Fatal(err)
@@ -944,7 +941,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `UPDATE delivery_receipts SET claimed_at = now() - INTERVAL '6 minutes' WHERE id = $1`, ids[1]); err != nil {
 		t.Fatal(err)
 	}
-	// With a 15-minute claim timeout (e.g. high OUTCOME_FLUSH_SECONDS), a 6-minute-old claim must remain SENDING.
 	if err := store.ReconcileTenantPushJobs(ctx, 15*time.Minute, 0, 10); err != nil {
 		t.Fatal(err)
 	}
@@ -976,7 +972,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if !foundUnknown {
 		t.Fatalf("missing expired receipt %s in %+v", ids[1], receipts)
 	}
-	// Late outcome for the expired claim must be a no-op (no double counting).
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
 		ID: ids[1], TenantID: tenant, JobID: queuedJob.ID, ClaimID: claim2,
 		Status: model.DeliveryStatusSuccess, DispatchedAt: time.Now().UTC(),
@@ -988,7 +983,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		t.Fatalf("late outcome altered counters: %+v, %v", afterLateOutcome, err)
 	}
 
-	// 4. A promoted job with no handoff, as on old deployments, remains recoverable.
 	past := time.Now().UTC().Add(-time.Minute)
 	schedJob, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Scheduled orphan"}, &past)
 	if err != nil {
@@ -1006,7 +1000,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		t.Fatalf("scheduled orphan recovery = %+v, %v", recovered, err)
 	}
 
-	// 5. Zero-recipient job stuck in QUEUED is settled directly to COMPLETED by ReconcileTenantPushJobs.
 	emptyUser, err := store.CreateTenantUser(ctx, tenant, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1023,7 +1016,6 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 		t.Fatalf("orphaned 0-recipient job = %+v, %v, want COMPLETED", settledEmpty, err)
 	}
 
-	// 6. Redacted job (deleted user) is never returned by GetRecoverableTenantPushJobs.
 	if err := store.DeleteTenantUser(ctx, tenant, firstDevice.UID); err != nil {
 		t.Fatal(err)
 	}
