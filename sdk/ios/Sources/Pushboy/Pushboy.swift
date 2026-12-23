@@ -130,7 +130,12 @@ public actor Pushboy {
     }
 
     private func drain() async throws {
+        var lastRetry: Operation?
         while let request = state.nextRequest(publicAppKey: publicAppKey) {
+            if request.operation == .invalidateRegistration, state.registration?.valid != true {
+                try enqueue { $0.pending.removeFirst() }
+                continue
+            }
             let response: Response
             do {
                 var authorization: String?
@@ -156,8 +161,17 @@ public actor Pushboy {
                 try commit(next)
                 throw PushboyError.ownershipConflict
             }
+            if case .registrationConflict(let current) = response {
+                let retry = try next.resolveRegistrationConflict(current, for: request)
+                try commit(next)
+                if let retry, retry == lastRetry { throw PushboyError.registrationConflict }
+                lastRetry = retry
+                continue
+            }
             try next.apply(response, to: request)
             try commit(next)
+            if case .registration = response { lastRetry = nil }
+            if request.operation == .invalidateRegistration { lastRetry = nil }
         }
     }
 }

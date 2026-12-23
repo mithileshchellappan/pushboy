@@ -6,6 +6,7 @@ public enum PushboyError: Error, Equatable {
     case proofRequired
     case identificationRequired
     case ownershipConflict
+    case registrationConflict
     case invalidResponse
     case revoked
 }
@@ -118,7 +119,7 @@ public struct Request: Equatable, Sendable {
 public enum Response: Sendable {
     case installation(Installation)
     case registration(Registration)
-    case registrationConflict(current: Registration)
+    case registrationConflict(current: Registration?)
     case bound(ClaimSource)
     case accepted
     case ownershipConflict

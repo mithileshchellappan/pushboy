@@ -79,7 +79,8 @@ struct InstallationState: Codable {
         discardMemberships()
         switch failed.operation {
         case .logout: pending.insert(Pending(.logout), at: 0)
-        case .claim(let token, _): pending.insert(Pending(.register(token)), at: 0)
+        case .claim(let token, _):
+            if lastRegistrationChange == nil { pending.append(Pending(.register(token))) }
         case .identify, .membership, .invalidateRegistration: break
         default: throw PushboyError.invalidResponse
         }
@@ -93,22 +94,40 @@ struct InstallationState: Codable {
         }
     }
 
-    private mutating func reconcileRegistration(_ current: Registration, for request: Request) throws {
-        guard let expected = request.expectedRegistrationVersion,
-              current.registrationVersion > expected, !current.id.isZero,
-              current.provider == "apns", !current.providerConfigId.isZero else {
-            throw PushboyError.invalidResponse
+    mutating func resolveRegistrationConflict(_ current: Registration?, for request: Request) throws -> Operation? {
+        guard let expected = request.expectedRegistrationVersion else { throw PushboyError.invalidResponse }
+        pending.removeFirst()
+        if current == registration {
+            guard case .claim = request.operation else { throw PushboyError.invalidResponse }
+        } else {
+            guard let current else { throw PushboyError.invalidResponse }
+            try adoptRegistration(current, expectedVersion: expected)
         }
-        if current.id != registration?.id {
-            endpoint = nil
-        } else if current.providerConfigId != registration?.providerConfigId {
-            throw PushboyError.invalidResponse
+        guard lastRegistrationChange == nil else { return nil }
+        if case .claim(let token, _) = request.operation, (current?.registrationVersion ?? 0) == expected {
+            pending.append(Pending(.register(token)))
+            return .register(token)
         }
+        let retry: Operation
+        if request.operation == .invalidateRegistration {
+            guard current?.valid == true, current?.id == request.expectedRegistrationId else { return nil }
+            retry = .invalidateRegistration
+        } else if let requested = request.operation.endpoint, current?.valid != true || requested != endpoint {
+            retry = .register(requested)
+        } else { return nil }
+        pending.insert(Pending(retry), at: 0)
+        return retry
+    }
+
+    private mutating func adoptRegistration(_ current: Registration, expectedVersion: Int64) throws {
+        let sameID = current.id == registration?.id
+        let invalidated = sameID && registration?.valid == true && !current.valid
+        guard !current.id.isZero, current.provider == "apns", !current.providerConfigId.isZero,
+              !sameID || current.providerConfigId == registration?.providerConfigId,
+              current.registrationVersion > expectedVersion || (current.registrationVersion == expectedVersion && invalidated)
+        else { throw PushboyError.invalidResponse }
+        if !sameID { endpoint = nil }
         registration = current
-        if let requested = request.operation.endpoint, lastRegistrationChange == nil,
-           !current.valid || requested != endpoint {
-            pending.insert(Pending(.register(requested)), at: 0)
-        }
     }
 
     func nextRequest(publicAppKey: String) -> Request? {
@@ -131,8 +150,6 @@ struct InstallationState: Codable {
             pending = []
         case (.revoke, .accepted), (.membership, .accepted):
             break
-        case (_, .registrationConflict(let current)):
-            try reconcileRegistration(current, for: request)
         case (.invalidateRegistration, .accepted):
             guard let current = registration else { throw PushboyError.invalidResponse }
             registration = Registration(
@@ -144,7 +161,9 @@ struct InstallationState: Codable {
                   source.registrationVersion > 0, source.ownershipVersion > 0 else {
                 throw PushboyError.invalidResponse
             }
-            pending.insert(Pending(.claim(token, source)), at: 0)
+            if lastRegistrationChange == nil {
+                pending.insert(Pending(.claim(token, source)), at: 0)
+            }
         case (.register(let token), .registration(let result)), (.claim(let token, _), .registration(let result)):
             guard !result.id.isZero, result.provider == "apns", result.providerConfigId == token.providerConfigId,
                   result.registrationVersion > 0, result.registrationVersion - 1 == request.expectedRegistrationVersion,
