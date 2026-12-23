@@ -112,7 +112,7 @@ func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID
 	}
 	if identity != nil {
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id)
+			INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id)
 			VALUES ($1, $2, $3, $4)`, tenantID, uid, identity.Namespace, identity.ExternalID)
 		if err != nil {
 			var pqErr *pq.Error
@@ -153,9 +153,9 @@ func (s *PostgresStore) LinkTenantUserIdentity(ctx context.Context, tenantID, ui
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id)
+		INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id)
 		SELECT $1, $2, $3, $4
-		WHERE EXISTS (SELECT 1 FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2)
+		WHERE EXISTS (SELECT 1 FROM user_identities WHERE tenant_id = $1 AND user_uid = $2)
 		ON CONFLICT (tenant_id, namespace, external_id) DO NOTHING
 	`, tenantID, uid, identity.Namespace, identity.ExternalID); err != nil {
 		return fmt.Errorf("link tenant user identity: %w", err)
@@ -379,10 +379,10 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
 		`},
 		{"installation ownership operations", `
-			DELETE FROM tenant_device_ownership_operations o USING tenant_devices d
+			DELETE FROM device_ownership_operations o USING tenant_devices d
 			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
 		`},
-		{"identities", `DELETE FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2`},
+		{"identities", `DELETE FROM user_identities WHERE tenant_id = $1 AND user_uid = $2`},
 		{"topic memberships", `DELETE FROM user_topic_subscriptions WHERE tenant_id = $1 AND user_uid = $2`},
 	} {
 		if _, err := tx.ExecContext(ctx, cleanup.query, tenantID, uid); err != nil {

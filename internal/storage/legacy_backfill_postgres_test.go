@@ -16,7 +16,7 @@ import (
 func legacyBackfillFixture(t *testing.T) (*PostgresStore, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Migrate(41); err != nil {
+	if err := migration.Migrate(42); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
@@ -362,7 +362,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 		version int
 		dirty   bool
 	}{
-		{"older", 40, false}, {"dirty", 41, true}, {"newer", 42, false},
+		{"older", 41, false}, {"dirty", 42, true}, {"newer", 43, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -370,7 +370,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 				t.Fatal(err)
 			}
 			mapped, replay, err := BackfillLegacyRegistrations(ctx, store.db, tenant, legacyBackfillInput(record))
-			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 41") || mapped != 0 || replay != 0 {
+			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 42") || mapped != 0 || replay != 0 {
 				t.Fatalf("backfill with unsupported schema = (%d, %d, %v)", mapped, replay, err)
 			}
 			if legacyBackfillSnapshot(t, store, true) != before {

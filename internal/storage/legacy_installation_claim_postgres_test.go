@@ -301,8 +301,8 @@ func TestPostgresMappedLegacyLiveActivityClaim(t *testing.T) {
 	if err := migration.Migrate(35); err != nil {
 		t.Fatalf("roll back without mapped registrations: %v", err)
 	}
-	if err := migration.Migrate(37); err != nil {
-		t.Fatalf("reapply legacy registration ID migration: %v", err)
+	if err := migration.Up(); err != nil {
+		t.Fatalf("upgrade after legacy registration rollback: %v", err)
 	}
 	store := &PostgresStore{db: db}
 	tenant := uuid.New()
@@ -450,6 +450,9 @@ func TestPostgresMappedLegacyLiveActivityClaim(t *testing.T) {
 		)
 	`, tenant, source, rawID, publicID, claimed.ID.String(), foreignTenant, foreignID).Scan(&preserved); err != nil || !preserved {
 		t.Fatalf("delete did not scrub the raw ID while retaining scoped history: %t, %v", preserved, err)
+	}
+	if err := migration.Migrate(37); err != nil {
+		t.Fatal(err)
 	}
 	var migrationErr database.Error
 	var pgErr *pq.Error

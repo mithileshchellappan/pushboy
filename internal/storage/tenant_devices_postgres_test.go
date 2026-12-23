@@ -184,9 +184,9 @@ func TestPostgresInstallationEnrollmentWithOwner(t *testing.T) {
 	t.Cleanup(func() {
 		for _, query := range []string{
 			`UPDATE tenant_devices SET last_ownership_operation_id = NULL WHERE tenant_id IN ($1, $2)`,
-			`DELETE FROM tenant_device_ownership_operations WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM device_ownership_operations WHERE tenant_id IN ($1, $2)`,
 			`DELETE FROM tenant_devices WHERE tenant_id IN ($1, $2)`,
-			`DELETE FROM tenant_user_identities WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM user_identities WHERE tenant_id IN ($1, $2)`,
 		} {
 			if _, err := store.db.Exec(query, tenantID, otherTenantID); err != nil {
 				t.Error(err)

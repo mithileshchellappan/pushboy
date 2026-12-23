@@ -15,7 +15,7 @@ func ownershipTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 	t.Cleanup(func() {
 		for _, query := range []string{
 			`UPDATE tenant_devices SET last_ownership_operation_id = NULL WHERE tenant_id = $1`,
-			`DELETE FROM tenant_device_ownership_operations WHERE tenant_id = $1`,
+			`DELETE FROM device_ownership_operations WHERE tenant_id = $1`,
 			`DELETE FROM tenant_devices WHERE tenant_id = $1`,
 		} {
 			if _, err := store.db.Exec(query, tenant); err != nil {
@@ -49,7 +49,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 		var scrubbed bool
 		err := store.db.QueryRowContext(ctx, `
 			SELECT request_digest = decode(repeat('00', 32), 'hex')
-			FROM tenant_device_ownership_operations WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
+			FROM device_ownership_operations WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
 		`, tenant, first.ID, change.OperationID).Scan(&scrubbed)
 		if err != nil || !scrubbed {
 			t.Fatalf("superseded operation digest scrubbed = %t, %v", scrubbed, err)
@@ -154,7 +154,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	for label, uid := range map[string]uuid.UUID{"A": a.UID, "B": b.UID} {
 		var resolved uuid.UUID
 		err := store.db.QueryRowContext(ctx, `
-			SELECT user_uid FROM tenant_user_identities WHERE tenant_id = $1 AND namespace = 'customer' AND external_id = $2
+			SELECT user_uid FROM user_identities WHERE tenant_id = $1 AND namespace = 'customer' AND external_id = $2
 		`, tenant, label).Scan(&resolved)
 		if err != nil || uid != resolved {
 			t.Fatalf("identity %s changed: %v, %v", label, resolved, err)
@@ -194,7 +194,7 @@ func TestPostgresInstallationOwnershipSwitchReplayAndLogout(t *testing.T) {
 	var version int64
 	var operations int
 	err = store.db.QueryRowContext(ctx, `
-		SELECT d.user_uid, d.ownership_version, (SELECT COUNT(*) FROM tenant_device_ownership_operations
+		SELECT d.user_uid, d.ownership_version, (SELECT COUNT(*) FROM device_ownership_operations
 			WHERE tenant_id = d.tenant_id AND device_id = d.id)
 		FROM tenant_devices d WHERE d.tenant_id = $1 AND d.id = $2
 	`, tenant, second.ID).Scan(&owner, &version, &operations)
@@ -275,7 +275,7 @@ func TestPostgresConcurrentInstallationPromotionResolvesOneAccount(t *testing.T)
 	var users, identified, linked int
 	err = store.db.QueryRowContext(ctx, `
 		SELECT COUNT(*), COUNT(*) FILTER (WHERE kind = 'identified'),
-		       (SELECT COUNT(*) FROM tenant_user_identities WHERE tenant_id = $1)
+		       (SELECT COUNT(*) FROM user_identities WHERE tenant_id = $1)
 		FROM users WHERE tenant_id = $1
 	`, tenant).Scan(&users, &identified, &linked)
 	if err != nil || users != 2 || identified != 1 || linked != 1 {

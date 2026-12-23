@@ -124,7 +124,7 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 	var priorDigest []byte
 	var priorVersion int64
 	err = tx.QueryRowContext(ctx, `
-		SELECT request_digest, ownership_version FROM tenant_device_ownership_operations
+		SELECT request_digest, ownership_version FROM device_ownership_operations
 		WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
 	`, tenantID, deviceID, change.OperationID).Scan(&priorDigest, &priorVersion)
 	if err == nil {
@@ -149,14 +149,14 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 		device.OwnershipVersion++
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO tenant_device_ownership_operations (tenant_id, device_id, operation_id, request_digest, ownership_version)
+		INSERT INTO device_ownership_operations (tenant_id, device_id, operation_id, request_digest, ownership_version)
 		VALUES ($1, $2, $3, $4, $5)
 	`, tenantID, deviceID, change.OperationID, digest, device.OwnershipVersion); err != nil {
 		return TenantInstallation{}, fmt.Errorf("record installation ownership operation: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		WITH superseded AS (
-			UPDATE tenant_device_ownership_operations SET request_digest = decode(repeat('00', 32), 'hex')
+			UPDATE device_ownership_operations SET request_digest = decode(repeat('00', 32), 'hex')
 			WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $6
 		)
 		UPDATE tenant_devices SET user_uid = $3, ownership_version = $4, last_ownership_operation_id = $5
@@ -173,7 +173,7 @@ func (s *PostgresStore) applyInstallationOwnership(ctx context.Context, tenantID
 func resolveTenantUserIdentity(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, identity *TenantUserIdentity) (uuid.UUID, error) {
 	var uid uuid.UUID
 	err := tx.QueryRowContext(ctx, `
-		SELECT user_uid FROM tenant_user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3
+		SELECT user_uid FROM user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3
 	`, tenantID, identity.Namespace, identity.ExternalID).Scan(&uid)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, fmt.Errorf("resolve tenant user identity: %w", err)
@@ -249,7 +249,7 @@ func chooseInstallationOwner(ctx context.Context, tx *sql.Tx, tenantID, owner, t
 		}
 	}
 	err := tx.QueryRowContext(ctx, `
-		INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id) VALUES ($1, $2, $3, $4)
+		INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id) VALUES ($1, $2, $3, $4)
 		ON CONFLICT (tenant_id, namespace, external_id) DO NOTHING RETURNING user_uid
 	`, tenantID, uid, target.Identity.Namespace, target.Identity.ExternalID).Scan(&uid)
 	if errors.Is(err, sql.ErrNoRows) {

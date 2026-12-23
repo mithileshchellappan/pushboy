@@ -79,7 +79,7 @@ func TestTenantUserDeletion(t *testing.T) {
 
 	for _, query := range []string{
 		`INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, 'identified')`,
-		`INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id) VALUES ($1, $2, 'account', '123')`,
+		`INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id) VALUES ($1, $2, 'account', '123')`,
 	} {
 		if _, err := store.db.ExecContext(ctx, query, foreign, user.UID); err != nil {
 			t.Fatal(err)
@@ -122,7 +122,7 @@ func TestTenantUserDeletion(t *testing.T) {
 	}
 	for table, filter := range map[string]string{
 		"tokens": "device_id", "tenant_push_registration_operations": "device_id",
-		"tenant_device_ownership_operations": "device_id", "tenant_user_identities": "user_uid",
+		"device_ownership_operations": "device_id", "user_identities": "user_uid",
 	} {
 		id := device.ID
 		if filter == "user_uid" {
@@ -351,6 +351,20 @@ func TestTenantUserDeletionMigration(t *testing.T) {
 	}
 	if err := m.Force(28); err != nil {
 		t.Fatal(err)
+	}
+	if err := m.Migrate(42); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	checkDigests()
+	var owner uuid.UUID
+	if err := db.QueryRowContext(ctx, `
+		SELECT user_uid FROM tenant_user_identities
+		WHERE tenant_id = $1 AND namespace = 'account' AND external_id = 'current'
+	`, tenantID).Scan(&owner); err != nil || owner != uid {
+		t.Fatalf("identity after rollback = %v, %v", owner, err)
 	}
 	if err := m.Up(); err != nil {
 		t.Fatal(err)
