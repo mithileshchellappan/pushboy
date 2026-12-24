@@ -193,7 +193,9 @@ import Testing
         #expect(request.operation == .enroll)
         return request.installed()
     }
-    func text(_ count: Int) -> String { String(repeating: "x", count: count) }
+    func text(_ count: Int) -> String {
+        String(repeating: "e\u{301}", count: count / 2) + String(repeating: "e", count: count % 2)
+    }
     for namespace in ["", " ", "a\0", "LEGACY", text(129)] {
         #expect(throws: PushboyError.invalidInput) { try client.identify(namespace: namespace, externalId: "subject") }
     }
@@ -205,4 +207,5 @@ import Testing
     }
     #expect(throws: PushboyError.proofRequired) { try client.identify(namespace: text(128), externalId: text(512)) }
     try await client.sync()
+    try client.setSubscription(.publicTopic(text(128)), subscribed: true)
 }

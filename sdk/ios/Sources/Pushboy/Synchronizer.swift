@@ -24,9 +24,9 @@ actor Synchronizer {
         try await task.value
     }
 
-    private func drain() async throws {
-        var retried: [InstallationOperation] = []
-        while let request = store.read({ $0.nextRequest(publicAppKey: publicAppKey) }) {
+    private func drain(while isWanted: (InstallationOperation) -> Bool = { _ in true }) async throws {
+        var hasRetried = false
+        while let request = store.read({ $0.nextRequest(publicAppKey: publicAppKey) }), isWanted(request.operation) {
             let sent = Task { try await send(request) }
             sending = (request, sent)
             let response: Response
@@ -37,10 +37,12 @@ actor Synchronizer {
                 throw error
             }
             switch try store.resolve(request, { try $0.apply(response, to: request) }) {
-            case .failed(let error): throw error
-            case .retrying(let operation, let error):
-                if retried.contains(operation) { throw error }
-                retried.append(operation)
+            case .failed(let error):
+                if case .rejected = error { try? await drain(while: \.mustComplete) }
+                throw error
+            case .retrying(let error):
+                if hasRetried { throw error }
+                hasRetried = true
             case .settled, nil: break
             }
         }

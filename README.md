@@ -149,22 +149,33 @@ try await pushboy.sync()
 
 Never put a Pushboy server key in an app. `proof` asks your own backend to approve the exact account or private topic change in `request`. Return `nil` if the backend refuses. Throw if it cannot be reached.
 
-Create one client per app key at launch and keep it. Each change is saved on the device before its method returns. `sync()` sends the saved changes, so call it at launch, after a change and when the network returns. It stops at the first error and keeps the remaining changes for the next call, unless the table below says they are dropped. An interrupted request is retried with the same operation ID, even after a restart. Overlapping calls share one run, so a `sync()` inside `proof` or `transport` would wait for itself forever. Cancelling a caller does not stop the run.
+Create one client per app key at launch and keep it. Each change is saved on the device before its method returns. `sync()` sends the saved changes, so call it at launch, after a change and when the network returns. It stops at the first error and keeps the remaining changes for the next call, unless the table below says they are dropped. An interrupted request is retried with the same operation ID, even after a restart. Overlapping calls share one run and its result, so a `sync()` inside `proof` or `transport` would wait for itself forever. Cancelling a caller does not stop the run.
 
-- **Account:** an installation starts anonymous. The latest `identify` or `logout` wins, even while an earlier login is being sent. A refused login signs the installation out and drops the topic changes set after it, unless it repeats the current account. Leaving an account discards its unsent topic changes.
-- **Topics:** `setSubscription(_:subscribed:)` accepts public topics at any time. A private topic needs an identified account and approval from `proof`.
+- **Account:** an installation starts anonymous unless your backend already gave it an account. The latest `identify` or `logout` wins, even while an earlier login is being sent. A refused login signs the installation out and drops the topic changes queued behind it, unless it repeats the current account. `sync()` finishes the sign-out before it reports the refusal, or in the next call if the connection fails. Leaving an account discards its unsent topic changes.
+- **Topics:** `setSubscription(_:subscribed:)` accepts public topics before and after a login. A private topic needs an identified account and approval from `proof`.
 - **Reinstall:** state is kept in Application Support and left out of backups. A reinstalled app or restored phone normally enrolls as a new installation.
-- **Revoke:** `revoke()` retires the installation. After it syncs, `startNewInstallation()` enrolls again. A transport replies `.revoked` when Pushboy no longer knows the installation.
+- **Revoke:** `revoke()` retires the installation. After it syncs, `startNewInstallation()` enrolls again.
 - **Launch:** the initializer throws `.installationInUse` while another client uses the same app key. It throws a file error while the phone has not been unlocked since a restart, so try again after the unlock. Do not share the storage directory with an app extension.
 
 | Error from `sync()` | Cause | Next step |
 | --- | --- | --- |
-| `.rejected(operation)` | Pushboy or your backend refused this change. A refused enrollment, logout or revocation stays queued. Any other refused change is dropped. | Correct the input or ask the user to sign in again. |
+| `.rejected(operation)` | Pushboy or your backend refused this change. A refused enrollment, refresh, logout or revocation stays queued. Any other refused change is dropped. | Correct the input or ask the user to sign in again. Call `sync()` again to send the changes behind it. |
 | `.ownershipConflict` | The account was changed outside this app. Its unsent topic changes were dropped. | Call `identify` or `logout`, then set the topics again. |
 | `.revoked` | Pushboy revoked the installation, for example because its account was deleted. Each `sync()` reports it until the app responds. | Call `startNewInstallation()`, then set the account and topics again. |
 | `.proofRequired` | A saved login or private topic change needs `proof`, but the client was created without it. | Create the client with `proof`. |
 | `.invalidResponse` | The transport returned a reply that does not fit the request. The change stays queued. | Fix the transport. |
 | An error from `proof` or `transport`, or a file error | The outcome is unknown or could not be saved. | Call `sync()` later. |
+
+`transport` sends one request and returns Pushboy's answer. It throws when the outcome is unknown.
+
+| `request.operation` | Accepted | An expected version is out of date |
+| --- | --- | --- |
+| `.enroll`, `.refresh` | `.installation` | |
+| `.identify`, `.logout` | `.installation` | `.ownershipConflict` |
+| `.membership` | `.accepted` | `.ownershipConflict` |
+| `.revoke` | `.accepted` | |
+
+Any request can also be `.rejected` when Pushboy refuses it, or `.revoked` when Pushboy no longer knows the installation.
 
 ## Architecture
 

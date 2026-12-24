@@ -129,6 +129,23 @@ import Testing
     #expect(client.isIdentified)
 }
 
+@Test func refusedTopicDoesNotHoldBackALogout() async throws {
+    let sandbox = Sandbox()
+    let client = try sandbox.client { request, _ in
+        switch request.operation {
+        case .enroll: return request.installed(account)
+        case .membership: return .rejected
+        case .logout: return request.installed(version: 2)
+        default: throw Failure.unexpected
+        }
+    }
+    try client.setSubscription(.publicTopic("deleted"), subscribed: true)
+    try client.logout()
+    let deleted = InstallationOperation.membership(.publicTopic("deleted"), subscribed: true)
+    await #expect(throws: PushboyError.rejected(deleted)) { try await client.sync() }
+    #expect(client.owner?.ownershipVersion == 2)
+}
+
 private func syncCollectingRefusals(_ client: PushboyClient) async throws -> [InstallationOperation] {
     var refused: [InstallationOperation] = []
     while client.pendingCount > 0, refused.count < 10 {
@@ -185,6 +202,7 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     #expect(client.installationId == original)
     #expect(client.isRevoked)
     try client.revoke()
+    #expect(client.pendingCount == 1)
     try await client.sync()
     #expect(throws: PushboyError.revoked) { try client.logout() }
     try client.startNewInstallation()
@@ -210,6 +228,14 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     try await client.sync()
     #expect(client.isRevoked)
     #expect(await history.requests.count == 1)
+}
+
+@Test func revocationLearnedFromATopicIsReported() async throws {
+    let sandbox = Sandbox()
+    let client = try sandbox.client { request, _ in request.operation == .enroll ? request.installed() : .revoked }
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    await #expect(throws: PushboyError.revoked) { try await client.sync() }
+    #expect(client.isRevoked)
 }
 
 @Test func everyAppAndPhoneHasItsOwnInstallation() async throws {
@@ -253,6 +279,30 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     try await client.sync()
     #expect(client.owner?.uid == account)
     #expect(client.pendingCount == 0)
+}
+
+@Test(arguments: [true, false])
+func loginThatCannotBeApprovedYetStaysPending(hasProof: Bool) async throws {
+    let sandbox = Sandbox()
+    let login = InstallationOperation.identify(namespace: "shop", externalId: "customer")
+    let transport: Transport = { request, _ in
+        if request.operation == .enroll { return request.installed() }
+        #expect(request.operation == login)
+        return request.installed(account, version: 2)
+    }
+    do {
+        let client = try sandbox.client(proof: { _ in throw Failure.offline }, transport: transport)
+        try client.identify(namespace: "shop", externalId: "customer")
+        await #expect(throws: Failure.offline) { try await client.sync() }
+    }
+    if !hasProof {
+        let client = try sandbox.client(transport: transport)
+        await #expect(throws: PushboyError.proofRequired) { try await client.sync() }
+    }
+    let client = try sandbox.client(proof: { _ in "mock-proof" }, transport: transport)
+    #expect(client.pendingCount == 1)
+    try await client.sync()
+    #expect(client.isIdentified)
 }
 
 @Test func logoutDoesNotWaitForAHangingLogin() async throws {
@@ -306,9 +356,40 @@ func refusedLoginSignsOutUnlessItRepeatsTheCurrentAccount(customer: String) asyn
     try client.identify(namespace: "shop", externalId: customer)
     try client.setSubscription(.publicTopic("news"), subscribed: true)
     await #expect(throws: PushboyError.rejected(login)) { try await client.sync() }
-    try await client.sync()
     #expect(client.isIdentified == (customer == "alice"))
+    #expect(client.owner?.ownershipVersion == (customer == "alice" ? 2 : 3))
+    #expect(client.pendingCount == (customer == "alice" ? 1 : 0))
+    try await client.sync()
     #expect(await Array(history.operations.dropFirst(2)) == (customer == "alice" ? [news] : [.refresh, .logout]))
+}
+
+@Test(arguments: [true, false])
+func refusedLoginOfAGuestIsUndoneOnlyIfItWasSent(wasSent: Bool) async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let transport: Transport = { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .refresh: return request.installed(version: 2)
+        case .logout: return request.installed(version: (request.expectedOwnershipVersion ?? 0) + 1)
+        default: throw Failure.offline
+        }
+    }
+    do {
+        let client = try sandbox.client(proof: { _ in "mock-proof" }, transport: transport)
+        try client.logout()
+        try await client.sync()
+        try client.identify(namespace: "shop", externalId: "bob")
+        if wasSent { await #expect(throws: Failure.offline) { try await client.sync() } }
+    }
+    let client = try sandbox.client(proof: { _ in " " }, transport: transport)
+    let login = InstallationOperation.identify(namespace: "shop", externalId: "bob")
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    await #expect(throws: PushboyError.rejected(login)) { try await client.sync() }
+    #expect(client.owner?.ownershipVersion == (wasSent ? 3 : 2))
+    #expect(client.pendingCount == 0)
+    #expect(await history.operations == [.enroll, .logout] + (wasSent ? [login, .refresh, .logout] : []))
 }
 
 @Test func overtakenLoginCannotRestoreAnAccountOrApplyItsTopics() async throws {
@@ -371,6 +452,7 @@ private struct InvalidReply: Sendable, CustomTestStringConvertible {
 
     static let all = [
         InvalidReply("login that stays logged out", { try logOut($0); try logIn($0) }) { $0.installed(version: 3) },
+        InvalidReply("login that keeps the version", logIn) { $0.installed(UUID(), version: 2) },
         InvalidReply("login that skips a version", logIn) { $0.installed(UUID(), version: 4) },
         InvalidReply("logout that keeps the account", logOut) { $0.installed(account, version: 3) },
         InvalidReply("logout that skips a version", logOut) { $0.installed(version: 4) }

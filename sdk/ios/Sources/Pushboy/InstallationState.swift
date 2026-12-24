@@ -12,7 +12,7 @@ struct Pending: Codable, Equatable {
 
 enum Outcome {
     case settled
-    case retrying(InstallationOperation, PushboyError)
+    case retrying(PushboyError)
     case failed(PushboyError)
 }
 
@@ -33,7 +33,7 @@ struct InstallationState: Codable, Equatable {
     }
 
     var confirmedOwner: Installation? {
-        pending.contains { $0.operation.changesOwner && $0.operation != ownership } ? nil : owner
+        pending.contains { $0.operation == .logout || $0.operation.isIdentify && $0.operation != ownership } ? nil : owner
     }
 
     var isIdentified: Bool {
@@ -46,11 +46,12 @@ struct InstallationState: Codable, Equatable {
 
     mutating func changeOwner(_ operation: InstallationOperation) {
         guard requestedOwner != operation else { return }
+        let isLoginSent = pending.contains { $0.id == sentLogin }
         if let login = pending.firstIndex(where: \.operation.isIdentify) {
             pending[login...].removeAll { $0.operation.isIdentify || $0.operation.topic != nil }
         }
         if ownership?.isIdentify == true, operation != ownership { discardMembershipsOfCurrentOwner() }
-        if sentLogin != nil { abandonLogin() }
+        if isLoginSent { abandonLogin() }
         if requestedOwner != operation { pending.append(Pending(operation)) }
     }
 
@@ -86,9 +87,8 @@ struct InstallationState: Codable, Equatable {
 
     mutating func apply(_ response: Response, to request: Request) throws -> Outcome {
         let operation = request.operation
-        if case .rejected = response, operation.mustComplete { return .failed(.rejected(operation)) }
+        if case .rejected = response, operation.mustComplete { throw PushboyError.rejected(operation) }
         pending.removeAll { $0.id == request.operationId }
-        if operation.isIdentify { sentLogin = nil }
 
         switch (operation, response) {
         case (.revoke, .accepted), (.revoke, .revoked), (.membership, .accepted):
@@ -99,7 +99,7 @@ struct InstallationState: Codable, Equatable {
         case (_, .rejected):
             if operation.isIdentify, operation != ownership {
                 discardMembershipsOfCurrentOwner()
-                abandonLogin()
+                if request.operationId == sentLogin || ownership != .logout { abandonLogin() }
             }
             return .failed(.rejected(operation))
         case (_, .installation(let result)):
@@ -112,7 +112,7 @@ struct InstallationState: Codable, Equatable {
         case (.logout, .ownershipConflict):
             pending.insert(Pending(.logout), at: 0)
             refreshOwner()
-            return .retrying(.logout, .ownershipConflict)
+            return .retrying(.ownershipConflict)
         default:
             throw PushboyError.invalidResponse
         }
@@ -136,7 +136,6 @@ struct InstallationState: Codable, Equatable {
     }
 
     private mutating func abandonLogin() {
-        sentLogin = nil
         refreshOwner()
         pending.append(Pending(.logout))
     }

@@ -53,9 +53,9 @@ func loginWhoseReplyWasLostIsUndone(backendRefusesTheRetry: Bool) async throws {
         await #expect(throws: PushboyError.rejected(login)) { try await client.sync() }
     } else {
         try client.logout()
+        #expect(client.owner == nil)
+        try await client.sync()
     }
-    #expect(client.owner == nil)
-    try await client.sync()
     #expect(await recording.isFinished)
     #expect(client.owner?.ownershipVersion == 3)
     #expect(!client.isIdentified)
@@ -92,6 +92,7 @@ func loginWhoseReplyWasLostIsUndone(backendRefusesTheRetry: Bool) async throws {
     #expect(client.isIdentified)
     for _ in 1...2 {
         try client.logout()
+        #expect(client.owner == nil)
         try await client.sync()
         #expect(!client.isIdentified)
     }
