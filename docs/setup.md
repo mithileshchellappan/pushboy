@@ -151,9 +151,17 @@ Migration 30 combines both legacy subscription tables in `user_topic_subscriptio
 
 Migration 33 supports tenant topic jobs. Before the first such job is accepted, the down migration can restore schema 32. Once a tenant topic job exists, the down migration refuses to discard its delivery history. To return to schema 32 at that point, restore the pre-upgrade backup.
 
+Migration 44 replaces the two generated topic keys for unassigned memberships with one key. Both the upgrade and rollback take an `ACCESS EXCLUSIVE` lock on `topics` and `user_topic_subscriptions` and rewrite the membership table. Schedule downtime and allow space for the table and rebuilt indexes. Each subscription keeps its original ID, lane and timestamp.
+
+Migrations 45 and 46 rebuild indexes on historical user and subscription IDs. Schedule downtime for `ACCESS EXCLUSIVE` locks on `user_topic_subscriptions` (45) and on `tokens`, `live_activity_tokens` and `publish_jobs` (46). Rollback takes the same locks except that `publish_jobs` takes a `SHARE` lock, which permits reads and blocks writes. Allow extra disk space to restore the full indexes.
+
+Stop all Pushboy processes before applying migration 47. Older workers can complete a newly accepted job before it has selected any devices. The migration keeps previously selected recipients. It backfills the job reference on historical unscoped receipts, validates foreign keys, replaces the receipt history index and adds three indexes. Allow space for index creation and updates to unscoped rows. It takes `ACCESS EXCLUSIVE` locks on `topics`, `publish_jobs` and `delivery_receipts` and a `SHARE` lock on `user_topic_subscriptions`. Start only the matching server version. Before rollback, drain jobs with incomplete scans or deadlines and stop all processes. Rollback takes `ACCESS EXCLUSIVE` locks on all four tables.
+
+Migration 48 scans memberships once to populate up to 16 normal subscriber counters per topic. It takes `SHARE ROW EXCLUSIVE` locks on `topics` and `user_topic_subscriptions`, blocking writes to both tables. Rolling back to 47 takes `ACCESS EXCLUSIVE` locks on both tables and drops the counters and triggers. Memberships and delivery history remain intact.
+
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 42. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 48. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 
@@ -260,10 +268,6 @@ Migration 36 adds a nullable activation version to normal push registrations. It
 Stop and drain all older Live Activity workers before upgrading. Older workers can claim a pending receipt before its retry is due. Migration 38 adds the retry count and due time with defaults that satisfy the new check for existing rows. PostgreSQL enforces the check on writes without scanning receipt history during the upgrade.
 
 The 38 → 37 downgrade refuses to run while a retry is pending or in flight (SQLSTATE `55000`). A refused downgrade can leave a dirty version 37 marker with schema 38 intact. With Pushboy stopped, verify that the intended database still has both retry columns and the retry data. Restore the migration marker to clean 38 with the matching release, restart it to drain retries, then stop it before downgrading again.
-
-### Migration 42 upgrade and rollback
-
-Migration 42 scans existing topic memberships once to populate the normal subscriber counts. Membership writes wait during this step. Each topic has up to 16 counter rows so concurrent subscribers can update different rows. The 42 → 41 downgrade drops the counters and triggers. Memberships and delivery history remain intact.
 
 ## Tenant bootstrap
 
@@ -376,7 +380,11 @@ curl -fsS -X DELETE "http://localhost:8080/v1/users/$PUSHBOY_USER_UID" \
 
 Deletion and retries return HTTP 204. An invalid, unknown, or foreign-tenant UID returns HTTP 404. Deletion removes the user's identities, properties, and topic memberships, retires installations the user still owns, and deletes their normal push registrations and Live Activity settings. It erases Live Activity token values while retaining historical registration IDs. Pushboy immediately skips pending receipts for the user's direct-send jobs and sets their payloads to `null`. The user's topic receipts become ineligible and can stay pending until the worker checks them. The topic job continues for other eligible recipients. The tenant can still read jobs and receipts by job ID.
 
-Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. Pushboy snapshots recipients for scheduled and immediate sends when it accepts the job. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Fixing that route applies to future sends. Eligible devices on other routes still receive the job.
+Use a key with `send` for `POST /v1/users/{uid}/send` or `POST /v1/topics/{topicID}/publish` and a key with `read` for `GET /v1/notifications/{jobID}` or `GET /v1/notifications/{jobID}/receipts`. HTTP 202 returns `job_id`, `notification_id` and a status of `queued` or `scheduled`. Both IDs identify the same job. They stay the same through recovery and retries. Every new POST creates a new job.
+
+Pushboy selects recipients in pages when a job runs. `TotalCount` starts at zero and grows as Pushboy selects registrations. A registration on a disabled route or one with a known provider authorization failure counts toward the total and receives a `SKIPPED` receipt with reason `provider_disabled` or `provider_authorization_failed`. Eligible devices on other routes still receive the job.
+
+To schedule a send, set `scheduled_at` to a future RFC3339 time. To stop new provider attempts after a deadline, set `expires_at` to a future RFC3339 time later than `scheduled_at` if supplied. Both use microsecond precision. A job that expires before dispatch is `FAILED`. Pending recipients skipped on expiry receive the reason `expired`. The deadline leaves provider `ttl` unchanged and cannot recall requests already submitted. Pushboy reserves `data.notification_id` and rejects requests that supply it.
 
 Reconfirming an active endpoint with the same provider route and token keeps its pending deliveries eligible. Pushboy skips recipients after an ownership change, token or route rotation, or registration invalidation, even if the invalidated endpoint is reactivated before delivery. A lost provider reply produces an unknown outcome and the worker avoids replaying that attempt.
 
@@ -393,7 +401,9 @@ curl -fsS -X DELETE "$memberships/announcements?lane=liveActivity" -H "Authoriza
 
 Changing accounts on an installation leaves each account’s subscriptions in place. The per-lane timestamps record when each subscription began. Retrying preserves them.
 
-Topic publishing uses the normal lane. Pushboy snapshots the active registrations of its members at acceptance. A recipient whose normal subscription ends before delivery is skipped. Topic deletions preserve accepted jobs and receipts. See the [publish and scheduling examples](../README.md#api-examples).
+Topic publishing uses the normal lane. Each page selects active registrations by user UID and device ID. Members joining ahead of the cursor can receive the send. Pushboy never revisits members who join behind it. Unsubscribed users are excluded at selection. An installation logged out of an identified account no longer receives sends for that account. Logging out of an anonymous account keeps its subscriptions. Either logout changes the ownership version, so Pushboy skips any earlier selection still waiting for a provider attempt.
+
+Each job can select an installation or a token on a given provider route only once. Moving that token to another installation during dispatch does not trigger a second send, even if the first selection was skipped. Topic deletions preserve accepted jobs and receipts. Recreating the same topic ID does not transfer pending jobs to the new topic. See the [publish and scheduling examples](../README.md#api-examples).
 
 ## Installation API
 
@@ -540,7 +550,7 @@ curl -fsS "$route" -H "Authorization: Bearer $PUSHBOY_SERVER_KEY"
 
 Set `PUSHBOY_CREDENTIAL_VERSION` to the route's current `credentialVersion` before either update. The first request disables the route and keeps its version. The second example replaces the FCM credentials, re-enables the route, and returns the next version. For APNs, build the replacement credentials with the same `jq --rawfile` fields as create. A stale version returns HTTP 409.
 
-Rotation affects queued and scheduled sends. A recipient still waiting to send under the previous credential version receives a `SKIPPED` receipt with reason `recipient_stale`. New sends use the replacement credentials with the existing device registration.
+A recipient already selected under the previous credential version and still waiting to send receives a `SKIPPED` receipt with reason `recipient_stale`. Registrations selected after rotation use the replacement credentials, including those for previously scheduled jobs.
 
 ```bash
 jq -n --argjson credentialVersion "$PUSHBOY_CREDENTIAL_VERSION" \

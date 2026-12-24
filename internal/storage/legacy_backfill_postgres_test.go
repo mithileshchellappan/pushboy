@@ -16,7 +16,7 @@ import (
 func legacyBackfillFixture(t *testing.T) (*PostgresStore, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Migrate(42); err != nil {
+	if err := migration.Migrate(46); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
@@ -59,6 +59,9 @@ func legacyBackfillFixture(t *testing.T) (*PostgresStore, uuid.UUID, uuid.UUID) 
 	`); err != nil {
 		t.Fatal(err)
 	}
+	if err := migration.Up(); err != nil {
+		t.Fatal(err)
+	}
 	return store, tenant, owner.UID
 }
 
@@ -82,8 +85,8 @@ func legacyBackfillSnapshot(t *testing.T, store *PostgresStore, registrations bo
 	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM live_activity_dispatches row_data),
 	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM live_activity_token_activities row_data),
 	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM device_live_activity_settings row_data),
-	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM tenant_devices row_data WHERE $1),
-	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM tenant_push_registration_operations row_data WHERE $1),
+	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM devices row_data WHERE $1),
+	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM push_registration_operations row_data WHERE $1),
 	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM tokens row_data WHERE $1 OR id = 'unlisted-normal'),
 	    (SELECT jsonb_agg(to_jsonb(row_data) ORDER BY to_jsonb(row_data)) FROM live_activity_tokens row_data WHERE $1 OR id = 'unlisted-la')
 	)::text`
@@ -141,8 +144,8 @@ func TestPostgresLegacyBackfillPreservesHistoryAndClaimReplay(t *testing.T) {
 		    AND apns_la.user_id IS NULL AND apns_la.tenant_id = $1 AND apns_la.provider_config_id = $3
 		    AND apns_la.token = 'eeff' AND apns_la.token_type = 'start' AND apns_la.supports_broadcast_channels
 		    AND (SELECT count(*) = 5 AND count(DISTINCT r.device_id) = 5 FROM registrations r
-		         JOIN tenant_devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
-		         JOIN tenant_push_registration_operations op ON op.tenant_id = r.tenant_id
+		         JOIN devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
+		         JOIN push_registration_operations op ON op.tenant_id = r.tenant_id
 		             AND op.device_id = r.device_id AND op.operation_id = r.registration_operation_id
 		         WHERE r.tenant_id = $1 AND r.registration_version = 1 AND d.origin = 'legacy'
 		           AND d.user_uid = $2 AND d.ownership_version = 1 AND d.notification_permission IS NULL)
@@ -347,7 +350,7 @@ func TestPostgresLegacyBackfillConcurrentReplays(t *testing.T) {
 		t.Fatalf("concurrent backfills = %+v, %+v", first, second)
 	}
 	var installations int
-	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM tenant_devices WHERE tenant_id = $1`, tenant).Scan(&installations); err != nil || installations != 2 {
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM devices WHERE tenant_id = $1`, tenant).Scan(&installations); err != nil || installations != 2 {
 		t.Fatalf("concurrent backfills created %d installations, want two: %v", installations, err)
 	}
 }
@@ -362,7 +365,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 		version int
 		dirty   bool
 	}{
-		{"older", 41, false}, {"dirty", 42, true}, {"newer", 43, false},
+		{"older", 47, false}, {"dirty", 48, true}, {"newer", 49, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -370,7 +373,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 				t.Fatal(err)
 			}
 			mapped, replay, err := BackfillLegacyRegistrations(ctx, store.db, tenant, legacyBackfillInput(record))
-			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 42") || mapped != 0 || replay != 0 {
+			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 48") || mapped != 0 || replay != 0 {
 				t.Fatalf("backfill with unsupported schema = (%d, %d, %v)", mapped, replay, err)
 			}
 			if legacyBackfillSnapshot(t, store, true) != before {

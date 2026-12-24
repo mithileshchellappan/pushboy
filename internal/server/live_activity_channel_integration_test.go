@@ -210,7 +210,6 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 	assertChannel(request(http.MethodGet, path, a.key, "", http.StatusOK),
 		activity, "channel-a", a.route, storage.TenantLAChannelActive)
 
-	// Broadcast update and end on tenant A's active public channel; verify isolation, state, payload object validation, and auth failure handling.
 	request(http.MethodPost, path+"/update", b.key, `{"payload":{"lap":2}}`, http.StatusNotFound)
 	request(http.MethodPost, knownPath+"/update", a.key, `{"payload":{"lap":2}}`, http.StatusConflict)
 	for _, invalid := range []string{
@@ -238,7 +237,6 @@ func TestTenantLiveActivityChannelHTTP(t *testing.T) {
 		t.Fatalf("unexpected broadcast end response: %s", endResp)
 	}
 
-	// APNs auth failure marks route unready; subsequent broadcast fails closed (503) without contacting APNs.
 	rejectNextBroadcast.Store(true)
 	request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":6}}`, http.StatusBadGateway)
 	request(http.MethodPost, path+"/update", a.key, `{"payload":{"lap":7}}`, http.StatusServiceUnavailable)

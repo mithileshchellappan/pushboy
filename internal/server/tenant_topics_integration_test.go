@@ -14,7 +14,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
+	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
 func TestTenantTopicCRUD(t *testing.T) {
@@ -121,7 +123,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	store := openTenantUserSendTestStore(t, ctx)
-	jobs := pipeline.NewMemoryPipeline[model.JobItem](4)
+	jobs := scheduler.New(store, pipeline.NewMemoryPipeline[model.JobItem](1), 10).JobPipeline()
 	router := New(store, jobs, nil, nil).setupRouter()
 	bootstrap := func(name string) string {
 		t.Helper()
@@ -178,8 +180,13 @@ func TestTenantTopicPublish(t *testing.T) {
 	var accepted map[string]string
 	request(http.MethodPost, publishPath, sender, body, http.StatusAccepted, &accepted)
 	jobID := accepted["job_id"]
-	if _, err := uuid.Parse(jobID); err != nil || accepted["status"] != "queued" {
+	if _, err := uuid.Parse(jobID); err != nil || accepted["status"] != "queued" || accepted["notification_id"] != jobID {
 		t.Fatalf("unexpected acceptance response: %+v", accepted)
+	}
+	var overflow map[string]string
+	request(http.MethodPost, publishPath, sender, body, http.StatusAccepted, &overflow)
+	if overflow["job_id"] == "" || overflow["job_id"] == jobID || overflow["status"] != "queued" {
+		t.Fatalf("unexpected acceptance with a full queue: %+v", overflow)
 	}
 	delivery, err := jobs.Receive(ctx)
 	if err != nil {
@@ -191,12 +198,32 @@ func TestTenantTopicPublish(t *testing.T) {
 	jobPath := "/v1/notifications/" + jobID
 	var immediate publishJobResponse
 	request(http.MethodGet, jobPath, reader, "", http.StatusOK, &immediate)
-	if immediate.TopicID != topicID || immediate.UserID != "" || immediate.TotalCount != 0 || immediate.ScheduledAt != "" || immediate.Payload == nil || immediate.Payload.Title != "Release notes" || immediate.Payload.Data["version"] != "1" {
+	if immediate.NotificationID != jobID || immediate.TopicID != topicID || immediate.UserID != "" || immediate.TotalCount != 0 || immediate.ScheduledAt != "" || immediate.ExpiresAt != "" || immediate.Payload == nil || immediate.Payload.Title != "Release notes" || immediate.Payload.Data["version"] != "1" {
 		t.Fatalf("unexpected persisted topic job: %+v", immediate)
 	}
 	request(http.MethodGet, jobPath, sender, "", http.StatusForbidden, nil)
 	request(http.MethodGet, jobPath, other, "", http.StatusNotFound, nil)
 	request(http.MethodGet, jobPath+"/receipts", other, "", http.StatusNotFound, nil)
+	relay := scheduler.NewHandoffRelay(store, jobs, nil)
+	relay.Start(ctx)
+	defer relay.Stop()
+	recovered, err := jobs.Receive(ctx)
+	if err != nil || recovered.ID() != overflow["job_id"] || recovered.Get().ID != overflow["notification_id"] {
+		t.Fatalf("expected the relay to recover only the overflow job, got %v, %v", recovered, err)
+	}
+	relay.Stop()
+	for _, job := range []model.JobItem{delivery.Get(), recovered.Get()} {
+		if err := workers.FanoutTenantPush(ctx, store, 1, job, func(context.Context, model.SendTask) error {
+			return errors.New("empty topic produced a task")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var completed publishJobResponse
+		request(http.MethodGet, "/v1/notifications/"+job.ID, reader, "", http.StatusOK, &completed)
+		if completed.Status != model.NotificationJobStatusCompleted || completed.TotalCount != 0 {
+			t.Fatalf("empty topic did not complete after dispatch: %+v", completed)
+		}
+	}
 	var receipts listResponse[storage.TenantJobReceipt]
 	request(http.MethodGet, jobPath+"/receipts", reader, "", http.StatusOK, &receipts)
 	if receipts.Items == nil || len(receipts.Items) != 0 {
@@ -204,13 +231,14 @@ func TestTenantTopicPublish(t *testing.T) {
 	}
 
 	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-	request(http.MethodPost, publishPath, sender, `{"silent":true,"scheduled_at":"`+future+`"}`, http.StatusAccepted, &accepted)
-	if accepted["job_id"] == "" || accepted["job_id"] == jobID {
+	expiry := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	request(http.MethodPost, publishPath, sender, `{"silent":true,"scheduled_at":"`+future+`","expires_at":"`+expiry+`"}`, http.StatusAccepted, &accepted)
+	if accepted["job_id"] == "" || accepted["job_id"] == jobID || accepted["status"] != "scheduled" || accepted["notification_id"] != accepted["job_id"] {
 		t.Fatalf("unexpected scheduled job id: %+v", accepted)
 	}
 	var scheduled publishJobResponse
 	request(http.MethodGet, "/v1/notifications/"+accepted["job_id"], reader, "", http.StatusOK, &scheduled)
-	if scheduled.Status != model.NotificationJobStatusScheduled || scheduled.ScheduledAt != future || scheduled.TopicID != topicID || scheduled.Payload == nil || !scheduled.Payload.Silent {
+	if scheduled.Status != model.NotificationJobStatusScheduled || scheduled.ScheduledAt != future || scheduled.ExpiresAt != expiry || scheduled.NotificationID != accepted["notification_id"] || scheduled.TopicID != topicID || scheduled.Payload == nil || !scheduled.Payload.Silent {
 		t.Fatalf("unexpected scheduled job: %+v", scheduled)
 	}
 	if err := jobs.Close(ctx); err != nil {

@@ -8,19 +8,48 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"slices"
+	"sync"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/google/uuid"
-	pq "github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 type PostgresStore struct {
-	db *sql.DB
+	db            *sql.DB
+	pushPage      pushStatement
+	pushRecipient pushStatement
+	pushAdmission pushStatement
+}
+
+type pushStatement struct {
+	mu   sync.Mutex
+	stmt *sql.Stmt
+}
+
+func (q *pushStatement) prepare(ctx context.Context, db *sql.DB, query string) (*sql.Stmt, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stmt == nil {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		q.stmt = stmt
+	}
+	return q.stmt, nil
+}
+
+func (q *pushStatement) close() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stmt == nil {
+		return nil
+	}
+	return q.stmt.Close()
 }
 
 func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*PostgresStore, error) {
@@ -135,6 +164,7 @@ func scanPublishJob(scanner interface{ Scan(dest ...any) error }) (*PublishJob, 
 		&tenantID,
 		&job.SkippedCount,
 		&job.UnknownCount,
+		&job.ExpiresAt,
 	)
 	if err != nil {
 		return nil, err
@@ -157,159 +187,19 @@ func scanPublishJob(scanner interface{ Scan(dest ...any) error }) (*PublishJob, 
 	return &job, nil
 }
 
-func (s *PostgresStore) ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error {
-	legacy := make([]model.DeliveryReceipt, 0, len(receipts))
-	for len(receipts) > 0 {
-		receipt := receipts[0]
-		switch {
-		case receipt.TenantID == uuid.Nil:
-			legacy = append(legacy, receipt)
-		case receipt.Status == model.DeliveryStatusSuccess:
-			n := 1
-			for n < min(len(receipts), tenantPushSuccessBatchLimit) &&
-				receipts[n].TenantID != uuid.Nil && receipts[n].Status == model.DeliveryStatusSuccess {
-				n++
-			}
-			if err := s.applyTenantPushSuccesses(ctx, receipts[:n]); err != nil {
-				return err
-			}
-			receipts = receipts[n:]
-			continue
-		default:
-			if err := s.applyTenantPushOutcome(ctx, receipt); err != nil {
-				return err
-			}
-		}
-		receipts = receipts[1:]
-	}
-	if len(legacy) == 0 {
-		return nil
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("error starting outcome transaction: %w", err)
-	}
-	defer tx.Rollback()
-
-	legacy, err = filterLegacyPushOutcomes(ctx, tx, legacy)
-	if err != nil {
-		return fmt.Errorf("check legacy push outcome scope: %w", err)
-	}
-	deltas, failureReceipts := summarizePushReceipts(legacy)
-	if err := s.bulkInsertReceiptsTx(ctx, tx, failureReceipts); err != nil {
-		return fmt.Errorf("error bulk recording failure receipts: %w", err)
-	}
-
-	jobIDs := make([]string, 0, len(deltas))
-	for jobID := range deltas {
-		jobIDs = append(jobIDs, jobID)
-	}
-	slices.Sort(jobIDs)
-	for _, jobID := range jobIDs {
-		delta := deltas[jobID]
-		if _, err := tx.ExecContext(
-			ctx,
-			`UPDATE publish_jobs SET success_count = success_count + $1, failure_count = failure_count + $2 WHERE id = $3 AND tenant_id IS NULL`,
-			delta.success,
-			delta.failure,
-			jobID,
-		); err != nil {
-			return fmt.Errorf("error updating counters for job %s: %w", jobID, err)
-		}
-
-		if _, err := tx.ExecContext(
-			ctx,
-			`UPDATE publish_jobs
-			SET status = 'COMPLETED', completed_at = NOW()
-			WHERE id = $1 AND tenant_id IS NULL
-			AND status = 'DISPATCHED'
-			AND success_count + failure_count >= total_count`,
-			jobID,
-		); err != nil {
-			return fmt.Errorf("error completing job %s: %w", jobID, err)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("error committing outcome transaction: %w", err)
-	}
-
-	return nil
-}
-
-func filterLegacyPushOutcomes(ctx context.Context, tx *sql.Tx, receipts []model.DeliveryReceipt) ([]model.DeliveryReceipt, error) {
-	jobs := make([]string, 0, len(receipts))
-	tokens := make([]string, 0, len(receipts))
-	for _, receipt := range receipts {
-		jobs = append(jobs, receipt.JobID)
-		tokens = append(tokens, receipt.TokenID)
-	}
-	rows, err := tx.QueryContext(ctx, `
-		SELECT id, true FROM publish_jobs WHERE id = ANY($1) AND tenant_id IS NULL
-		UNION ALL
-		SELECT id, false FROM tokens WHERE id = ANY($2) AND tenant_id IS NOT NULL`, pq.Array(jobs), pq.Array(tokens))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	legacyJobs := make(map[string]bool)
-	scopedTokens := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		var isLegacyJob bool
-		if err := rows.Scan(&id, &isLegacyJob); err != nil {
-			return nil, err
-		}
-		if isLegacyJob {
-			legacyJobs[id] = true
-		} else {
-			scopedTokens[id] = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	legacy := receipts[:0]
-	for _, receipt := range receipts {
-		if legacyJobs[receipt.JobID] && !scopedTokens[receipt.TokenID] {
-			legacy = append(legacy, receipt)
-		}
-	}
-	return legacy, nil
-}
-
-func (s *PostgresStore) bulkInsertReceiptsTx(ctx context.Context, tx *sql.Tx, receipts []model.DeliveryReceipt) error {
-	if len(receipts) == 0 {
-		return nil
-	}
-
-	stmt, err := tx.PrepareContext(ctx, pq.CopyIn("delivery_receipts", "id", "job_id", "token_id", "status", "status_reason", "dispatched_at"))
-	if err != nil {
-		return fmt.Errorf("error preparing bulk receipt insert: %w", err)
-	}
-
-	for _, r := range receipts {
-		if _, err := stmt.ExecContext(ctx, r.ID, r.JobID, r.TokenID, string(r.Status), r.StatusReason, requiredTime(r.DispatchedAt)); err != nil {
-			_ = stmt.Close()
-			return fmt.Errorf("error buffering receipt for job %s token %s: %w", r.JobID, r.TokenID, err)
-		}
-	}
-
-	if _, err := stmt.ExecContext(ctx); err != nil {
-		_ = stmt.Close()
-		return fmt.Errorf("error flushing bulk receipt insert: %w", err)
-	}
-
-	if err := stmt.Close(); err != nil {
-		return fmt.Errorf("error closing bulk receipt insert: %w", err)
-	}
-
-	return nil
-}
-
 const ScheduledJobsBatchLimit = 500
+
+func (s *PostgresStore) NextScheduledPush(ctx context.Context) (time.Duration, bool, error) {
+	var next, now time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT scheduled_at, statement_timestamp() FROM publish_jobs
+		WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at IS NOT NULL
+		ORDER BY scheduled_at LIMIT 1`).Scan(&next, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return next.Sub(now), err == nil, err
+}
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
 	query := `
@@ -321,7 +211,7 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 				LIMIT $1
 				FOR UPDATE SKIP LOCKED
 			) RETURNING id, COALESCE(tenant_topic_id, '') AS tenant_topic_id, COALESCE(user_uid::text, '') AS user_uid_text, payload,
-				status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+				status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
 		), handoffs AS (
 			INSERT INTO queue_handoffs (id, tenant_id, lane, stage, dedupe_key, payload, status, attempt_count, max_attempts, next_attempt_at)
 			SELECT gen_random_uuid(), p.tenant_id, 'push', 'job', p.id,
@@ -331,7 +221,7 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 			ON CONFLICT (lane, stage, dedupe_key) DO NOTHING
 		)
 		SELECT id, tenant_topic_id, user_uid_text, payload,
-			status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+			status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
 		FROM promoted`
 
 	rows, err := s.db.QueryContext(ctx, query, ScheduledJobsBatchLimit, DefaultQueueHandoffMaxAttempts)
@@ -355,5 +245,5 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 }
 
 func (s *PostgresStore) Close() error {
-	return s.db.Close()
+	return errors.Join(s.pushPage.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
 }

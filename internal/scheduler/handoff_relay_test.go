@@ -40,6 +40,11 @@ func (f *fakeHandoffStore) MarkQueueHandoffPublished(_ context.Context, id uuid.
 	return nil
 }
 
+func (f *fakeHandoffStore) ReleasePushJobHandoffs(_ context.Context, _ string, handoffs []storage.QueueHandoff) error {
+	f.handoffs = append(f.handoffs, handoffs...)
+	return nil
+}
+
 func (f *fakeHandoffStore) RecordQueueHandoffFailure(_ context.Context, id uuid.UUID, _ string, _ time.Duration, _ string) (string, error) {
 	f.failedIDs = append(f.failedIDs, id)
 	return f.failStatus, nil
@@ -162,6 +167,75 @@ func TestHandoffRelayRecordsFailureWhenPublishFails(t *testing.T) {
 	}
 }
 
+func TestPushOfferWhileRelayIsSubmitting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New(), JobType: model.JobTypePush}
+	handoff := storage.QueueHandoff{ID: uuid.New(), TenantID: job.TenantID, DedupeKey: job.ID}
+	store := &fakeHandoffStore{
+		jobs: map[string]*storage.PublishJob{job.ID: {ID: job.ID, TenantID: job.TenantID, Status: model.NotificationJobStatusQueued}},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	pipe := &fakeJobPipeline{onSubmit: func() {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}}
+	queue := New(&fakeSchedulerStore{}, pipe, 10).JobPipeline()
+	relay := NewHandoffRelay(store, queue, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		relay.relayPushJob(ctx, handoff, "owner")
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("relay did not begin submission")
+	}
+	if err := queue.TrySubmitWithID(ctx, job.ID, job); !errors.Is(err, pipeline.ErrFull) {
+		t.Fatalf("simultaneous offer = %v, want ErrFull", err)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("relay did not finish")
+	}
+	if err := queue.TrySubmitWithID(ctx, job.ID, job); err != nil {
+		t.Fatal(err)
+	}
+	if len(pipe.submitted) != 1 || len(store.publishedIDs) != 1 || len(store.failedIDs) != 0 {
+		t.Fatalf("submitted=%d published=%v failed=%v", len(pipe.submitted), store.publishedIDs, store.failedIDs)
+	}
+}
+
+func TestHandoffRelayRetriesFullQueueAndUnattemptedJobsOnNextPoll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tenant := uuid.New()
+	store := &fakeHandoffStore{jobs: make(map[string]*storage.PublishJob)}
+	for _, id := range []string{"first", "full", "unattempted"} {
+		store.handoffs = append(store.handoffs, storage.QueueHandoff{ID: uuid.New(), TenantID: tenant, DedupeKey: id})
+		store.jobs[id] = &storage.PublishJob{ID: id, TenantID: tenant, Status: model.NotificationJobStatusQueued}
+	}
+	queue := New(&fakeSchedulerStore{}, pipeline.NewMemoryPipeline[model.JobItem](1), 10).JobPipeline()
+	relay := NewHandoffRelay(store, queue, nil)
+	for i, id := range []string{"first", "full", "unattempted"} {
+		relay.relayPushOnce(ctx)
+		if len(store.failedIDs) != 0 || len(store.publishedIDs) != i+1 || len(store.handoffs) != 2-i {
+			t.Fatalf("poll %d published=%d pending=%d failed=%d", i+1, len(store.publishedIDs), len(store.handoffs), len(store.failedIDs))
+		}
+		delivery, err := queue.Receive(ctx)
+		if err != nil || delivery.ID() != id {
+			t.Fatalf("poll %d delivery = %v, %v, want %s", i+1, delivery, err, id)
+		}
+	}
+}
+
 func TestHandoffRelayDefersPushWithoutFullAttemptAndUpdateBudget(t *testing.T) {
 	id := uuid.New()
 	store := &fakeHandoffStore{
@@ -170,8 +244,8 @@ func TestHandoffRelayDefersPushWithoutFullAttemptAndUpdateBudget(t *testing.T) {
 	relay := NewHandoffRelay(store, nil, nil)
 	relay.leaseTTL = handoffAttemptTimeout + handoffUpdateTimeout - time.Millisecond
 	relay.relayPushOnce(t.Context())
-	if len(store.publishedIDs) != 0 || len(store.failedIDs) != 0 {
-		t.Fatalf("short lease produced published=%v failed=%v", store.publishedIDs, store.failedIDs)
+	if len(store.publishedIDs) != 0 || len(store.failedIDs) != 0 || len(store.handoffs) != 1 {
+		t.Fatalf("short lease produced published=%v failed=%v pending=%v", store.publishedIDs, store.failedIDs, store.handoffs)
 	}
 }
 
@@ -290,7 +364,6 @@ func TestTrackedLAJobPipelinePreventsDuplicateRelayAndPollerEnqueue(t *testing.T
 	if err := wrapped.SubmitWithID(context.Background(), "handoff-1", item); err != nil {
 		t.Fatalf("first SubmitWithID: %v", err)
 	}
-	// Second submission for the same in-flight dispatch must be a no-op.
 	if err := wrapped.SubmitWithID(context.Background(), "handoff-1", item); err != nil {
 		t.Fatalf("second SubmitWithID: %v", err)
 	}

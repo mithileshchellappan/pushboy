@@ -5,14 +5,16 @@ import (
 	"errors"
 )
 
-var ErrClosed = errors.New("pipeline closed")
+var (
+	ErrClosed = errors.New("pipeline closed")
+	ErrFull   = errors.New("pipeline full")
+)
 
 type Delivery[T any] interface {
 	ID() string
 	Attempt() int
 	Get() T
 	Ack(ctx context.Context) error
-	// Nack returns true when the delivery was queued for another attempt.
 	Nack(ctx context.Context, cause error) (requeued bool, err error)
 }
 

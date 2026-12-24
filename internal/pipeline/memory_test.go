@@ -182,7 +182,6 @@ func TestMemoryPipelineSubmitWithIDAndAckIsIdempotent(t *testing.T) {
 	if err := d.Ack(context.Background()); err != nil {
 		t.Fatalf("Ack error = %v", err)
 	}
-	// Nack after Ack must be a no-op.
 	if requeued, err := d.Nack(context.Background(), nil); err != nil || requeued {
 		t.Fatalf("Nack after Ack = (%v, %v), want (false, nil)", requeued, err)
 	}
@@ -220,7 +219,6 @@ func TestMemoryPipelineNackRetriesAndDeadLetters(t *testing.T) {
 		if requeued != wantRequeued {
 			t.Fatalf("Nack attempt %d requeued = %v, want %v", wantAttempt, requeued, wantRequeued)
 		}
-		// Repeated Nack on same delivery must be idempotent.
 		if requeued2, err := d.Nack(context.Background(), nil); err != nil || requeued2 {
 			t.Fatalf("second Nack attempt %d = (%v, %v), want (false, nil)", wantAttempt, requeued2, err)
 		}
@@ -272,7 +270,6 @@ func TestMemoryPipelineSingleConsumerNackWithFullAndZeroBuffer(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Receive first: %v", err)
 			}
-			// Refill the buffer completely before nacking.
 			if tc.buffer == 1 {
 				if err := p.SubmitWithID(context.Background(), "second", "b"); err != nil {
 					t.Fatalf("Submit second: %v", err)

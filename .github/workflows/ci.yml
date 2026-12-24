@@ -49,14 +49,38 @@ jobs:
       - name: Run tests and race tests against PostgreSQL
         run: make test
 
-      - name: Build binary
-        run: go build -trimpath -o /tmp/pushboy ./cmd/pushboy
+      - name: Build all packages
+        run: make build
 
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prevent weaker lint rules on pull requests
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE:.golangci.yml" > "$RUNNER_TEMP/base-lint.yml"
+          ruby -ryaml - "$RUNNER_TEMP/base-lint.yml" .golangci.yml <<'RUBY'
+          before, after = ARGV.map { |path| YAML.safe_load(File.read(path)) }
+          old, current = [before, after].map { |config| config.fetch("linters") }
+          removed = old.fetch("enable") - current.fetch("enable")
+          abort "Removed linters: #{removed.join(', ')}" unless removed.empty?
+          original, proposed = [old, current].map do |linters|
+            linters.delete("enable")
+            exclusions = linters.delete("exclusions") || {}
+            rules = Array(exclusions.delete("rules"))
+            linters["exclusions"] = exclusions unless exclusions.empty?
+            rules
+          end
+          abort "Lint exclusions cannot grow" unless (proposed - original).empty?
+          abort "Review changes to the lint policy in CI" unless before == after
+          RUBY
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -74,14 +98,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.11'
       - run: make deadcode
-        env:
-          DEADCODE_BASE: ${{ github.event.pull_request.base.sha }}
 
   openapi:
     name: OpenAPI
@@ -169,15 +189,20 @@ jobs:
           bash scripts/smoke-user-send.sh "$api"
 
           docker compose exec -T postgres sh -ec 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL' | grep -qx t
-          SELECT version >= 30 AND NOT dirty
+          SELECT version >= 48 AND NOT dirty
             AND (SELECT last_value >= 2 FROM smoke_fanout_attempt)
             AND to_regclass('live_activity_user_topic_subscriptions') IS NULL
+            AND to_regclass('tenant_api_keys') IS NULL
+            AND to_regclass('tenant_devices') IS NULL
+            AND to_regclass('tenant_push_registration_operations') IS NULL
             AND to_regclass('tenant_users') IS NULL
+            AND to_regclass('tenant_user_identities') IS NULL
+            AND to_regclass('tenant_device_ownership_operations') IS NULL
             AND to_regclass('tenant_topics') IS NULL
             AND to_regclass('tenant_live_activity_channels') IS NULL
             AND EXISTS (
               SELECT 1 FROM users u
-              JOIN tenant_user_identities i ON (i.tenant_id, i.user_uid) = (u.tenant_id, u.uid)
+              JOIN user_identities i ON (i.tenant_id, i.user_uid) = (u.tenant_id, u.uid)
               JOIN topics t ON t.tenant_id = u.tenant_id AND t.id = 'smoke-' || i.external_id
               JOIN tenants a ON a.id = u.tenant_id
               WHERE i.namespace = 'smoke' AND a.name IN ('Smoke A', 'Smoke B')

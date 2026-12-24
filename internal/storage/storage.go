@@ -43,12 +43,17 @@ const (
 	TopicMembershipLaneLiveActivity = "liveActivity"
 )
 
+type PushSchedule struct {
+	ScheduledAt *time.Time
+	ExpiresAt   *time.Time
+}
+
 type PublishJob struct {
 	TenantID     uuid.UUID
 	ID           string
 	TopicID      string
 	UserID       string
-	Payload      *model.NotificationPayload // Full notification content
+	Payload      *model.NotificationPayload
 	Status       model.NotificationJobStatus
 	TotalCount   int
 	SuccessCount int
@@ -58,6 +63,7 @@ type PublishJob struct {
 	CreatedAt    time.Time
 	CompletedAt  *time.Time
 	ScheduledAt  *time.Time
+	ExpiresAt    *time.Time
 }
 
 type LiveActivityJob struct {

@@ -60,27 +60,20 @@ func (*notificationRequestStore) AuthenticateServerKey(context.Context, string) 
 	return storage.ServerKeyAccess{TenantID: uuid.New(), Scopes: []string{"send"}}, nil
 }
 
-func (s *notificationRequestStore) CreateTenantUserJob(_ context.Context, _ uuid.UUID, userID uuid.UUID, payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
-	s.job = storage.PublishJob{ID: uuid.NewString(), UserID: userID.String(), Payload: payload, ScheduledAt: scheduledAt}
+func (s *notificationRequestStore) CreateTenantUserJob(_ context.Context, _ uuid.UUID, userID uuid.UUID, payload *model.NotificationPayload, schedule storage.PushSchedule) (*storage.PublishJob, error) {
+	s.job = storage.PublishJob{ID: uuid.NewString(), UserID: userID.String(), Payload: payload, ScheduledAt: schedule.ScheduledAt, ExpiresAt: schedule.ExpiresAt}
 	return &s.job, nil
 }
 
-func (s *notificationRequestStore) CreateTenantTopicJob(_ context.Context, _ uuid.UUID, topicID string, payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
-	s.job = storage.PublishJob{ID: uuid.NewString(), TopicID: topicID, Payload: payload, ScheduledAt: scheduledAt}
+func (s *notificationRequestStore) CreateTenantTopicJob(_ context.Context, _ uuid.UUID, topicID string, payload *model.NotificationPayload, schedule storage.PushSchedule) (*storage.PublishJob, error) {
+	s.job = storage.PublishJob{ID: uuid.NewString(), TopicID: topicID, Payload: payload, ScheduledAt: schedule.ScheduledAt, ExpiresAt: schedule.ExpiresAt}
 	return &s.job, nil
-}
-
-func (*notificationRequestStore) ClaimPushJobHandoff(context.Context, uuid.UUID, string, string, time.Duration) (uuid.UUID, error) {
-	return uuid.New(), nil
-}
-
-func (*notificationRequestStore) MarkQueueHandoffPublished(context.Context, uuid.UUID, string) error {
-	return nil
 }
 
 func TestNotificationRequestJSON(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	scheduled := `{"title":"Sale","scheduled_at":"` + future.Format(time.RFC3339) + `","badge":null,"data":{"scheduledAt":"app value","SCHEDULED_AT":"another value"}}`
+	expiry := future.Add(time.Hour)
+	scheduled := `{"title":"Sale","scheduled_at":"` + future.Format(time.RFC3339) + `","expires_at":"` + expiry.Format(time.RFC3339) + `","ttl":120,"badge":null,"data":{"scheduledAt":"app value","SCHEDULED_AT":"another value"}}`
 	atLimit := scheduled + strings.Repeat(" ", (16<<10)-len(scheduled))
 	userID := uuid.NewString()
 	for _, route := range []struct {
@@ -91,7 +84,10 @@ func TestNotificationRequestJSON(t *testing.T) {
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			store := &notificationRequestStore{}
-			router := New(store, pipeline.NewMemoryPipeline[model.JobItem](4), nil, nil).setupRouter()
+			srv := New(store, pipeline.NewMemoryPipeline[model.JobItem](1), nil, nil)
+			wakes := 0
+			srv.OnPushScheduled = func() { wakes++ }
+			router := srv.setupRouter()
 			request := func(body string) *httptest.ResponseRecorder {
 				store.job = storage.PublishJob{}
 				req := httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(body))
@@ -117,6 +113,12 @@ func TestNotificationRequestJSON(t *testing.T) {
 				{"offset hour out of range", `{"title":"Sale","scheduled_at":"2035-01-02T03:04:05+24:00"}`, "invalid scheduled_at format"},
 				{"offset minute out of range", `{"title":"Sale","scheduled_at":"2035-01-02T03:04:05-01:60"}`, "invalid scheduled_at format"},
 				{"past schedule", `{"title":"Sale","scheduled_at":"2000-01-01T00:00:00Z"}`, "scheduled_at must be in the future"},
+				{"null expiry", `{"title":"Sale","expires_at":null}`, "invalid expires_at format"},
+				{"invalid expiry", `{"title":"Sale","expires_at":"2035-01-02T03:04:05+24:00"}`, "invalid expires_at format"},
+				{"past expiry", `{"title":"Sale","expires_at":"2000-01-01T00:00:00Z"}`, "expires_at must be in the future"},
+				{"expiry before schedule", `{"title":"Sale","scheduled_at":"2035-01-02T03:00:00Z","expires_at":"2035-01-02T03:30:00+01:00"}`, "expires_at must be after scheduled_at"},
+				{"expiry at schedule", `{"title":"Sale","scheduled_at":"2035-01-02T03:00:00Z","expires_at":"2035-01-02T04:00:00+01:00"}`, "expires_at must be after scheduled_at"},
+				{"reserved notification ID", `{"title":"Sale","data":{"notification_id":"client value"}}`, "data.notification_id is reserved"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					res := request(tc.body)
@@ -126,13 +128,18 @@ func TestNotificationRequestJSON(t *testing.T) {
 				})
 			}
 			res := request(`{"title":"Sale"}`)
-			if res.Code != http.StatusAccepted || store.job.ID == "" || store.job.ScheduledAt != nil {
+			if res.Code != http.StatusAccepted || store.job.ID == "" || store.job.ScheduledAt != nil || store.job.ExpiresAt != nil || wakes != 0 {
 				t.Fatalf("got %d %q and job %+v, want an immediate job when scheduled_at is omitted", res.Code, res.Body.String(), store.job)
+			}
+			res = request(`{"title":"Sale","expires_at":"` + expiry.Format(time.RFC3339) + `"}`)
+			if res.Code != http.StatusAccepted || store.job.ScheduledAt != nil || store.job.ExpiresAt == nil || !store.job.ExpiresAt.Equal(expiry) || wakes != 0 {
+				t.Fatalf("got %d %q and job %+v, want an immediate job with a deadline", res.Code, res.Body.String(), store.job)
 			}
 			res = request(atLimit)
 			job := store.job
 			if res.Code != http.StatusAccepted || job.UserID != route.userID || job.TopicID != route.topicID ||
-				job.ScheduledAt == nil || !job.ScheduledAt.Equal(future) || job.Payload.Badge != nil ||
+				job.ScheduledAt == nil || !job.ScheduledAt.Equal(future) || job.ExpiresAt == nil || !job.ExpiresAt.Equal(expiry) ||
+				wakes != 1 || job.Payload.TTL != 120 || job.Payload.Badge != nil ||
 				job.Payload.Data["scheduledAt"] != "app value" || job.Payload.Data["SCHEDULED_AT"] != "another value" {
 				t.Fatalf("got %d %q and job %+v, want a scheduled job with custom data", res.Code, res.Body.String(), job)
 			}

@@ -61,7 +61,7 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			for _, table := range []string{"live_activity_channels", "topics", "provider_configs", "tenant_api_keys"} {
+			for _, table := range []string{"live_activity_channels", "topics", "provider_configs", "api_keys"} {
 				if _, err := db.Exec("DELETE FROM "+table+" WHERE tenant_id = $1", tenantID); err != nil {
 					t.Error(err)
 				}
@@ -552,7 +552,6 @@ func TestTenantLAChannelsRouteIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	bDelete.kid = "BBBB000004"
-	// APNs confirms the broadcast feature is disabled and the old ID is absent.
 	checkError(channels.Delete(ctx, tenantB, activity), nil)
 	expectProvider(bDelete)
 	_, err = channels.Get(ctx, tenantB, activity)

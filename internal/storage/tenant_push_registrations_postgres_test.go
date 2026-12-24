@@ -19,7 +19,7 @@ func pushRegistrationTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 	t.Cleanup(func() {
 		for _, query := range []string{
 			`DELETE FROM tokens WHERE tenant_id = $1`,
-			`DELETE FROM tenant_push_registration_operations WHERE tenant_id = $1`,
+			`DELETE FROM push_registration_operations WHERE tenant_id = $1`,
 			`DELETE FROM provider_configs WHERE tenant_id = $1`,
 		} {
 			if _, err := store.db.Exec(query, tenant); err != nil {
@@ -97,7 +97,7 @@ func TestPostgresUserPushRegistrationInvalidationWaitsForOwnership(t *testing.T)
 	defer func() { _ = transfer.Rollback() }()
 	var blocker int
 	err = transfer.QueryRowContext(ctx, `
-		UPDATE tenant_devices SET user_uid = $3, ownership_version = ownership_version + 1
+		UPDATE devices SET user_uid = $3, ownership_version = ownership_version + 1
 		WHERE tenant_id = $1 AND id = $2 RETURNING pg_backend_pid()
 	`, tenant, device.ID, newOwner.UID).Scan(&blocker)
 	if err != nil {
@@ -258,7 +258,7 @@ func TestPostgresPushRegistrationRotationAndReplay(t *testing.T) {
 	var owner uuid.UUID
 	var ownershipVersion int64
 	err = store.db.QueryRowContext(ctx, `
-		SELECT user_uid, ownership_version, os FROM tenant_devices WHERE tenant_id = $1 AND id = $2
+		SELECT user_uid, ownership_version, os FROM devices WHERE tenant_id = $1 AND id = $2
 	`, tenant, device.ID).Scan(&owner, &ownershipVersion, &storedOS)
 	if err != nil || owner != device.UID || ownershipVersion != device.OwnershipVersion || storedOS != "test-os" {
 		t.Fatalf("ownership or metadata changed: %v, %v, %v, %v", owner, ownershipVersion, storedOS, err)

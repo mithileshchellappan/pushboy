@@ -20,7 +20,7 @@ func TestPostgresAdminOperatorMigration(t *testing.T) {
 			t.Fatalf("admin tables present = (%t, %t), want both %t: %v", operators, memberships, want, err)
 		}
 	}
-	if err := m.Migrate(40); err != nil {
+	if err := m.Migrate(43); err != nil {
 		t.Fatal(err)
 	}
 	var tenant Tenant
@@ -31,6 +31,9 @@ func TestPostgresAdminOperatorMigration(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := m.Migrate(40); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.Migrate(41); err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +42,9 @@ func TestPostgresAdminOperatorMigration(t *testing.T) {
 		t.Fatalf("roll back migration 41 with empty operator tables: %v", err)
 	}
 	requireAdminTables(false)
+	if err := m.Migrate(43); err != nil {
+		t.Fatal(err)
+	}
 	if access, err := store.AuthenticateServerKey(ctx, key); err != nil || access.TenantID != tenant.ID {
 		t.Fatalf("preexisting tenant key after rollback = (%+v, %v)", access, err)
 	}

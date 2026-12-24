@@ -101,7 +101,7 @@ func (s *PostgresStore) AuthenticateServerKey(ctx context.Context, key string) (
 		SELECT k.tenant_id, k.secret_hash, k.scopes,
 			k.revoked_at IS NOT NULL OR t.disabled_at IS NOT NULL OR
 				COALESCE(k.expires_at <= statement_timestamp(), false)
-		FROM tenant_api_keys k
+		FROM api_keys k
 		JOIN tenants t ON t.id = k.tenant_id
 		WHERE k.id = $1`, keyID,
 	).Scan(&access.TenantID, &storedHash, pq.Array(&access.Scopes), &inactive)
@@ -136,7 +136,7 @@ func lockKeyManagement(ctx context.Context, tx *sql.Tx, actor ServerKeyAccess) (
 		return access, fmt.Errorf("lock key tenant: %w", err)
 	}
 	var revoked bool
-	err = tx.QueryRowContext(ctx, `SELECT scopes, expires_at, revoked_at IS NOT NULL FROM tenant_api_keys WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, actor.TenantID, actor.KeyID).Scan(pq.Array(&access.scopes), &access.expiry, &revoked)
+	err = tx.QueryRowContext(ctx, `SELECT scopes, expires_at, revoked_at IS NOT NULL FROM api_keys WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, actor.TenantID, actor.KeyID).Scan(pq.Array(&access.scopes), &access.expiry, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return access, ErrInvalidServerKey
 	}
@@ -165,7 +165,7 @@ func createServerKey(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, scopes
 		return uuid.Nil, "", fmt.Errorf("generate server key: %w", err)
 	}
 	hash := sha256.Sum256(secret)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO tenant_api_keys(id, tenant_id, secret_hash, scopes, expires_at) VALUES($1, $2, $3, $4, $5)`, id, tenantID, hash[:], pq.Array(scopes), expiresAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO api_keys(id, tenant_id, secret_hash, scopes, expires_at) VALUES($1, $2, $3, $4, $5)`, id, tenantID, hash[:], pq.Array(scopes), expiresAt); err != nil {
 		return uuid.Nil, "", fmt.Errorf("create server key: %w", err)
 	}
 	return id, id.String() + "." + base64.RawURLEncoding.EncodeToString(secret), nil
@@ -222,7 +222,7 @@ func (s *PostgresStore) RevokeServerKey(ctx context.Context, actor ServerKeyAcce
 	if _, err := lockKeyManagement(ctx, tx, actor); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE tenant_api_keys SET revoked_at = COALESCE(revoked_at, clock_timestamp()) WHERE tenant_id = $1 AND id = $2`, actor.TenantID, id)
+	result, err := tx.ExecContext(ctx, `UPDATE api_keys SET revoked_at = COALESCE(revoked_at, clock_timestamp()) WHERE tenant_id = $1 AND id = $2`, actor.TenantID, id)
 	if err != nil {
 		return fmt.Errorf("revoke server key: %w", err)
 	}
