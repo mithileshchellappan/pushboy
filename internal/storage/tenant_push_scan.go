@@ -16,6 +16,14 @@ func (s *PostgresStore) ScanTenantPushPage(ctx context.Context, batch model.Push
 	if limit < 1 || epoch <= 0 {
 		return nil, false, ErrInvalidTenantResource
 	}
+	if s.scanSlots != nil {
+		select {
+		case s.scanSlots <- struct{}{}:
+			defer func() { <-s.scanSlots }()
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
 	page, err := s.pushPage.prepare(ctx, s.db, insertPushPage+advancePushScan)
 	if err != nil {
 		return nil, false, fmt.Errorf("prepare push scan: %w", err)

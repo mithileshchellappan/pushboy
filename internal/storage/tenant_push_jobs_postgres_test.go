@@ -827,6 +827,55 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 	}
 }
 
+func TestPostgresTenantPushRetryWaitsBehindFanoutFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	uid := enrollScanDevices(t, store, tenant, 1)
+	job, err := store.CreateTenantUserJob(ctx, tenant, uid, &model.NotificationPayload{Title: "Retry"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanTenantPushJob(t, store, tenant, job.ID, 1)
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var pid int
+	if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM publish_jobs WHERE id=$1 FOR NO KEY UPDATE`, job.ID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	claimID := uuid.New()
+	var id string
+	if err := tx.QueryRowContext(ctx, `UPDATE delivery_receipts SET status='SENDING', claim_id=$2, claimed_at=now() WHERE job_id=$1 RETURNING id`, job.ID, claimID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+
+	failed := make(chan error, 1)
+	go func() { failed <- store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID) }()
+	failing := waitForPrivateLALock(t, ctx, store.db, pid)
+	retried := make(chan error, 1)
+	go func() {
+		_, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, claimID)
+		retried <- err
+	}()
+	waitForPrivateLALock(t, ctx, store.db, failing)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-failed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-retried; err != nil {
+		t.Fatalf("same claim retry after fanout failure: %v", err)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
+		t.Fatalf("different claim after fanout failure: %v", err)
+	}
+}
+
 func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

@@ -204,9 +204,15 @@ func TestPostgresPushRangeExpiryDuringUserDeletion(t *testing.T) {
 	deletion := make(chan error, 1)
 	go func() { deletion <- store.DeleteTenantUser(ctx, tenant, uid) }()
 	deleting := waitForPrivateLALock(t, ctx, store.db, pid)
+	store.scanSlots = make(chan struct{}, 1)
 	scan := make(chan error, 1)
 	go func() { _, _, err := store.ScanTenantPushPage(ctx, batch, generation, 5); scan <- err }()
 	waitForPrivateLALock(t, ctx, store.db, deleting)
+	waiting, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	if _, _, err := store.ScanTenantPushPage(waiting, batch, generation+1, 5); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("scan waiting for capacity: %v", err)
+	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}

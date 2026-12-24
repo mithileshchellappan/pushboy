@@ -331,6 +331,19 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	if claimID == uuid.Nil {
 		return TenantPushAttempt{}, ErrInvalidTenantResource
 	}
+	claim, err := s.pushClaim.prepare(ctx, s.db, `
+		WITH locked AS MATERIALIZED (
+			SELECT status, expires_at FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE
+		)
+		UPDATE delivery_receipts r SET status = 'SENDING', claim_id = $4, claimed_at = COALESCE(r.claimed_at, clock_timestamp())
+		FROM locked j
+		WHERE r.tenant_id = $1 AND r.job_id IS NOT DISTINCT FROM $2 AND r.id = $3
+			AND (j.expires_at IS NULL OR j.expires_at > clock_timestamp())
+			AND ((r.status = 'PENDING' AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED'))
+				OR (r.status = 'SENDING' AND r.claim_id = $4))`)
+	if err != nil {
+		return TenantPushAttempt{}, fmt.Errorf("prepare push claim: %w", err)
+	}
 	recipient, err := s.pushRecipient.prepare(ctx, s.db, tenantPushRecipientSelect)
 	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("prepare push recipient check: %w", err)
@@ -341,34 +354,22 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	}
 	defer tx.Rollback()
 
-	var status model.NotificationJobStatus
-	err = tx.QueryRowContext(ctx, `
-		WITH locked AS MATERIALIZED (
-			SELECT status, expires_at FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE
-		)
-		SELECT status FROM locked WHERE expires_at IS NULL OR expires_at > clock_timestamp()`, tenantID, jobID).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return TenantPushAttempt{}, ErrTenantPushRecipientDone
-	}
-	if err != nil {
-		return TenantPushAttempt{}, fmt.Errorf("lock tenant push job: %w", err)
-	}
-	claimable := status == model.NotificationJobStatusQueued || status == model.NotificationJobStatusInProgress ||
-		status == model.NotificationJobStatusDispatched
-	result, err := tx.ExecContext(ctx, `
-		UPDATE delivery_receipts SET status = 'SENDING', claim_id = $4, claimed_at = COALESCE(claimed_at, clock_timestamp())
-		WHERE tenant_id = $1 AND job_id IS NOT DISTINCT FROM $2 AND id = $3
-			AND ((status = 'PENDING' AND $5) OR (status = 'SENDING' AND claim_id = $4))`,
-		tenantID, jobID, receiptID, claimID, claimable)
-	if err != nil {
-		return TenantPushAttempt{}, fmt.Errorf("claim tenant push recipient: %w", err)
-	}
-	claimed, err := result.RowsAffected()
-	if err != nil {
-		return TenantPushAttempt{}, err
-	}
-	if claimed == 0 {
-		return TenantPushAttempt{}, ErrTenantPushRecipientDone
+	statement := tx.StmtContext(ctx, claim)
+	for attempt := range 2 {
+		result, err := statement.ExecContext(ctx, tenantID, jobID, receiptID, claimID)
+		if err != nil {
+			return TenantPushAttempt{}, fmt.Errorf("claim tenant push recipient: %w", err)
+		}
+		claimed, err := result.RowsAffected()
+		if err != nil {
+			return TenantPushAttempt{}, err
+		}
+		if claimed != 0 {
+			break
+		}
+		if attempt == 1 {
+			return TenantPushAttempt{}, ErrTenantPushRecipientDone
+		}
 	}
 
 	attempt, attemptErr := scanTenantPushAttempt(tx.StmtContext(ctx, recipient).QueryRowContext(ctx, tenantID, jobID, receiptID, claimID), tenantID)
