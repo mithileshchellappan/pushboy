@@ -856,12 +856,18 @@ func TestPostgresTenantPushRetryWaitsBehindFanoutFailure(t *testing.T) {
 	failed := make(chan error, 1)
 	go func() { failed <- store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID) }()
 	failing := waitForPrivateLALock(t, ctx, store.db, pid)
+	store.pushSlots = make(dbSlots, 1)
 	retried := make(chan error, 1)
 	go func() {
 		_, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, claimID)
 		retried <- err
 	}()
 	waitForPrivateLALock(t, ctx, store.db, failing)
+	waiting, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	if _, err := store.CheckTenantPushRecipient(waiting, tenant, job.ID, id, claimID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("admission waiting for capacity: %v", err)
+	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}

@@ -163,3 +163,39 @@ func (s *PostgresStore) leasePushBatch(ctx context.Context, batch model.PushBatc
 	}
 	return current, nil
 }
+
+func (s *PostgresStore) RecordTenantPushBatchFailure(ctx context.Context, batch model.PushBatch, generation int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	tenantID, jobID := batch.Job.TenantID, batch.Job.ID
+	var failures int
+	err = tx.QueryRowContext(ctx, `
+		WITH owned AS MATERIALIZED (
+			SELECT lease_until FROM push_batches
+			WHERE tenant_id = $1 AND job_id = $2 AND ordinal = $3 AND generation = $4 AND NOT complete
+			FOR NO KEY UPDATE
+		), active AS MATERIALIZED (
+			SELECT b.lease_until, j.expires_at FROM owned b CROSS JOIN publish_jobs j
+			WHERE j.tenant_id = $1 AND j.id = $2 AND NOT j.scan_complete
+				AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED') FOR NO KEY UPDATE OF j
+		)
+		UPDATE push_batches b SET page_failures = page_failures + 1, lease_until = NULL,
+			available_at = clock_timestamp() + (page_failures + 1) * interval '10 seconds'
+		FROM active a WHERE b.tenant_id = $1 AND b.job_id = $2 AND b.ordinal = $3
+			AND a.lease_until > clock_timestamp() AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
+		RETURNING page_failures`, tenantID, jobID, batch.Ordinal, generation).Scan(&failures)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("record push range failure: %w", err)
+	}
+	if failures >= 3 {
+		return failPushFanout(ctx, tx, tenantID, jobID)
+	}
+	return tx.Commit()
+}

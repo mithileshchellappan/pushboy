@@ -46,6 +46,7 @@ func PlanTenantPush(ctx context.Context, store tenantPushPlanStore, job model.Jo
 type tenantPushFanoutStore interface {
 	ClaimTenantPushBatch(ctx context.Context, batch model.PushBatch, ttl time.Duration) (int64, error)
 	RenewTenantPushBatch(ctx context.Context, batch model.PushBatch, generation int64, ttl time.Duration) (bool, error)
+	RecordTenantPushBatchFailure(ctx context.Context, batch model.PushBatch, generation int64) error
 	ScanTenantPushPage(ctx context.Context, batch model.PushBatch, generation int64, limit int) ([]string, bool, error)
 	GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error)
 	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
@@ -119,8 +120,13 @@ func scanPushBatch(ctx context.Context, store tenantPushFanoutStore, batch model
 			case <-lease.Done():
 				return
 			case <-ticker.C:
-				renew, stop := context.WithTimeout(lease, ttl/3)
-				ok, err := store.RenewTenantPushBatch(renew, batch, generation, ttl)
+				renew, stop := context.WithTimeout(lease, ttl/2)
+				var ok bool
+				err := storage.RetryTenantPushDB(renew, func(ctx context.Context) error {
+					var err error
+					ok, err = store.RenewTenantPushBatch(ctx, batch, generation, ttl)
+					return err
+				})
 				stop()
 				if err != nil || !ok {
 					cancel(err)
@@ -142,6 +148,7 @@ func scanPushBatch(ctx context.Context, store tenantPushFanoutStore, batch model
 		var done, retry bool
 		err := storage.RetryTenantPushDB(lease, func(ctx context.Context) error {
 			if retry {
+				retry = false
 				if err := replayPushReceipts(ctx, store, batch.Job, batchSize, offer); err != nil {
 					return err
 				}
@@ -151,6 +158,12 @@ func scanPushBatch(ctx context.Context, store tenantPushFanoutStore, batch model
 			retry = err != nil
 			return err
 		})
+		if err != nil && retry && lease.Err() == nil {
+			recordErr := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+				return store.RecordTenantPushBatchFailure(ctx, batch, generation)
+			})
+			return errors.Join(err, recordErr)
+		}
 		if err == nil && done {
 			cancel(nil)
 			return offer(ctx, ids)

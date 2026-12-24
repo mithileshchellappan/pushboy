@@ -15,6 +15,7 @@ CREATE TABLE push_batches (
     available_at timestamptz NOT NULL DEFAULT '-infinity',
     lease_until timestamptz,
     generation bigint NOT NULL DEFAULT 0,
+    page_failures smallint NOT NULL DEFAULT 0,
     complete boolean NOT NULL DEFAULT false,
     PRIMARY KEY (job_id, tenant_id, ordinal),
     FOREIGN KEY (job_id, tenant_id) REFERENCES publish_jobs(id, tenant_id) ON DELETE CASCADE

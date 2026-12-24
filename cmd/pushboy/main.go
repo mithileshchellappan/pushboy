@@ -121,7 +121,7 @@ func main() {
 
 	for range cfg.WorkerCount {
 		master := workers.NewMaster(jobPipeline, batchPipeline, func(ctx context.Context, job model.JobItem, emit func(context.Context, model.PushBatch) error) error {
-			return workers.PlanTenantPush(ctx, store, job, trackPushOffer(pushScheduler, job.ID, emit))
+			return workers.PlanTenantPush(ctx, store, job, trackPushBatch(pushScheduler, emit))
 		})
 		master.SetOnStart(func(job model.JobItem) {
 			pushScheduler.FanoutStarted(job.ID)
@@ -136,8 +136,9 @@ func main() {
 		}()
 
 		scanner := workers.NewMaster(batchPipeline, taskPipeline, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
-			return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, batch, trackPushOffer(pushScheduler, batch.Job.ID, emit))
+			return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, batch, trackPushTask(pushScheduler, batch.Job.ID, emit))
 		})
+		scanner.SetOnStart(pushScheduler.BatchDequeued)
 		scanner.SetOnSettled(func(batch model.PushBatch) {
 			pushScheduler.TaskComplete(batch.Job.ID)
 		})
@@ -215,8 +216,22 @@ func main() {
 	log.Println("Pushboy exiting. See ya!")
 }
 
-func trackPushOffer[T any](sched *scheduler.Scheduler, jobID string, emit func(context.Context, T) error) func(context.Context, T) error {
-	return func(ctx context.Context, item T) error {
+func trackPushBatch(sched *scheduler.Scheduler, emit func(context.Context, model.PushBatch) error) func(context.Context, model.PushBatch) error {
+	return func(ctx context.Context, batch model.PushBatch) error {
+		if !sched.TryQueueBatch(batch) {
+			return nil
+		}
+		if err := emit(ctx, batch); err != nil {
+			sched.BatchDequeued(batch)
+			sched.TaskComplete(batch.Job.ID)
+			return err
+		}
+		return nil
+	}
+}
+
+func trackPushTask(sched *scheduler.Scheduler, jobID string, emit func(context.Context, model.SendTask) error) func(context.Context, model.SendTask) error {
+	return func(ctx context.Context, item model.SendTask) error {
 		sched.TaskQueued(jobID)
 		if err := emit(ctx, item); err != nil {
 			sched.TaskComplete(jobID)

@@ -139,6 +139,47 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 	}
 }
 
+func TestPostgresPushRangeFailureBudget(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	user := enrollScanDevices(t, store, tenant, 2)
+	job, err := store.CreateTenantUserJob(ctx, tenant, user, &model.NotificationPayload{Title: "Page failure"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	for i := range 4 {
+		if i == 1 {
+			if ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 1); err != nil || done || len(ids) != 1 {
+				t.Fatalf("page %v, %v, %v", ids, done, err)
+			}
+			if err := store.RecordTenantPushBatchFailure(ctx, batch, epoch-1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runConcurrently(2, func(int) {
+			if err := store.RecordTenantPushBatchFailure(ctx, batch, epoch); err != nil {
+				t.Error(err)
+			}
+		})
+		if claim, err := store.ClaimTenantPushBatch(ctx, batch, time.Minute); err != nil || claim != 0 {
+			t.Fatalf("claimed during backoff %d, %v", claim, err)
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE push_batches SET available_at=now() WHERE job_id=$1`, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		epoch, err = store.ClaimTenantPushBatch(ctx, batch, time.Minute)
+		if err != nil || (i < 3 && epoch == 0) || (i == 3 && epoch != 0) {
+			t.Fatalf("after failure %d got generation %d, %v", i, epoch, err)
+		}
+	}
+	failed, err := store.GetTenantJob(ctx, tenant, job.ID)
+	if err != nil || failed.Status != model.NotificationJobStatusFailed || failed.SkippedCount != 1 || failed.CompletedAt == nil {
+		t.Fatalf("failed range job = %+v, %v", failed, err)
+	}
+}
+
 func TestPostgresPushRangeMigration(t *testing.T) {
 	m, db := newTenantMigrationFixture(t)
 	if err := m.Migrate(48); err != nil {

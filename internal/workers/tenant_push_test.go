@@ -308,6 +308,8 @@ type fakeTenantPushFanoutStore struct {
 	scanLimits       []int
 	finalizeCalls    int
 	renew            func() bool
+	renewErr         error
+	failedGeneration int64
 	scan             func(context.Context) ([]string, bool, error)
 }
 
@@ -328,7 +330,17 @@ func (s *fakeTenantPushFanoutStore) ClaimTenantPushBatch(_ context.Context, batc
 }
 
 func (s *fakeTenantPushFanoutStore) RenewTenantPushBatch(_ context.Context, _ model.PushBatch, generation int64, _ time.Duration) (bool, error) {
+	if s.renewErr != nil {
+		err := s.renewErr
+		s.renewErr = nil
+		return false, err
+	}
 	return generation == 7 && s.renew(), nil
+}
+
+func (s *fakeTenantPushFanoutStore) RecordTenantPushBatchFailure(_ context.Context, _ model.PushBatch, generation int64) error {
+	s.failedGeneration = generation
+	return nil
 }
 
 func (s *fakeTenantPushFanoutStore) GetTenantPushRecipientBatch(_ context.Context, _ uuid.UUID, _, cursor string, _ int) ([]string, error) {
@@ -402,19 +414,34 @@ func TestBatchRedeliveryRetriesFinalizationWithoutRescanning(t *testing.T) {
 	}
 }
 
+func TestBatchRecordsPersistentScanError(t *testing.T) {
+	failure := errors.New("page failed")
+	store := &fakeTenantPushFanoutStore{scan: func(context.Context) ([]string, bool, error) {
+		return nil, false, failure
+	}}
+	err := FanoutTenantPush(t.Context(), store, 2, model.PushBatch{}, func(context.Context, model.SendTask) error {
+		t.Fatal("sent a failed page")
+		return nil
+	})
+	if !errors.Is(err, failure) || store.failedGeneration != 7 {
+		t.Fatalf("scan error %v recorded for generation %d", err, store.failedGeneration)
+	}
+}
+
 func TestBatchRenewsWhileBackpressuredAndStopsOnLeaseLoss(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	tasks := pipeline.NewMemoryPipeline[string](0)
 	renewals := 0
 	store := &fakeTenantPushFanoutStore{
+		renewErr: driver.ErrBadConn,
 		renew: func() bool {
 			renewals++
 			return renewals == 1
 		},
 		scan: func(context.Context) ([]string, bool, error) { return []string{"blocked"}, false, nil },
 	}
-	err := scanPushBatch(ctx, store, model.PushBatch{}, 1, 60*time.Millisecond, func(ctx context.Context, ids []string) error {
+	err := scanPushBatch(ctx, store, model.PushBatch{}, 1, 450*time.Millisecond, func(ctx context.Context, ids []string) error {
 		return tasks.Submit(ctx, ids[0])
 	})
 	if !errors.Is(err, context.Canceled) || renewals != 2 {

@@ -39,6 +39,7 @@ type pushJobProgress struct {
 	submission    *pushJobSubmission
 	queued        int
 	activeFanouts int
+	queuedBatches map[int]bool
 	tasks         int
 	cooldownUntil time.Time
 }
@@ -116,11 +117,7 @@ func (p *trackedJobPipeline) TrySubmitWithID(ctx context.Context, _ string, item
 func (p *trackedJobPipeline) submit(ctx context.Context, item model.JobItem, wait, recovery bool) error {
 	s := p.scheduler
 	s.mu.Lock()
-	progress := s.tracked[item.ID]
-	if progress == nil {
-		progress = &pushJobProgress{}
-		s.tracked[item.ID] = progress
-	}
+	progress := s.progressLocked(item.ID)
 	current := progress.submission
 	if current != nil && (!recovery || progress.queued != 0 || progress.activeFanouts != 0) {
 		s.mu.Unlock()
@@ -171,14 +168,19 @@ func (p *trackedJobPipeline) Close(ctx context.Context) error {
 	return p.next.Close(ctx)
 }
 
-func (s *Scheduler) FanoutStarted(jobID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Scheduler) progressLocked(jobID string) *pushJobProgress {
 	p := s.tracked[jobID]
 	if p == nil {
 		p = &pushJobProgress{}
 		s.tracked[jobID] = p
 	}
+	return p
+}
+
+func (s *Scheduler) FanoutStarted(jobID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.progressLocked(jobID)
 	if p.queued > 0 {
 		p.queued--
 	}
@@ -186,14 +188,34 @@ func (s *Scheduler) FanoutStarted(jobID string) {
 	p.cooldownUntil = time.Time{}
 }
 
+func (s *Scheduler) TryQueueBatch(batch model.PushBatch) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.progressLocked(batch.Job.ID)
+	if p.queuedBatches[batch.Ordinal] || (batch.Ordinal == model.PushBatchReplay && p.tasks > 0) {
+		return false
+	}
+	if p.queuedBatches == nil {
+		p.queuedBatches = make(map[int]bool)
+	}
+	p.queuedBatches[batch.Ordinal] = true
+	p.tasks++
+	p.cooldownUntil = time.Time{}
+	return true
+}
+
+func (s *Scheduler) BatchDequeued(batch model.PushBatch) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.tracked[batch.Job.ID]; p != nil {
+		delete(p.queuedBatches, batch.Ordinal)
+	}
+}
+
 func (s *Scheduler) TaskQueued(jobID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.tracked[jobID]
-	if p == nil {
-		p = &pushJobProgress{}
-		s.tracked[jobID] = p
-	}
+	p := s.progressLocked(jobID)
 	p.tasks++
 	p.cooldownUntil = time.Time{}
 }

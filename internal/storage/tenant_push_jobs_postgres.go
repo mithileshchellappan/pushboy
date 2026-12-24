@@ -331,6 +331,10 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	if claimID == uuid.Nil {
 		return TenantPushAttempt{}, ErrInvalidTenantResource
 	}
+	if err := s.pushSlots.acquire(ctx); err != nil {
+		return TenantPushAttempt{}, err
+	}
+	defer s.pushSlots.release()
 	claim, err := s.pushClaim.prepare(ctx, s.db, `
 		WITH locked AS MATERIALIZED (
 			SELECT status, expires_at FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE
@@ -383,6 +387,10 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 }
 
 func (s *PostgresStore) CheckTenantPushRecipient(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {
+	if err := s.pushSlots.acquire(ctx); err != nil {
+		return TenantPushAttempt{}, err
+	}
+	defer s.pushSlots.release()
 	admission, err := s.pushAdmission.prepare(ctx, s.db, tenantPushAdmissionSelect)
 	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("prepare push admission: %w", err)
@@ -426,6 +434,10 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	if err != nil {
 		return fmt.Errorf("lock tenant push job for enqueue failure: %w", err)
 	}
+	return failPushFanout(ctx, tx, tenantID, jobID)
+}
+
+func failPushFanout(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string) error {
 	if _, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, true, model.TenantPushReasonEnqueueFailed); err != nil {
 		return err
 	}

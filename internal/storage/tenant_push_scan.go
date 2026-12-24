@@ -16,14 +16,14 @@ func (s *PostgresStore) ScanTenantPushPage(ctx context.Context, batch model.Push
 	if limit < 1 || epoch <= 0 {
 		return nil, false, ErrInvalidTenantResource
 	}
-	if s.scanSlots != nil {
-		select {
-		case s.scanSlots <- struct{}{}:
-			defer func() { <-s.scanSlots }()
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
-		}
+	if err := s.scanSlots.acquire(ctx); err != nil {
+		return nil, false, err
 	}
+	defer s.scanSlots.release()
+	if err := s.pushSlots.acquire(ctx); err != nil {
+		return nil, false, err
+	}
+	defer s.pushSlots.release()
 	page, err := s.pushPage.prepare(ctx, s.db, insertPushPage+advancePushScan)
 	if err != nil {
 		return nil, false, fmt.Errorf("prepare push scan: %w", err)
@@ -169,7 +169,7 @@ const advancePushScan = `
 		SELECT uid, device_id FROM page ORDER BY uid DESC, device_id DESC LIMIT 1
 	), progress AS (
 		UPDATE push_batches SET cursor_uid = (SELECT uid FROM last_row), cursor_device = (SELECT device_id FROM last_row),
-			complete = (SELECT count(*) <= $8 FROM candidates)
+			page_failures = 0, complete = (SELECT count(*) <= $8 FROM candidates)
 		WHERE tenant_id = $1 AND job_id = $2 AND ordinal = $13 AND generation = $14
 		RETURNING complete, lease_until
 	)

@@ -16,6 +16,8 @@ A new job starts with zero selected recipients. The master uses the normal topic
 
 A scanner claims a range for 30 seconds and renews it every 10 seconds. Each page commits its receipts and user/device cursor together. A new claim increments the generation, so a previous owner cannot advance the cursor. The scheduler reoffers unclaimed or expired ranges through the master. Recovery also replays pending receipts. A duplicate offer must win the corresponding database claim to do work. An empty audience completes once all ranges finish.
 
+Scanners retry transient renewal errors within the lease. When page retries fail, the current owner releases its lease and delays the next claim by 10 seconds after the first failure and 20 after the second. Progress resets this count. Three consecutive failures on the same page fail the job and skip pending receipts. In-flight claims can still settle. Losing a lease or shutting down leaves the range available for recovery after lease expiry.
+
 Before rolling migration 49 back, allow all active range scans to finish. The rollback refuses to discard unfinished ranges on active jobs.
 
 The first receipt for an installation or provider endpoint wins, even if skipped. Moving a token to a new installation on the same route during a scan cannot produce a second receipt for that endpoint. Changing accounts or replacing the token on the same installation cannot produce a second receipt for that installation.
