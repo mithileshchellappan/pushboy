@@ -1,6 +1,6 @@
 BEGIN;
 
-LOCK TABLE user_topic_subscriptions IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE topics, user_topic_subscriptions IN SHARE ROW EXCLUSIVE MODE;
 
 CREATE TABLE topic_subscriber_counts (
     tenant_id UUID NOT NULL,
@@ -33,15 +33,21 @@ BEGIN
     END IF;
 
     IF TG_OP <> 'INSERT' THEN
-        UPDATE topic_subscriber_counts c
-        SET subscribers = c.subscribers - removed.n
-        FROM (
+        WITH removed AS (
             SELECT tenant_id, topic_id, topic_subscriber_shard(user_uid) AS shard, count(*) AS n
             FROM old_memberships
             WHERE tenant_id IS NOT NULL AND normal_subscribed_at IS NOT NULL
             GROUP BY 1, 2, 3
-        ) removed
-        WHERE c.tenant_id = removed.tenant_id AND c.topic_id = removed.topic_id AND c.shard = removed.shard;
+        ), locked AS (
+            SELECT c.tenant_id, c.topic_id, c.shard, r.n
+            FROM topic_subscriber_counts c JOIN removed r USING (tenant_id, topic_id, shard)
+            ORDER BY c.tenant_id, c.topic_id, c.shard
+            FOR NO KEY UPDATE OF c
+        )
+        UPDATE topic_subscriber_counts c
+        SET subscribers = c.subscribers - locked.n
+        FROM locked
+        WHERE c.tenant_id = locked.tenant_id AND c.topic_id = locked.topic_id AND c.shard = locked.shard;
     END IF;
 
     IF TG_OP <> 'DELETE' THEN

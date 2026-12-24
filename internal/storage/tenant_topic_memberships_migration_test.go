@@ -204,8 +204,27 @@ func TestPostgresTopicSubscriberCountMigration(t *testing.T) {
 	}
 
 	subscribe(1, 32)
-	if err := m.Steps(1); err != nil {
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback() }()
+	var pid int
+	if err := writer.QueryRowContext(ctx, `UPDATE topics SET name = 'renamed' WHERE tenant_id = $1 AND id = 'alerts' RETURNING pg_backend_pid()`, tenant).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	migrated := make(chan error, 1)
+	go func() { migrated <- m.Steps(1) }()
+	waitForPrivateLALock(t, ctx, db, pid)
+	_, lockErr := writer.ExecContext(ctx, `LOCK TABLE user_topic_subscriptions IN ROW EXCLUSIVE MODE NOWAIT`)
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-migrated; err != nil {
+		t.Fatal(err)
+	}
+	if lockErr != nil {
+		t.Fatalf("migration blocked membership writes before locking topics: %v", lockErr)
 	}
 	check(32)
 	subscribe(33, 64)
