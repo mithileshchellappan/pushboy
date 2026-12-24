@@ -315,7 +315,7 @@ func TestPostgresPushAdmissionExpiresWaitingForDevice(t *testing.T) {
 	}
 	release := time.AfterFunc(350*time.Millisecond, func() { _ = tx.Rollback() })
 	defer release.Stop()
-	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); !errors.Is(err, ErrTenantPushRecipientStale) {
+	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); !errors.Is(err, ErrTenantPushExpired) {
 		t.Fatalf("admission after deadline = %v", err)
 	}
 }
