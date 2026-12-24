@@ -191,19 +191,20 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 	}
 
 	payload := &model.NotificationPayload{Title: "Mapped endpoint"}
-	direct, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, nil)
+	direct, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, PushSchedule{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	topic, err := store.CreateTenantTopicJob(ctx, tenant, "mapped", payload, nil)
+	topic, err := store.CreateTenantTopicJob(ctx, tenant, "mapped", payload, PushSchedule{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var receipts []model.DeliveryReceipt
 	for _, job := range []*PublishJob{direct, topic} {
+		scanTenantPushJob(t, store, tenant, job.ID, 1)
 		list, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 10)
-		if err != nil || job.TotalCount != 1 || len(list) != 1 || list[0].RegistrationID != registrationID {
-			t.Fatalf("mapped recipient snapshot: %+v, %v", list, err)
+		if err != nil || len(list) != 1 || list[0].RegistrationID != registrationID {
+			t.Fatalf("mapped recipient at dispatch: %+v, %v", list, err)
 		}
 		receipt := model.DeliveryReceipt{TenantID: tenant, JobID: job.ID, ID: list[0].ID, ClaimID: uuid.New(), DispatchedAt: time.Now()}
 		if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipt.ID, receipt.ClaimID); err != nil {
@@ -269,10 +270,11 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 	if err != nil || len(active) != 1 || active[0].TenantPushRegistration != claimed {
 		t.Fatalf("active registrations after stale failure: %+v, %v", active, err)
 	}
-	postClaim, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, nil)
-	if err != nil || postClaim.TotalCount != 1 {
-		t.Fatalf("normal fanout after claim: %+v, %v", postClaim, err)
+	postClaim, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	scanTenantPushJob(t, store, tenant, postClaim.ID, 1)
 	final, err := store.ListTenantJobReceipts(ctx, tenant, postClaim.ID, "", 10)
 	if err != nil || len(final) != 1 || final[0].RegistrationID != claimed.ID || final[0].DeviceID != target.ID {
 		t.Fatalf("normal fanout retained the claimed source: %+v, %v", final, err)

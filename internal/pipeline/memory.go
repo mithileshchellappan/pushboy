@@ -67,19 +67,33 @@ func (p *MemoryPipeline[T]) Submit(ctx context.Context, item T) error {
 }
 
 func (p *MemoryPipeline[T]) SubmitWithID(ctx context.Context, id string, item T) error {
+	return p.enqueue(ctx, id, item, true)
+}
+
+func (p *MemoryPipeline[T]) TrySubmitWithID(ctx context.Context, id string, item T) error {
+	return p.enqueue(ctx, id, item, false)
+}
+
+func (p *MemoryPipeline[T]) enqueue(ctx context.Context, id string, item T, wait bool) error {
 	if id == "" {
 		id = fmt.Sprintf("mem-%d", p.seq.Add(1))
 	}
-	return p.enqueue(ctx, memoryMessage[T]{id: id, item: item, attempt: 1})
-}
-
-func (p *MemoryPipeline[T]) enqueue(ctx context.Context, msg memoryMessage[T]) error {
+	msg := memoryMessage[T]{id: id, item: item, attempt: 1}
 	select {
 	case <-p.done:
 		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
 	default:
 	}
-
+	if !wait {
+		select {
+		case p.channel <- msg:
+			return nil
+		default:
+			return ErrFull
+		}
+	}
 	select {
 	case p.channel <- msg:
 		return nil

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
 const (
@@ -148,28 +149,6 @@ func (s *PostgresStore) MarkQueueHandoffPublishedByDedupeKey(ctx context.Context
 	return nil
 }
 
-func (s *PostgresStore) ClaimPushJobHandoff(ctx context.Context, tenantID uuid.UUID, jobID, leaseOwner string, leaseTTL time.Duration) (uuid.UUID, error) {
-	if tenantID == uuid.Nil || jobID == "" || strings.TrimSpace(leaseOwner) == "" || leaseTTL <= 0 {
-		return uuid.Nil, ErrInvalidTenantResource
-	}
-	var id uuid.UUID
-	err := s.db.QueryRowContext(ctx, `
-		UPDATE queue_handoffs
-		SET lease_owner = $3, lease_expires_at = clock_timestamp() + make_interval(secs => $4),
-			updated_at = clock_timestamp()
-		WHERE tenant_id = $1 AND lane = 'push' AND stage = 'job' AND dedupe_key = $2
-			AND status = 'PENDING' AND next_attempt_at <= statement_timestamp()
-			AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
-		RETURNING id`, tenantID, jobID, leaseOwner, leaseTTL.Seconds()).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, nil
-	}
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("claim push job handoff: %w", err)
-	}
-	return id, nil
-}
-
 func (s *PostgresStore) AcknowledgeTenantPushJobPublication(ctx context.Context, tenantID uuid.UUID, jobID string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE queue_handoffs
@@ -261,9 +240,10 @@ func (s *PostgresStore) RecordQueueHandoffFailure(ctx context.Context, id uuid.U
 
 func settlePushJobHandoffFailure(ctx context.Context, tx *sql.Tx, id, tenantID uuid.UUID, jobID string) (bool, error) {
 	var status string
+	var scanned bool
 	err := tx.QueryRowContext(ctx, `
-		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2
-		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&status)
+		SELECT status, scan_complete FROM publish_jobs WHERE tenant_id = $1 AND id = $2
+		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&status, &scanned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -272,11 +252,11 @@ func settlePushJobHandoffFailure(ctx context.Context, tx *sql.Tx, id, tenantID u
 	}
 	switch status {
 	case "QUEUED", "IN_PROGRESS":
-		skipped, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, false)
+		skipped, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, false, model.TenantPushReasonEnqueueFailed)
 		if err != nil {
 			return false, err
 		}
-		if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil || skipped > 0 {
+		if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil || skipped > 0 || !scanned {
 			return false, err
 		}
 	case "DISPATCHED", "COMPLETED":
@@ -378,18 +358,5 @@ func (s *PostgresStore) GetTenantPublishJobByID(ctx context.Context, tenantID uu
 	if tenantID == uuid.Nil || jobID == "" {
 		return nil, ErrInvalidTenantResource
 	}
-	job, err := scanPublishJob(s.db.QueryRowContext(ctx, `
-		SELECT id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload, status,
-			total_count, success_count, failure_count, created_at, completed_at, scheduled_at,
-			tenant_id, skipped_count, unknown_count
-		FROM publish_jobs
-		WHERE tenant_id = $1 AND id = $2`,
-		tenantID, jobID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, Errors.NotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get tenant publish job: %w", err)
-	}
-	return job, nil
+	return s.GetTenantJob(ctx, tenantID, jobID)
 }

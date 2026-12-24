@@ -20,10 +20,12 @@ import (
 )
 
 type Server struct {
+	OnPushScheduled func()
+
 	store       tenantStore
 	channels    *service.TenantLAChannels
 	providers   *storage.TenantProviderStore
-	jobPipeline pipeline.Pipeline[model.JobItem]
+	jobPipeline scheduler.PushJobPipeline
 	adminOrigin string
 	adminHost   string
 
@@ -33,15 +35,13 @@ type Server struct {
 }
 
 const (
-	immediateEnqueueTimeout = 2 * time.Second
-
 	httpReadHeaderTimeout = 10 * time.Second
 	httpReadTimeout       = 30 * time.Second
 	httpWriteTimeout      = 60 * time.Second
 	httpIdleTimeout       = 120 * time.Second
 )
 
-func New(store tenantStore, jobs pipeline.Pipeline[model.JobItem], channels *service.TenantLAChannels, providers *storage.TenantProviderStore) *Server {
+func New(store tenantStore, jobs scheduler.PushJobPipeline, channels *service.TenantLAChannels, providers *storage.TenantProviderStore) *Server {
 	return &Server{store: store, jobPipeline: jobs, channels: channels, providers: providers}
 }
 
@@ -163,7 +163,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) enqueueImmediateJob(r *http.Request, jobItem model.JobItem) {
-	if err := scheduler.PublishPushJob(context.WithoutCancel(r.Context()), s.store, s.jobPipeline, jobItem, immediateEnqueueTimeout); err != nil {
+	err := s.jobPipeline.TrySubmitWithID(context.WithoutCancel(r.Context()), jobItem.ID, jobItem)
+	if err != nil && !errors.Is(err, pipeline.ErrFull) {
 		jobID, valid := parseNonzeroUUID(jobItem.ID)
 		if !valid || jobID.String() != jobItem.ID {
 			jobID = uuid.Nil
@@ -211,8 +212,8 @@ func (s *Server) handleSendToUser(w http.ResponseWriter, r *http.Request, tenant
 		http.Error(w, "User not found", http.StatusNotFound)
 		return
 	}
-	s.handleSendNotification(w, r, tenantID, "User not found", func(payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
-		return s.store.CreateTenantUserJob(r.Context(), tenantID, userID, payload, scheduledAt)
+	s.handleSendNotification(w, r, tenantID, "User not found", func(payload *model.NotificationPayload, schedule storage.PushSchedule) (*storage.PublishJob, error) {
+		return s.store.CreateTenantUserJob(r.Context(), tenantID, userID, payload, schedule)
 	})
 }
 
@@ -222,14 +223,14 @@ func (s *Server) handlePublishToTopic(w http.ResponseWriter, r *http.Request, te
 		http.Error(w, "Topic not found", http.StatusNotFound)
 		return
 	}
-	s.handleSendNotification(w, r, tenantID, "Topic not found", func(payload *model.NotificationPayload, scheduledAt *time.Time) (*storage.PublishJob, error) {
-		return s.store.CreateTenantTopicJob(r.Context(), tenantID, topicID, payload, scheduledAt)
+	s.handleSendNotification(w, r, tenantID, "Topic not found", func(payload *model.NotificationPayload, schedule storage.PushSchedule) (*storage.PublishJob, error) {
+		return s.store.CreateTenantTopicJob(r.Context(), tenantID, topicID, payload, schedule)
 	})
 }
 
-func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID, notFound string, createJob func(*model.NotificationPayload, *time.Time) (*storage.PublishJob, error)) {
+func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID, notFound string, createJob func(*model.NotificationPayload, storage.PushSchedule) (*storage.PublishJob, error)) {
 	var payload model.NotificationPayload
-	var scheduleJSON json.RawMessage
+	var scheduleJSON, expiryJSON json.RawMessage
 	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
 		"title":        &payload.Title,
 		"body":         &payload.Body,
@@ -244,7 +245,8 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		"thread_id":    &payload.ThreadID,
 		"category":     &payload.Category,
 		"scheduled_at": &scheduleJSON,
-	}, "badge", "scheduled_at") {
+		"expires_at":   &expiryJSON,
+	}, "badge", "scheduled_at", "expires_at") {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
@@ -254,19 +256,16 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	var schedule string
-	if scheduleJSON != nil {
-		if err := json.Unmarshal(scheduleJSON, &schedule); err != nil || schedule == "" {
-			http.Error(w, "invalid scheduled_at format, must be RFC3339", http.StatusBadRequest)
-			return
-		}
+	if _, reserved := payload.Data["notification_id"]; reserved {
+		http.Error(w, "data.notification_id is reserved", http.StatusBadRequest)
+		return
 	}
-	scheduledAt, err := service.ParseScheduledAt(schedule)
+	schedule, err := service.ParsePushSchedule(scheduleJSON, expiryJSON)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	job, err := createJob(&payload, scheduledAt)
+	job, err := createJob(&payload, schedule)
 	if err != nil {
 		if errors.Is(err, storage.Errors.NotFound) {
 			http.Error(w, notFound, http.StatusNotFound)
@@ -276,20 +275,22 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	jobItem := model.JobItem{
-		ID:       job.ID,
-		JobType:  model.JobTypePush,
-		Payload:  &payload,
-		TenantID: tenantID,
-		UserID:   job.UserID,
-		TopicID:  job.TopicID,
-	}
-
+	status := "scheduled"
 	if job.ScheduledAt == nil {
-		s.enqueueImmediateJob(r, jobItem)
+		status = "queued"
+		s.enqueueImmediateJob(r, model.JobItem{
+			ID:       job.ID,
+			JobType:  model.JobTypePush,
+			Payload:  &payload,
+			TenantID: tenantID,
+			UserID:   job.UserID,
+			TopicID:  job.TopicID,
+		})
+	} else if s.OnPushScheduled != nil {
+		s.OnPushScheduled()
 	}
 
-	s.respond(w, r, map[string]string{"status": "queued", "job_id": job.ID}, http.StatusAccepted)
+	s.respond(w, r, map[string]string{"status": status, "job_id": job.ID, "notification_id": job.ID}, http.StatusAccepted)
 }
 
 func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {

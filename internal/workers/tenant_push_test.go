@@ -278,7 +278,7 @@ func TestFanoutTenantPushRetriesCurrentPageAndFinalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(emitted, []string{"a", "b", "c"}) ||
+	if !slices.Equal(emitted, []string{"a", "b", "c", "d"}) ||
 		!slices.Equal(store.cursors, []string{"", "", "b", "b"}) || store.finalizeCalls != 2 {
 		t.Fatalf("emitted %v with cursors %v and %d finalize attempts", emitted, store.cursors, store.finalizeCalls)
 	}
@@ -287,6 +287,7 @@ func TestFanoutTenantPushRetriesCurrentPageAndFinalization(t *testing.T) {
 type fakeTenantPushFanoutStore struct {
 	publicationError error
 	cursors          []string
+	scanCalls        int
 	finalizeCalls    int
 }
 
@@ -306,6 +307,14 @@ func (s *fakeTenantPushFanoutStore) GetTenantPushRecipientBatch(_ context.Contex
 	default:
 		return []string{"c"}, nil
 	}
+}
+
+func (s *fakeTenantPushFanoutStore) ScanTenantPushPage(context.Context, uuid.UUID, string, int) ([]string, bool, error) {
+	s.scanCalls++
+	if s.scanCalls == 1 {
+		return nil, false, nil
+	}
+	return []string{"d"}, true, nil
 }
 
 func (s *fakeTenantPushFanoutStore) FinalizeTenantJobDispatch(context.Context, uuid.UUID, string) error {

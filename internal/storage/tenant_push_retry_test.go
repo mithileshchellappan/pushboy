@@ -59,6 +59,9 @@ func TestPostgresTenantPushRetryAllowsSlowFanoutPage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if _, err := db.ExecContext(ctx, `
+		CREATE VIEW publish_jobs AS
+		SELECT 'job'::text AS id, 'QUEUED'::text AS status, NULL::timestamptz AS expires_at,
+			'00000000-0000-0000-0000-000000000000'::uuid AS tenant_id;
 		CREATE VIEW delivery_receipts AS
 		SELECT 'receipt'::text AS id, 'job'::text AS job_id, 'PENDING'::text AS status,
 			'00000000-0000-0000-0000-000000000000'::uuid AS tenant_id
@@ -96,7 +99,7 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduledAt := time.Now().Add(-time.Minute)
-	job, err := store.CreateTenantUserJob(ctx, tenant, device.UID, &model.NotificationPayload{Title: "Scheduled"}, &scheduledAt)
+	job, err := store.CreateTenantUserJob(ctx, tenant, device.UID, &model.NotificationPayload{Title: "Scheduled"}, PushSchedule{ScheduledAt: &scheduledAt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +107,7 @@ func TestPostgresTenantPushFanoutFailureRetriesTerminalWrite(t *testing.T) {
 	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID {
 		t.Fatalf("scheduled promotion = %v, %v", jobs, err)
 	}
+	scanTenantPushJob(t, store, tenant, job.ID, 1)
 
 	stopped, stop := context.WithCancel(ctx)
 	stop()
@@ -190,10 +194,11 @@ func TestPostgresTenantPushFanoutFailureSettlesDispatchedPendingReceipts(t *test
 	}
 
 	for _, allClaimed := range []bool{false, true} {
-		job, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Recovery"}, nil)
+		job, err := store.CreateTenantUserJob(ctx, tenant, firstDevice.UID, &model.NotificationPayload{Title: "Recovery"}, PushSchedule{})
 		if err != nil {
 			t.Fatal(err)
 		}
+		scanTenantPushJob(t, store, tenant, job.ID, 2)
 		ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 3)
 		if err != nil || len(ids) != 2 {
 			t.Fatalf("pending receipts = %v, %v", ids, err)
@@ -215,11 +220,7 @@ func TestPostgresTenantPushFanoutFailureSettlesDispatchedPendingReceipts(t *test
 			t.Fatal(err)
 		}
 
-		handoff, err := store.ClaimPushJobHandoff(ctx, tenant, job.ID, "fast", time.Minute)
-		if err != nil || handoff == uuid.Nil {
-			t.Fatalf("claim = (%v, %v)", handoff, err)
-		}
-		if err := store.MarkQueueHandoffPublished(ctx, handoff, "fast"); err != nil {
+		if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, job.ID); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.RecordTenantPushFanoutFailure(ctx, otherTenant, job.ID); err != nil {

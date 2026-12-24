@@ -162,6 +162,52 @@ func TestHandoffRelayRecordsFailureWhenPublishFails(t *testing.T) {
 	}
 }
 
+func TestPushOfferWhileRelayIsSubmitting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New(), JobType: model.JobTypePush}
+	handoff := storage.QueueHandoff{ID: uuid.New(), TenantID: job.TenantID, DedupeKey: job.ID}
+	store := &fakeHandoffStore{
+		jobs: map[string]*storage.PublishJob{job.ID: {ID: job.ID, TenantID: job.TenantID, Status: model.NotificationJobStatusQueued}},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	pipe := &fakeJobPipeline{onSubmit: func() {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}}
+	queue := New(&fakeSchedulerStore{}, pipe, 10).JobPipeline()
+	relay := NewHandoffRelay(store, queue, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		relay.relayPushJob(ctx, handoff, "owner")
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("relay did not begin submission")
+	}
+	if err := queue.TrySubmitWithID(ctx, job.ID, job); !errors.Is(err, pipeline.ErrFull) {
+		t.Fatalf("simultaneous offer = %v, want ErrFull", err)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("relay did not finish")
+	}
+	if err := queue.TrySubmitWithID(ctx, job.ID, job); err != nil {
+		t.Fatal(err)
+	}
+	if len(pipe.submitted) != 1 || len(store.publishedIDs) != 1 || len(store.failedIDs) != 0 {
+		t.Fatalf("submitted=%d published=%v failed=%v", len(pipe.submitted), store.publishedIDs, store.failedIDs)
+	}
+}
+
 func TestHandoffRelayDefersPushWithoutFullAttemptAndUpdateBudget(t *testing.T) {
 	id := uuid.New()
 	store := &fakeHandoffStore{

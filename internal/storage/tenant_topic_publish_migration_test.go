@@ -88,9 +88,34 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
-	job, err := store.CreateTenantTopicJob(ctx, tenant, "shared-topic", &model.NotificationPayload{Title: "Migration"}, nil)
+	device := enrollPushRegistrationTestDevice(t, store, tenant)
+	exec(`UPDATE devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`, tenant, device.ID, normal)
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "migration-project")
+	if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
+		OperationID: uuid.New(), ProviderConfigID: route, Token: "migration-endpoint",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateTenantTopicJob(ctx, tenant, "shared-topic", &model.NotificationPayload{Title: "Migration"}, PushSchedule{})
 	if err != nil || job.TopicID != "shared-topic" {
 		t.Fatalf("publish after migration = %+v, %v", job, err)
+	}
+	scanTenantPushJob(t, store, tenant, job.ID, 1)
+	receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 2)
+	if err != nil || len(receipts) != 1 || receipts[0].DeviceID != device.ID {
+		t.Fatalf("migrated subscription receipts = %+v, %v", receipts, err)
+	}
+	claim := uuid.New()
+	if attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipts[0].ID, claim); err != nil || attempt.Token != "migration-endpoint" {
+		t.Fatalf("migrated subscriber claim = %+v, %v", attempt, err)
+	}
+	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
+		TenantID: tenant, JobID: job.ID, ID: receipts[0].ID, ClaimID: claim, Status: model.DeliveryStatusSuccess,
+	}}); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.Migrate(33); err != nil {
 		t.Fatal(err)
@@ -100,5 +125,5 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 	if err := m.Steps(-1); !errors.As(err, &migrationErr) || !errors.As(migrationErr.OrigErr, &pgErr) || pgErr.Code != "55000" {
 		t.Fatalf("migration rollback with a topic job = %v", err)
 	}
-	verify(`SELECT EXISTS (SELECT 1 FROM publish_jobs WHERE id = $1 AND tenant_topic_id = 'shared-topic')`, job.ID)
+	verify(`SELECT EXISTS (SELECT 1 FROM publish_jobs WHERE id = $1 AND tenant_topic_id = 'shared-topic' AND status = 'COMPLETED' AND success_count = 1)`, job.ID)
 }

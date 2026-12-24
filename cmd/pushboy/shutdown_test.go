@@ -5,11 +5,9 @@ import (
 	"errors"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 	"github.com/mithileshchellappan/pushboy/internal/scheduler"
@@ -126,25 +124,13 @@ func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
 	defer workerCancel()
 
 	fullPipe := pipeline.NewMemoryPipeline[model.JobItem](0)
-	tid := uuid.New()
-	inSubmit := make(chan struct{})
-	var failedCount atomic.Int32
-	store := &blockedShutdownSchedulerStore{
-		jobs: []storage.PublishJob{{ID: "blocked-job", TenantID: tid}},
-		onFetch: func() {
-			select {
-			case <-inSubmit:
-			default:
-				close(inSubmit)
-			}
-		},
-		onFail: func() { failedCount.Add(1) },
-	}
+	inFetch := make(chan struct{})
+	store := &blockedShutdownSchedulerStore{inFetch: inFetch}
 	sched := scheduler.New(store, fullPipe, 1)
 	sched.Start(workerCtx)
 
 	select {
-	case <-inSubmit:
+	case <-inFetch:
 	case <-time.After(3 * time.Second):
 		t.Fatal("scheduler tick did not begin in time")
 	}
@@ -159,25 +145,25 @@ func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
 		nil,
 	)
 	if graceful {
-		t.Fatal("shutdownWorkers returned graceful=true despite blocked scheduler submission")
+		t.Fatal("shutdownWorkers returned graceful=true despite blocked scheduler database call")
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("shutdownWorkers took %v, expected bounded timeout + prompt cancel", elapsed)
 	}
-	if failedCount.Load() != 0 {
-		t.Fatalf("RecordQueueHandoffFailure calls = %d, want 0 so startup recovery can redeliver queued jobs", failedCount.Load())
-	}
 }
 
 type blockedShutdownSchedulerStore struct {
-	jobs    []storage.PublishJob
-	onFetch func()
-	onFail  func()
+	inFetch chan struct{}
 }
 
-func (b *blockedShutdownSchedulerStore) GetScheduledJobs(_ context.Context) ([]storage.PublishJob, error) {
-	b.onFetch()
-	return b.jobs, nil
+func (b *blockedShutdownSchedulerStore) NextScheduledPush(context.Context) (time.Duration, bool, error) {
+	return 0, true, nil
+}
+
+func (b *blockedShutdownSchedulerStore) GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error) {
+	close(b.inFetch)
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 func (b *blockedShutdownSchedulerStore) GetRecoverableTenantPushJobs(_ context.Context, _ time.Duration, _ int, _ ...string) ([]storage.PublishJob, error) {
@@ -190,17 +176,4 @@ func (b *blockedShutdownSchedulerStore) ReconcileTenantPushJobs(_ context.Contex
 
 func (b *blockedShutdownSchedulerStore) RepairDeadLetteredPushHandoffs(_ context.Context, _ int) (bool, error) {
 	return true, nil
-}
-
-func (b *blockedShutdownSchedulerStore) ClaimPushJobHandoff(context.Context, uuid.UUID, string, string, time.Duration) (uuid.UUID, error) {
-	return uuid.New(), nil
-}
-
-func (b *blockedShutdownSchedulerStore) MarkQueueHandoffPublished(context.Context, uuid.UUID, string) error {
-	return nil
-}
-
-func (b *blockedShutdownSchedulerStore) RecordQueueHandoffFailure(context.Context, uuid.UUID, string, time.Duration, string) (string, error) {
-	b.onFail()
-	return storage.QueueHandoffPending, nil
 }

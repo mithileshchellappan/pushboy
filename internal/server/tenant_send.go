@@ -11,7 +11,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
-	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
@@ -46,11 +45,10 @@ type tenantStore interface {
 	GetTenantUserProperties(context.Context, uuid.UUID, uuid.UUID) (storage.TenantUserProperties, error)
 	UpdateTenantUserProperties(context.Context, uuid.UUID, uuid.UUID, storage.TenantUserProperties) error
 	DeleteTenantUser(context.Context, uuid.UUID, uuid.UUID) error
-	CreateTenantUserJob(context.Context, uuid.UUID, uuid.UUID, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error)
-	CreateTenantTopicJob(context.Context, uuid.UUID, string, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error)
+	CreateTenantUserJob(context.Context, uuid.UUID, uuid.UUID, *model.NotificationPayload, storage.PushSchedule) (*storage.PublishJob, error)
+	CreateTenantTopicJob(context.Context, uuid.UUID, string, *model.NotificationPayload, storage.PushSchedule) (*storage.PublishJob, error)
 	GetTenantJob(context.Context, uuid.UUID, string) (*storage.PublishJob, error)
 	ListTenantJobReceipts(context.Context, uuid.UUID, string, string, int) ([]storage.TenantJobReceipt, error)
-	scheduler.PushJobHandoffStore
 }
 
 func (s *Server) tenantRoute(scope string, handler func(http.ResponseWriter, *http.Request, uuid.UUID), additionalScopes ...string) http.HandlerFunc {

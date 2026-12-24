@@ -19,6 +19,7 @@ var ErrTenantPushPublicationAcknowledgement = errors.New("tenant push publicatio
 type tenantPushFanoutStore interface {
 	AcknowledgeTenantPushJobPublication(ctx context.Context, tenantID uuid.UUID, jobID string) error
 	GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error)
+	ScanTenantPushPage(ctx context.Context, tenantID uuid.UUID, jobID string, limit int) ([]string, bool, error)
 	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
 }
 
@@ -32,11 +33,25 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 		return fmt.Errorf("%w: %w", ErrTenantPushPublicationAcknowledgement, err)
 	}
 	cursor := ""
-	for {
+	replay, done := true, false
+	for !done {
 		var ids []string
 		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
 			var err error
-			ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+			if replay {
+				ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+				if err == nil {
+					replay = len(ids) == batchSize
+					if replay {
+						cursor = ids[len(ids)-1]
+					}
+				}
+			} else {
+				ids, done, err = store.ScanTenantPushPage(ctx, job.TenantID, job.ID, batchSize)
+				if err != nil {
+					cursor, replay, done = "", true, false
+				}
+			}
 			return err
 		})
 		if err != nil {
@@ -47,10 +62,6 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 				return err
 			}
 		}
-		if len(ids) < batchSize {
-			break
-		}
-		cursor = ids[len(ids)-1]
 	}
 	return storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
 		return store.FinalizeTenantJobDispatch(ctx, job.TenantID, job.ID)

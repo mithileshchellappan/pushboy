@@ -27,33 +27,6 @@ const (
 	handoffUpdateTimeout        = 5 * time.Second
 )
 
-type PushJobHandoffStore interface {
-	ClaimPushJobHandoff(ctx context.Context, tenantID uuid.UUID, jobID, leaseOwner string, leaseTTL time.Duration) (uuid.UUID, error)
-	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
-	RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error)
-}
-
-func PublishPushJob(ctx context.Context, store PushJobHandoffStore, queue pipeline.Pipeline[model.JobItem], job model.JobItem, timeout time.Duration) error {
-	submitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	owner := "fast-" + uuid.NewString()
-	id, err := store.ClaimPushJobHandoff(submitCtx, job.TenantID, job.ID, owner, defaultHandoffLeaseTTL)
-	if err != nil || id == uuid.Nil {
-		return err
-	}
-	err = queue.SubmitWithID(submitCtx, job.ID, job)
-	updateCtx, cancelUpdate := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancelUpdate()
-	if err == nil {
-		return store.MarkQueueHandoffPublished(updateCtx, id, owner)
-	}
-	if !errors.Is(err, pipeline.ErrClosed) && ctx.Err() == nil {
-		_, recordErr := store.RecordQueueHandoffFailure(updateCtx, id, owner, handoffRetryBackoff(0), err.Error())
-		return errors.Join(err, recordErr)
-	}
-	return err
-}
-
 type handoffRelayStore interface {
 	ClaimPendingQueueHandoffs(ctx context.Context, lane, stage, leaseOwner string, leaseTTL time.Duration, limit int) ([]storage.QueueHandoff, error)
 	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
@@ -261,7 +234,7 @@ func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHa
 	}
 	err = r.jobPipeline.SubmitWithID(workCtx, job.ID, jobItem)
 	if err != nil {
-		if errors.Is(err, pipeline.ErrClosed) || ctx.Err() != nil {
+		if errors.Is(err, pipeline.ErrClosed) || errors.Is(err, pipeline.ErrFull) || workCtx.Err() != nil {
 			return
 		}
 		r.recordFailure(ctx, handoff, owner, err)

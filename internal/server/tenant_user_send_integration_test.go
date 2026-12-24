@@ -503,10 +503,12 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		request(http.MethodGet, jobPath(jobID), bearer, "", http.StatusOK, &result)
 		return result
 	}
-	submit := func(f tenantFixture, body string, recipients int) model.JobItem {
+	submit := func(f tenantFixture, body string) model.JobItem {
 		t.Helper()
 		var queue struct {
-			ID string `json:"job_id"`
+			ID             string `json:"job_id"`
+			NotificationID string `json:"notification_id"`
+			Status         string `json:"status"`
 		}
 		request(http.MethodPost, userSendPath(f.uid.String()), f.bearer, body, http.StatusAccepted, &queue)
 		d, err := jobs.Receive(ctx)
@@ -514,12 +516,12 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		job := d.Get()
-		if _, err := uuid.Parse(queue.ID); err != nil || job.ID != queue.ID || job.TenantID != f.id || job.UserID != f.uid.String() {
+		if _, err := uuid.Parse(queue.ID); err != nil || job.ID != queue.ID || queue.NotificationID != job.ID || queue.Status != "queued" || job.TenantID != f.id || job.UserID != f.uid.String() {
 			t.Fatal("HTTP response and queued tenant job disagree")
 		}
 		status := diagnoseJob(job.ID, f.bearer)
-		if status.Status != model.NotificationJobStatusQueued || status.TotalCount != recipients {
-			t.Fatalf("queued tenant job has status %s and %d recipients, want QUEUED and %d", status.Status, status.TotalCount, recipients)
+		if status.NotificationID != job.ID || status.Status != model.NotificationJobStatusQueued || status.TotalCount != 0 || status.SkippedCount != 0 {
+			t.Fatalf("unexpected tenant job before dispatch: %+v", status)
 		}
 		return job
 	}
@@ -567,8 +569,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPost, userSendPath(uuid.NewString()), a.bearer, validBody, http.StatusNotFound, nil)
 	request(http.MethodPost, userSendPath("invalid-uid"), a.bearer, validBody, http.StatusNotFound, nil)
 
-	aJob := submit(a, validBody, 2)
-	bJob := submit(b, `{"silent":true,"data":{"event":"refresh"}}`, 1)
+	aJob := submit(a, validBody)
+	bJob := submit(b, `{"silent":true,"data":{"event":"refresh"}}`)
 
 	firstProperties := aUserPath + "/properties"
 	secondProperties := usersPath + "/" + secondAccount.uid.String() + "/properties"
@@ -592,6 +594,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPatch, firstProperties, writeKey, firstUpdate, http.StatusNoContent, nil)
 	request(http.MethodPatch, secondProperties, writeKey, secondUpdate, http.StatusNoContent, nil)
 
+	aTasks := fanout(aJob, 2)
 	var loggedOut, moved, refreshed, returned storage.TenantInstallation
 	logoutPhone := ownershipBody(aPhone.OwnershipVersion, uuid.Nil)
 	request(http.MethodPost, phonePath+"/logout", devicesKey, logoutPhone, http.StatusOK, &loggedOut)
@@ -620,7 +623,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if retried[0].Target.ReceiptID != pendingID {
 		t.Fatalf("retry selected receipt %q, want %q", retried[0].Target.ReceiptID, pendingID)
 	}
-	dispatchTasks(append(fanout(aJob, 2), retried...))
+	dispatchTasks(append(aTasks, retried...))
 	confirmedPhone := replaceRegistration(a, phoneID, aPhoneToken, aPhoneReg)
 	if confirmedPhone.ID != aPhoneReg.ID {
 		t.Fatalf("refresh changed the registration ID: before=%s after=%s", aPhoneReg.ID, confirmedPhone.ID)
@@ -631,11 +634,11 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	assertProperties(firstProperties, `{"subscriptionLevel":"premium"}`, `{"theme":"light"}`)
 	assertProperties(secondProperties, `{"subscriptionLevel":"trial"}`, `{"theme":"dark"}`)
-	movedJob := submit(secondAccount, fmt.Sprintf(`{"title":%q}`, movedTitle), 1)
+	movedJob := submit(secondAccount, fmt.Sprintf(`{"title":%q}`, movedTitle))
 	dispatchTasks(fanout(movedJob, 1))
-	lostJob := submit(b, fmt.Sprintf(`{"title":%q}`, lostTitle), 1)
+	lostJob := submit(b, fmt.Sprintf(`{"title":%q}`, lostTitle))
 	dispatchTasks(fanout(lostJob, 1))
-	retryJob := submit(a, fmt.Sprintf(`{"title":%q}`, retryTitle), 1)
+	retryJob := submit(a, fmt.Sprintf(`{"title":%q}`, retryTitle))
 	dispatchTasks(fanout(retryJob, 1))
 
 	request(http.MethodPost, phonePath+"/identify", a.bearer, ownershipBody(moved.OwnershipVersion, a.uid), http.StatusOK, &returned)
@@ -672,7 +675,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	} {
 		status := diagnoseJob(check.job.ID, check.bearer)
 		if status.Status != model.NotificationJobStatusCompleted || status.CompletedAt == "" ||
-			status.SuccessCount != check.success || status.SkippedCount != check.skipped || status.UnknownCount != check.unknown || status.FailureCount != 0 {
+			status.TotalCount != check.success+check.skipped+check.unknown || status.SuccessCount != check.success || status.SkippedCount != check.skipped || status.UnknownCount != check.unknown || status.FailureCount != 0 {
 			t.Errorf("job %s has unexpected status or delivery counters: %+v", check.job.ID, status)
 		}
 	}
@@ -733,7 +736,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	assertGone := func(ts int64, preserve bool) {
 		t.Helper()
 		invalidSince.Store(ts)
-		job := submit(b, `{"title":"expired"}`, 1)
+		job := submit(b, `{"title":"expired"}`)
 		dispatchTasks(fanout(job, 1))
 		current := getRegistration(b, phoneID)
 		if current.Valid != preserve || diagnoseJob(job.ID, b.bearer).FailureCount != 1 {
@@ -755,7 +758,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodGet, aReceipts, "", "", http.StatusUnauthorized, nil)
 	request(http.MethodGet, aReceipts+"?cursor=not-a-uuid", a.bearer, "", http.StatusBadRequest, nil)
 
-	rejectedJob := submit(a, fmt.Sprintf(`{"title":%q}`, providerRejectedTitle), 1)
+	rejectedJob := submit(a, fmt.Sprintf(`{"title":%q}`, providerRejectedTitle))
 	dispatchTasks(fanout(rejectedJob, 1))
 	request(http.MethodGet, aProviderPath, readKey, "", http.StatusOK, &route)
 	if route.Ready || route.ReadinessReason != "provider_authorization_failed" ||
@@ -776,10 +779,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	assertMixedReadiness := func(reason string) {
 		t.Helper()
 		before := healthyCalls.Load()
-		job := submit(a, fmt.Sprintf(`{"title":%q}`, mixedReadinessTitle), 2)
-		if status := diagnoseJob(job.ID, a.bearer); status.SkippedCount != 1 {
-			t.Fatalf("expected one %s recipient skipped at acceptance: %+v", reason, status)
-		}
+		job := submit(a, fmt.Sprintf(`{"title":%q}`, mixedReadinessTitle))
 		dispatchTasks(fanout(job, 1))
 		status := diagnoseJob(job.ID, a.bearer)
 		if status.Status != model.NotificationJobStatusCompleted || status.TotalCount != 2 ||
@@ -831,7 +831,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	assertMixedReadiness("provider_disabled")
 
 	request(http.MethodPost, phonePath+"/identify", a.bearer, ownershipBody(returned.OwnershipVersion, secondAccount.uid), http.StatusOK, &moved)
-	pending := submit(a, `{"title":"erase this payload","data":{"account":"shared-customer"}}`, 1)
+	pending := submit(a, `{"title":"erase this payload","data":{"account":"shared-customer"}}`)
+	fanout(pending, 1)
 	otherRegistration := getRegistration(b, phoneID)
 
 	for range 2 {

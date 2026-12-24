@@ -35,116 +35,66 @@ type TenantPushAttempt struct {
 	RegistrationVersion int64
 }
 
-func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userUID uuid.UUID, payload *model.NotificationPayload, scheduledAt *time.Time) (*PublishJob, error) {
-	return s.createTenantPushJob(ctx, tenantID, uuid.NullUUID{UUID: userUID, Valid: true}, "", payload, scheduledAt)
+func (s *PostgresStore) CreateTenantUserJob(ctx context.Context, tenantID, userUID uuid.UUID, payload *model.NotificationPayload, schedule PushSchedule) (*PublishJob, error) {
+	return s.createTenantPushJob(ctx, tenantID, uuid.NullUUID{UUID: userUID, Valid: true}, "", payload, schedule)
 }
 
-func (s *PostgresStore) CreateTenantTopicJob(ctx context.Context, tenantID uuid.UUID, topicID string, payload *model.NotificationPayload, scheduledAt *time.Time) (*PublishJob, error) {
+func (s *PostgresStore) CreateTenantTopicJob(ctx context.Context, tenantID uuid.UUID, topicID string, payload *model.NotificationPayload, schedule PushSchedule) (*PublishJob, error) {
 	if !validTenantResourceText(topicID, 128) || topicID == "." || topicID == ".." {
 		return nil, Errors.NotFound
 	}
-	return s.createTenantPushJob(ctx, tenantID, uuid.NullUUID{}, topicID, payload, scheduledAt)
+	return s.createTenantPushJob(ctx, tenantID, uuid.NullUUID{}, topicID, payload, schedule)
 }
 
-func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.UUID, userUID uuid.NullUUID, topicID string, payload *model.NotificationPayload, scheduledAt *time.Time) (*PublishJob, error) {
+func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.UUID, userUID uuid.NullUUID, topicID string, payload *model.NotificationPayload, schedule PushSchedule) (*PublishJob, error) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("serialize tenant push payload: %w", err)
 	}
 	jobID := uuid.NewString()
 	status := model.NotificationJobStatusQueued
-	if scheduledAt != nil {
+	if schedule.ScheduledAt != nil {
 		status = model.NotificationJobStatusScheduled
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
+	job := &PublishJob{
+		ID: jobID, TenantID: tenantID, TopicID: topicID, Payload: payload,
+		Status: status, ScheduledAt: schedule.ScheduledAt, ExpiresAt: schedule.ExpiresAt,
 	}
-	defer tx.Rollback()
-
-	result, err := tx.ExecContext(ctx, `
+	if userUID.Valid {
+		job.UserID = userUID.UUID.String()
+	}
+	err = s.db.QueryRowContext(ctx, `
 		WITH target_user AS (
 			SELECT uid FROM users WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL
-			FOR KEY SHARE
+			FOR SHARE
 		), target_topic AS (
-			SELECT id FROM topics WHERE $2 IS NULL AND tenant_id = $1 AND id = $3
+			SELECT id, push_generation FROM topics WHERE $2 IS NULL AND tenant_id = $1 AND id = $3
 			FOR KEY SHARE
 		), target AS (
-			SELECT uid, NULL::text AS topic_id FROM target_user
+			SELECT uid, NULL::text AS topic_id, NULL::uuid AS generation FROM target_user
 			UNION ALL
-			SELECT NULL::uuid, id FROM target_topic
+			SELECT NULL::uuid, id, push_generation FROM target_topic
+		), accepted AS (
+			INSERT INTO publish_jobs (id, tenant_id, user_uid, tenant_topic_id, topic_generation, payload, status,
+				total_count, success_count, failure_count, created_at, scheduled_at, expires_at, scan_complete)
+			SELECT $4, a.id, target.uid, target.topic_id, target.generation, $5, $6, 0, 0, 0, clock_timestamp(), $7, $8, false
+			FROM target JOIN tenants a ON a.id = $1 AND a.disabled_at IS NULL
+			RETURNING id, tenant_id, status, created_at
+		), handoff AS (
+			INSERT INTO queue_handoffs (id, tenant_id, lane, stage, dedupe_key, payload, status, attempt_count, max_attempts, next_attempt_at)
+			SELECT gen_random_uuid(), tenant_id, 'push', 'job', id,
+				jsonb_build_object('jobId', id, 'tenantId', tenant_id::text), 'PENDING', 0, $9, clock_timestamp()
+			FROM accepted WHERE status = 'QUEUED'
 		)
-		INSERT INTO publish_jobs (id, tenant_id, user_uid, tenant_topic_id, payload, status, total_count,
-			success_count, failure_count, created_at, scheduled_at)
-		SELECT $4, a.id, target.uid, target.topic_id, $5, $6, 0, 0, 0, clock_timestamp(), $7
-		FROM target JOIN tenants a ON a.id = $1 AND a.disabled_at IS NULL`,
-		tenantID, userUID, topicID, jobID, payloadJSON, status, optionalTime(scheduledAt))
+		SELECT created_at FROM accepted`, tenantID, userUID, topicID, jobID, payloadJSON, status,
+		optionalTime(schedule.ScheduledAt), optionalTime(schedule.ExpiresAt), DefaultQueueHandoffMaxAttempts).Scan(&job.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, Errors.NotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create tenant push job: %w", err)
 	}
-	inserted, err := result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if inserted == 0 {
-		return nil, Errors.NotFound
-	}
-
-	job, err := scanPublishJob(tx.QueryRowContext(ctx, `
-		WITH target_users AS (
-			SELECT $2::uuid AS uid, NULL::uuid AS normal_membership_id WHERE $2 IS NOT NULL
-			UNION ALL
-			SELECT m.user_uid, m.normal_membership_id
-			FROM user_topic_subscriptions m
-			JOIN users u ON u.tenant_id = m.tenant_id AND u.uid = m.user_uid AND u.deleted_at IS NULL
-			WHERE $2 IS NULL AND m.tenant_id = $1 AND m.topic_id = $3 AND m.normal_subscribed_at IS NOT NULL
-		), recipients AS (
-			INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
-				ownership_version, registration_id, registration_version, provider_config_id, credential_version,
-				user_uid, normal_membership_id)
-			SELECT gen_random_uuid()::text, $4, t.id,
-				CASE WHEN route.skip_reason IS NULL THEN 'PENDING' ELSE 'SKIPPED' END,
-				route.skip_reason, CASE WHEN route.skip_reason IS NOT NULL THEN statement_timestamp() END,
-				d.tenant_id, d.id, d.ownership_version, t.registration_id, t.registration_version, p.id, p.credential_version,
-				CASE WHEN u.normal_membership_id IS NOT NULL THEN u.uid END, u.normal_membership_id
-			FROM target_users u
-			JOIN devices d ON d.tenant_id = $1 AND d.user_uid = u.uid
-				AND d.retired_at IS NULL
-			JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
-			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
-			CROSS JOIN LATERAL (
-				SELECT CASE WHEN NOT p.enabled THEN $5::text WHEN p.authorization_failed THEN $6::text END AS skip_reason
-			) route
-			WHERE t.superseded_at IS NULL AND NOT t.is_deleted
-			RETURNING status
-		), counts AS (
-			SELECT count(*) AS total, count(*) FILTER (WHERE status = 'SKIPPED') AS skipped FROM recipients
-		)
-		UPDATE publish_jobs
-		SET total_count = counts.total, skipped_count = counts.skipped
-		FROM counts
-		WHERE tenant_id = $1 AND id = $4
-		RETURNING id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), payload, status, total_count, success_count, failure_count,
-			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count`,
-		tenantID, userUID, topicID, jobID, model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed))
-	if err != nil {
-		return nil, fmt.Errorf("snapshot tenant push recipients: %w", err)
-	}
-	if job.Status == model.NotificationJobStatusQueued {
-		handoffPayload, err := json.Marshal(queueHandoffJobRef{
-			JobID:    job.ID,
-			TenantID: tenantID.String(),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("marshal tenant push handoff: %w", err)
-		}
-		if err := insertQueueHandoffTx(ctx, tx, tenantID, QueueLanePush, QueueStageJob, job.ID, handoffPayload, DefaultQueueHandoffMaxAttempts); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit tenant push job: %w", err)
-	}
+	job.CreatedAt = job.CreatedAt.UTC()
 	return job, nil
 }
 
@@ -171,7 +121,7 @@ func (s *PostgresStore) redactTenantUserJobs(ctx context.Context, tx *sql.Tx, te
 			FROM publish_jobs j LEFT JOIN counts c ON c.job_id = j.id
 			WHERE j.tenant_id = $1 AND j.user_uid = $2
 		)
-		UPDATE publish_jobs j SET payload = 'null'::jsonb, skipped_count = a.skipped_count,
+		UPDATE publish_jobs j SET payload = 'null'::jsonb, scan_complete = true, skipped_count = a.skipped_count,
 			status = CASE WHEN j.status IN ('COMPLETED', 'FAILED') THEN j.status
 				WHEN a.settled THEN 'COMPLETED' ELSE 'DISPATCHED' END,
 			completed_at = CASE WHEN a.settled THEN COALESCE(j.completed_at, statement_timestamp()) ELSE j.completed_at END
@@ -185,7 +135,7 @@ func (s *PostgresStore) redactTenantUserJobs(ctx context.Context, tx *sql.Tx, te
 func (s *PostgresStore) GetTenantJob(ctx context.Context, tenantID uuid.UUID, jobID string) (*PublishJob, error) {
 	job, err := scanPublishJob(s.db.QueryRowContext(ctx, `
 		SELECT id, COALESCE(tenant_topic_id, ''), COALESCE(user_uid::text, ''), NULLIF(payload, 'null'::jsonb), status, total_count, success_count, failure_count,
-			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
 		FROM publish_jobs
 		WHERE tenant_id = $1 AND id = $2`, tenantID, jobID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -214,7 +164,7 @@ func (s *PostgresStore) ListTenantUserNotifications(ctx context.Context, tenantI
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, '', user_uid::text, payload, status, total_count, success_count, failure_count,
-			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+			created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
 		FROM publish_jobs
 		WHERE tenant_id = $1 AND user_uid = $2 AND ($3 = '' OR status = $3)
 			AND ($4::timestamptz IS NULL OR (COALESCE(scheduled_at, created_at), id) < ($4, $5))
@@ -276,6 +226,8 @@ func (s *PostgresStore) GetTenantPushRecipientBatch(ctx context.Context, tenantI
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id FROM delivery_receipts
 		WHERE tenant_id = $1 AND job_id = $2 AND id > $3 AND status = 'PENDING'
+			AND EXISTS (SELECT 1 FROM publish_jobs WHERE tenant_id = $1 AND id = $2
+				AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED') AND (expires_at IS NULL OR expires_at > statement_timestamp()))
 		ORDER BY id LIMIT $4`, tenantID, jobID, cursor, batchSize)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant push recipient IDs: %w", err)
@@ -306,6 +258,10 @@ var (
 )
 
 func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
+	eligible := ""
+	if membershipFilter != "" {
+		eligible = "WHERE status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED') AND (expires_at IS NULL OR expires_at > clock_timestamp())"
+	}
 	return fmt.Sprintf(`
 		WITH receipt AS MATERIALIZED (
 			SELECT job_id, tenant_id, device_id, ownership_version, token_id, registration_id, registration_version,
@@ -314,7 +270,7 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 			WHERE tenant_id = $1 AND job_id = $2 AND id = $3
 		), recipient AS MATERIALIZED (
 			SELECT r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
-				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id,
+				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id, j.status, j.expires_at,
 				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid
 			FROM receipt r
 			JOIN publish_jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id
@@ -325,7 +281,7 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 				AND d.ownership_version = r.ownership_version AND d.retired_at IS NULL
 			%s
 		), registration AS MATERIALIZED (
-			SELECT d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform, t.registration_version
+			SELECT d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform, t.registration_version, d.status, d.expires_at
 			FROM installation d
 			JOIN tokens t ON t.id = d.token_id AND t.tenant_id = d.tenant_id AND t.device_id = d.device_id
 				AND t.registration_id = d.registration_id
@@ -334,15 +290,17 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 			%s
 			%s
 		), route AS MATERIALIZED (
-			SELECT t.tenant_id, t.token, t.platform, p.id, p.credential_version, t.registration_version
+			SELECT t.tenant_id, t.token, t.platform, p.id, p.credential_version, t.registration_version, t.status, t.expires_at
 			FROM registration t
 			JOIN provider_configs p ON p.tenant_id = t.tenant_id AND p.id = t.provider_config_id AND p.provider = t.platform
 				AND p.credential_version = t.credential_version AND p.enabled AND NOT p.authorization_failed
 			%s
+		), admitted AS MATERIALIZED (
+			SELECT r.* FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
+			%s
 		)
-		SELECT r.token, r.platform, r.id, r.credential_version, r.registration_version
-		FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
-		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock)
+		SELECT token, platform, id, credential_version, registration_version FROM admitted
+		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock, eligible)
 }
 
 type tenantPushRecipientReader interface {
@@ -381,7 +339,10 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 
 	var status model.NotificationJobStatus
 	err = tx.QueryRowContext(ctx, `
-		SELECT status FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE`, tenantID, jobID).Scan(&status)
+		WITH locked AS MATERIALIZED (
+			SELECT status, expires_at FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE
+		)
+		SELECT status FROM locked WHERE expires_at IS NULL OR expires_at > clock_timestamp()`, tenantID, jobID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantPushAttempt{}, ErrTenantPushRecipientDone
 	}
@@ -427,7 +388,7 @@ func (s *PostgresStore) FinalizeTenantJobDispatch(ctx context.Context, tenantID 
 				THEN 'COMPLETED' ELSE 'DISPATCHED' END,
 			completed_at = CASE WHEN success_count + failure_count + skipped_count + unknown_count = total_count
 				THEN clock_timestamp() END
-		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')`, tenantID, jobID)
+		WHERE tenant_id = $1 AND id = $2 AND scan_complete AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')`, tenantID, jobID)
 	return err
 }
 
@@ -456,7 +417,7 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	if err != nil {
 		return fmt.Errorf("lock tenant push job for enqueue failure: %w", err)
 	}
-	if _, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, true); err != nil {
+	if _, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, true, model.TenantPushReasonEnqueueFailed); err != nil {
 		return err
 	}
 	if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil {
@@ -465,7 +426,7 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	return tx.Commit()
 }
 
-func skipPendingTenantPushRecipients(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string, fanoutFailed bool) (int64, error) {
+func skipPendingTenantPushRecipients(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string, fanoutFailed bool, reason string) (int64, error) {
 	var skipped int64
 	err := tx.QueryRowContext(ctx, `
 		WITH skipped AS (
@@ -476,10 +437,10 @@ func skipPendingTenantPushRecipients(ctx context.Context, tx *sql.Tx, tenantID u
 		), counts AS (
 			SELECT count(*) AS added FROM skipped
 		)
-		UPDATE publish_jobs SET status = CASE WHEN counts.added > 0 OR ($4 AND status <> 'DISPATCHED') THEN 'FAILED' ELSE status END,
+		UPDATE publish_jobs SET status = CASE WHEN NOT scan_complete OR counts.added > 0 OR ($4 AND status <> 'DISPATCHED') THEN 'FAILED' ELSE status END,
 			skipped_count = skipped_count + counts.added
 		FROM counts WHERE tenant_id = $1 AND id = $2
-		RETURNING counts.added`, tenantID, jobID, model.TenantPushReasonEnqueueFailed, fanoutFailed).Scan(&skipped)
+		RETURNING counts.added`, tenantID, jobID, reason, fanoutFailed).Scan(&skipped)
 	if err != nil {
 		return 0, fmt.Errorf("record tenant push enqueue failure: %w", err)
 	}
@@ -490,7 +451,7 @@ func completeTenantPushJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, 
 	_, err := tx.ExecContext(ctx, `
 		UPDATE publish_jobs SET completed_at = clock_timestamp(),
 			status = CASE WHEN status = 'FAILED' THEN status ELSE 'COMPLETED' END
-		WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
+		WHERE tenant_id = $1 AND id = $2 AND status IN ('IN_PROGRESS', 'DISPATCHED', 'FAILED') AND (scan_complete OR status = 'FAILED')
 			AND completed_at IS NULL AND success_count + failure_count + skipped_count + unknown_count = total_count`, tenantID, jobID)
 	return err
 }
@@ -505,17 +466,17 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT j.id, COALESCE(j.tenant_topic_id, ''), COALESCE(j.user_uid::text, ''), j.payload, j.status,
 			j.total_count, j.success_count, j.failure_count, j.created_at, j.completed_at, j.scheduled_at,
-			j.tenant_id, j.skipped_count, j.unknown_count
+			j.tenant_id, j.skipped_count, j.unknown_count, j.expires_at
 		FROM publish_jobs j
 		WHERE j.tenant_id IS NOT NULL
 			AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
 			AND j.payload IS NOT NULL AND j.payload <> 'null'::jsonb
 			AND COALESCE(j.scheduled_at, j.created_at) <= statement_timestamp() - make_interval(secs => $2)
 			AND j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[]))
-			AND EXISTS (
+			AND (NOT j.scan_complete OR EXISTS (
 				SELECT 1 FROM delivery_receipts r
 				WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
-			)
+			))
 			AND NOT EXISTS (
 				SELECT 1 FROM queue_handoffs q
 				WHERE q.tenant_id = j.tenant_id AND q.lane = 'push' AND q.stage = 'job'
@@ -584,7 +545,7 @@ func (s *PostgresStore) ReconcileTenantPushJobs(ctx context.Context, claimTimeou
 		WITH settled AS (
 			SELECT tenant_id, id
 			FROM publish_jobs
-			WHERE tenant_id IS NOT NULL
+			WHERE tenant_id IS NOT NULL AND scan_complete
 				AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
 				AND completed_at IS NULL
 				AND success_count + failure_count + skipped_count + unknown_count = total_count

@@ -97,7 +97,7 @@ func (s *PostgresStore) applyTenantPushJobSuccesses(ctx context.Context, tenantI
 		), counts AS (
 			SELECT count(*) AS added FROM succeeded
 		), settlement AS (
-			SELECT c.added, j.completed_at IS NULL AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
+			SELECT c.added, j.completed_at IS NULL AND j.status IN ('IN_PROGRESS', 'DISPATCHED', 'FAILED') AND (j.scan_complete OR j.status = 'FAILED')
 				AND j.total_count - (j.success_count::bigint + j.failure_count + j.skipped_count + j.unknown_count)
 					BETWEEN 1 AND c.added AS complete
 			FROM publish_jobs j CROSS JOIN counts c
