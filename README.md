@@ -133,6 +133,40 @@ EOF
 
 </details>
 
+## iOS SDK
+
+The Swift package in [`sdk/ios`](sdk/ios) keeps one app installation's account, APNs token, topics and notification permission in step with Pushboy. It supports iOS 15 or later and builds with Xcode 16 or later. It is a preview without a release. Add it to Xcode as a local package and test it with a mock transport. A built-in transport follows the [mobile API](https://github.com/mithileshchellappan/pushboy/issues/149).
+
+```swift
+let pushboy = try PushboyClient(
+    publicAppKey: "store-ios",
+    providerConfigId: providerConfigId,
+    proof: { request in try await backend.proof(for: request) },
+    transport: { request, proof in try await mock.respond(to: request, proof: proof) }
+)
+try pushboy.identify(namespace: "store", externalId: customerId)
+try await pushboy.sync()
+```
+
+Never put a Pushboy server key in an app. `proof` asks your own backend to approve the exact account or private topic change in `request`. Return `nil` if the backend refuses. Throw if it cannot be reached.
+
+Create one client per app key at launch and keep it. Each change is saved on the device before its method returns. `sync()` sends the saved changes, so call it after a change, at launch and when the network returns. It stops at the first error and keeps the remaining changes for the next call. An interrupted request is retried with the same operation ID, even after a restart.
+
+- **Token:** call `registerForRemoteNotifications()` on every launch and pass the result to `didRegisterForRemoteNotifications(deviceToken:)`. The token does not depend on notification permission. Report permission with `updateNotificationPermission(_:)`.
+- **Account:** an installation starts anonymous. The latest `identify` or `logout` replaces an earlier one that was not sent. Leaving an account discards its unsent topic changes. Account changes are sent before token and permission changes.
+- **Topics:** `setSubscription(_:subscribed:)` accepts public topics at any time. A private topic needs an identified account and approval from `proof`.
+- **Reinstall:** state is kept in Application Support without backup. A reinstalled app or restored phone enrolls as a new installation and takes over its token.
+- **Revoke:** `revoke()` retires the installation. After it syncs, `startNewInstallation()` enrolls again.
+- **Launch:** the initializer throws while the phone has not been unlocked since a restart. Try again after the unlock. Do not share the storage directory with an app extension.
+
+| Error from `sync()` | Cause | Next step |
+| --- | --- | --- |
+| `.rejected(operation)` | Pushboy or your backend refused this change. A refused enrollment, logout or revocation stays queued. Any other refused change is dropped. | Correct the input or ask the user to sign in again. |
+| `.ownershipConflict` | The account was changed outside this app. | Call `identify` or `logout` again. |
+| `.registrationConflict` | The token could not be claimed from another installation or account. | Identify its account if needed. The next `sync()` tries again. |
+| `.revoked` | The installation was revoked or its account was deleted. | Call `startNewInstallation()`, then register and identify again. |
+| An error from `proof` or `transport` | The outcome is unknown. | Call `sync()` later. |
+
 ## Architecture
 
 ```mermaid
