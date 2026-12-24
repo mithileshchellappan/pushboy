@@ -30,7 +30,7 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. Push page scans, receipt claims and admission queries together use at most three quarters of the pool, rounded down with a minimum of one. |
 | `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
-| `WORKER_COUNT` | `10` | Number of job planners and number of range scanners. The default starts ten of each. |
+| `WORKER_COUNT` | `10` | Number of job planners and number of range scanners. The default starts ten of each. At most one quarter of DATABASE_MAX_OPEN_CONNS (rounded down, minimum two) can scan pages concurrently, subject to the shared query and connection limits. |
 | `SENDER_COUNT` | `2000` | Push sender workers. |
 | `JOB_QUEUE_SIZE` | `1000` | Capacity of each queue for pending jobs and planned ranges. |
 | `TASK_QUEUE_SIZE` | `10000` | Buffer between push fanout and senders. |
