@@ -277,7 +277,7 @@ func TestPushPlanReplaysPendingReceiptsAndScansOnlyClaimedRanges(t *testing.T) {
 	job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New()}
 	var emitted []string
 	err := PlanTenantPush(ctx, store, job, func(ctx context.Context, batch model.PushBatch) error {
-		if batch.Job != job || batch.RangeCount != 4 {
+		if batch.Job != job || batch.EstimatedMembers != 500 {
 			t.Fatalf("plan changed the job: %+v", batch)
 		}
 		return FanoutTenantPush(ctx, store, 2, batch, func(_ context.Context, task model.SendTask) error {
@@ -316,7 +316,7 @@ func (s *fakeTenantPushFanoutStore) AcknowledgeTenantPushJobPublication(context.
 }
 
 func (s *fakeTenantPushFanoutStore) PlanTenantPush(context.Context, uuid.UUID, string) (model.PushPlan, error) {
-	return model.PushPlan{RangeCount: 4, Ordinals: []int{model.PushBatchReplay, 2}, RouteVersions: map[uuid.UUID]int64{uuid.Nil: 3}}, nil
+	return model.PushPlan{EstimatedMembers: 500, Ordinals: []int{model.PushBatchReplay, 2}, RouteVersions: map[uuid.UUID]int64{uuid.Nil: 3}}, nil
 }
 
 func (s *fakeTenantPushFanoutStore) ClaimTenantPushBatch(_ context.Context, batch model.PushBatch, _ time.Duration) (int64, error) {
@@ -389,7 +389,7 @@ func TestBatchRedeliveryRetriesFinalizationWithoutRescanning(t *testing.T) {
 	store := &fakeTenantPushFanoutStore{finalizeError: errors.New("finalize failed")}
 	batches := pipeline.NewMemoryPipeline[model.PushBatch](1)
 	tasks := pipeline.NewMemoryPipeline[model.SendTask](1)
-	if err := batches.Submit(ctx, model.PushBatch{Ordinal: 2, RangeCount: 4}); err != nil {
+	if err := batches.Submit(ctx, model.PushBatch{Ordinal: 2, EstimatedMembers: 5000}); err != nil {
 		t.Fatal(err)
 	}
 	scanner := NewMaster(batches, tasks, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {

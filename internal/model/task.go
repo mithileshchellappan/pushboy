@@ -41,16 +41,16 @@ type SendTarget struct {
 const PushBatchReplay = -1
 
 type PushPlan struct {
-	RangeCount    int
-	Ordinals      []int
-	RouteVersions map[uuid.UUID]int64
+	EstimatedMembers int64
+	Ordinals         []int
+	RouteVersions    map[uuid.UUID]int64
 }
 
 type PushBatch struct {
-	RangeCount    int
-	RouteVersions map[uuid.UUID]int64
-	Job           JobItem
-	Ordinal       int
+	EstimatedMembers int64
+	RouteVersions    map[uuid.UUID]int64
+	Job              JobItem
+	Ordinal          int
 }
 
 type SendTask struct {

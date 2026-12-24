@@ -482,10 +482,10 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 			AND COALESCE(j.scheduled_at, j.created_at) <= statement_timestamp() - make_interval(secs => $2)
 			AND (
 				(j.remaining_batches > 0 AND NOT j.scan_complete AND (
-					j.expires_at <= statement_timestamp() OR (
-						SELECT true FROM push_batches b WHERE b.tenant_id = j.tenant_id AND b.job_id = j.id
+					j.expires_at <= statement_timestamp() OR EXISTS (
+						SELECT 1 FROM push_batches b WHERE b.tenant_id = j.tenant_id AND b.job_id = j.id
 							AND NOT b.complete AND b.available_at <= statement_timestamp()
-							AND (b.lease_until IS NULL OR b.lease_until <= statement_timestamp()) LIMIT 1
+							AND (b.lease_until IS NULL OR b.lease_until <= statement_timestamp())
 					)
 				))
 				OR (j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[])) AND (

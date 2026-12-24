@@ -65,7 +65,7 @@ func (s *PostgresStore) PlanTenantPush(ctx context.Context, tenantID uuid.UUID, 
 		return model.PushPlan{}, expirePushScan(ctx, tx, tenantID, jobID)
 	}
 
-	plan := model.PushPlan{RangeCount: planned}
+	plan := model.PushPlan{EstimatedMembers: members}
 	if len(routes) > 0 {
 		if err := json.Unmarshal(routes, &plan.RouteVersions); err != nil {
 			return model.PushPlan{}, fmt.Errorf("decode provider versions: %w", err)
@@ -76,7 +76,6 @@ func (s *PostgresStore) PlanTenantPush(ctx context.Context, tenantID uuid.UUID, 
 	}
 	if !complete && planned == 0 {
 		count := pushRangeCount(members)
-		plan.RangeCount = count
 		bounds := make([]string, count)
 		for i := range bounds {
 			bounds[i] = uuid.UUID{byte(i * 256 / count)}.String()

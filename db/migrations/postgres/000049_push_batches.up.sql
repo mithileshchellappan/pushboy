@@ -20,6 +20,8 @@ CREATE TABLE push_batches (
     FOREIGN KEY (job_id, tenant_id) REFERENCES publish_jobs(id, tenant_id) ON DELETE CASCADE
 );
 
+CREATE INDEX push_batches_open_idx ON push_batches (job_id, tenant_id) WHERE NOT complete;
+
 WITH partial AS (
     UPDATE publish_jobs SET batch_count = 1, remaining_batches = 1
     WHERE tenant_id IS NOT NULL AND NOT scan_complete AND scan_user_uid IS NOT NULL
