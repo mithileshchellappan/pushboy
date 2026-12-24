@@ -46,10 +46,10 @@ extension Request {
         .installation(Installation(id: installationId, uid: uid, ownershipVersion: version))
     }
 
-    func registered(_ id: UUID = UUID(), valid: Bool = true) -> Response {
+    func registered(_ id: UUID = UUID()) -> Response {
         .registration(Registration(
             id: id, providerConfigId: route, provider: "apns",
-            registrationVersion: (expectedRegistrationVersion ?? -1) + 1, valid: valid
+            registrationVersion: (expectedRegistrationVersion ?? -1) + 1, valid: true
         ))
     }
 }
