@@ -644,3 +644,26 @@ func TestPushJobAdmissionDeduplicatesWhileFanoutAndTasksAreActive(t *testing.T) 
 		t.Fatalf("duplicate delivery = (%v, %v)", d, err)
 	}
 }
+
+func TestSchedulerRecoversExpiredBatchAlongsideActiveTasks(t *testing.T) {
+	job := storage.PublishJob{ID: uuid.NewString(), TenantID: uuid.New()}
+	store := &fakeSchedulerStore{onRecover: func(_ time.Duration, _ int, excluded ...string) ([]storage.PublishJob, error) {
+		if len(excluded) != 1 || excluded[0] != job.ID {
+			t.Fatalf("untracked job %v", excluded)
+		}
+		return []storage.PublishJob{job}, nil
+	}}
+	queue := &fakeJobPipeline{}
+	s := New(store, queue, 10)
+	if err := s.JobPipeline().Submit(t.Context(), model.JobItem{ID: job.ID, TenantID: job.TenantID}); err != nil {
+		t.Fatal(err)
+	}
+	s.FanoutStarted(job.ID)
+	s.TaskQueued(job.ID)
+	s.FanoutComplete(job.ID)
+	s.recoverTenantPushJobs(t.Context(), 0)
+	s.recoverTenantPushJobs(t.Context(), 0)
+	if len(queue.submitted) != 2 || queue.submitted[1].ID != job.ID {
+		t.Fatalf("expected one new range planning pass, got %v", queue.submitted)
+	}
+}

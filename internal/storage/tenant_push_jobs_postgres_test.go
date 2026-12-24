@@ -23,12 +23,27 @@ func tenantPushJobTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 	return tenant
 }
 
+func claimScanBatch(t *testing.T, store *PostgresStore, tenant uuid.UUID, jobID string) (model.PushBatch, int64) {
+	t.Helper()
+	plan, err := store.PlanTenantPush(t.Context(), tenant, jobID)
+	if err != nil || len(plan.Ordinals) != 1 || plan.Ordinals[0] != 0 {
+		t.Fatalf("plan for %s = %v, %v", jobID, plan, err)
+	}
+	batch := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: jobID}, Ordinal: plan.Ordinals[0]}
+	epoch, err := store.ClaimTenantPushBatch(t.Context(), batch, time.Minute)
+	if err != nil || epoch < 1 {
+		t.Fatalf("claim for %s = %d, %v", jobID, epoch, err)
+	}
+	return batch, epoch
+}
+
 func scanTenantPushJob(t *testing.T, store *PostgresStore, tenant uuid.UUID, jobID string, wantTotal int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	batch, epoch := claimScanBatch(t, store, tenant, jobID)
 	for {
-		_, done, err := store.ScanTenantPushPage(ctx, tenant, jobID, 2)
+		_, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -812,6 +827,61 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 	}
 }
 
+func TestPostgresTenantPushRetryWaitsBehindFanoutFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	uid := enrollScanDevices(t, store, tenant, 1)
+	job, err := store.CreateTenantUserJob(ctx, tenant, uid, &model.NotificationPayload{Title: "Retry"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanTenantPushJob(t, store, tenant, job.ID, 1)
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var pid int
+	if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM publish_jobs WHERE id=$1 FOR NO KEY UPDATE`, job.ID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	claimID := uuid.New()
+	var id string
+	if err := tx.QueryRowContext(ctx, `UPDATE delivery_receipts SET status='SENDING', claim_id=$2, claimed_at=now() WHERE job_id=$1 RETURNING id`, job.ID, claimID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+
+	failed := make(chan error, 1)
+	go func() { failed <- store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID) }()
+	failing := waitForPrivateLALock(t, ctx, store.db, pid)
+	store.pushSlots = make(dbSlots, 1)
+	retried := make(chan error, 1)
+	go func() {
+		_, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, claimID)
+		retried <- err
+	}()
+	waitForPrivateLALock(t, ctx, store.db, failing)
+	waiting, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	if _, err := store.CheckTenantPushRecipient(waiting, tenant, job.ID, id, claimID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("admission waiting for capacity: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-failed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-retried; err != nil {
+		t.Fatalf("same claim retry after fanout failure: %v", err)
+	}
+	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
+		t.Fatalf("different claim after fanout failure: %v", err)
+	}
+}
+
 func TestPostgresTenantPushSiblingClaimsShareJobLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -1047,7 +1117,8 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, interrupted.ID); err != nil {
 		t.Fatal(err)
 	}
-	claimed, done, err := store.ScanTenantPushPage(ctx, tenant, interrupted.ID, 3)
+	batch, epoch := claimScanBatch(t, store, tenant, interrupted.ID)
+	claimed, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 3)
 	if err != nil || !done || len(claimed) != 2 {
 		t.Fatalf("final page = %v, %t, %v", claimed, done, err)
 	}

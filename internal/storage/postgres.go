@@ -21,9 +21,32 @@ import (
 type PostgresStore struct {
 	db            *sql.DB
 	subscribe     preparedStatement
+	scanSlots     dbSlots
+	pushSlots     dbSlots
 	pushPage      preparedStatement
+	pushClaim     preparedStatement
 	pushRecipient preparedStatement
 	pushAdmission preparedStatement
+}
+
+type dbSlots chan struct{}
+
+func (slots dbSlots) acquire(ctx context.Context) error {
+	if slots == nil {
+		return nil
+	}
+	select {
+	case slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (slots dbSlots) release() {
+	if slots != nil {
+		<-slots
+	}
 }
 
 type preparedStatement struct {
@@ -69,7 +92,11 @@ func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*Pos
 		_ = db.Close()
 		return nil, fmt.Errorf("prepare database: %w", err)
 	}
-	return &PostgresStore{db: db}, nil
+	return &PostgresStore{
+		db:        db,
+		scanSlots: make(dbSlots, max(2, maxOpenConns/4)),
+		pushSlots: make(dbSlots, max(1, maxOpenConns*3/4)),
+	}, nil
 }
 
 func prepareSchema(db *sql.DB, upgrade bool) error {
@@ -246,5 +273,5 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 }
 
 func (s *PostgresStore) Close() error {
-	return errors.Join(s.subscribe.close(), s.pushPage.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
+	return errors.Join(s.subscribe.close(), s.pushPage.close(), s.pushClaim.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
 }

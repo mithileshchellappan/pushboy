@@ -16,7 +16,6 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
-	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
 func TestTenantTopicCRUD(t *testing.T) {
@@ -213,7 +212,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	}
 	relay.Stop()
 	for _, job := range []model.JobItem{delivery.Get(), recovered.Get()} {
-		if err := workers.FanoutTenantPush(ctx, store, 1, job, func(context.Context, model.SendTask) error {
+		if err := fanoutPushJob(ctx, store, job, func(context.Context, model.SendTask) error {
 			return errors.New("empty topic produced a task")
 		}); err != nil {
 			t.Fatal(err)

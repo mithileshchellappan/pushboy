@@ -115,11 +115,11 @@ type tenantDeliveryClient struct {
 	version    int64
 }
 
-func (r *TenantChannelRouter) SendPush(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, payload *model.NotificationPayload, admit TenantAdmission) error {
+func (r *TenantChannelRouter) SendPush(ctx context.Context, ref model.ProviderRef, platform model.Platform, version int64, token string, payload *model.NotificationPayload, admit TenantAdmission) error {
 	if admit == nil {
 		return model.ErrProviderAdmissionCheck
 	}
-	client, err := r.resolveDelivery(ctx, ref, platform, false)
+	client, err := r.resolveDelivery(ctx, ref, platform, false, version)
 	if err != nil {
 		return err
 	}
@@ -136,7 +136,7 @@ func (r *TenantChannelRouter) SendPrivateLiveActivity(ctx context.Context, ref m
 	if request == nil || request.InputPushChannel != "" || !request.Private.Valid() {
 		return model.ErrProviderFailed
 	}
-	client, err := r.resolveDelivery(ctx, ref, platform, true)
+	client, err := r.resolveDelivery(ctx, ref, platform, true, 0)
 	if err != nil {
 		return err
 	}
@@ -165,19 +165,20 @@ func (r *TenantChannelRouter) SendPublicLiveActivityBroadcast(ctx context.Contex
 	return r.ObserveResult(ctx, ref, version, err)
 }
 
-func (r *TenantChannelRouter) resolveDelivery(ctx context.Context, ref model.ProviderRef, platform model.Platform, liveActivity bool) (tenantDeliveryClient, error) {
+func (r *TenantChannelRouter) resolveDelivery(ctx context.Context, ref model.ProviderRef, platform model.Platform, liveActivity bool, version int64) (tenantDeliveryClient, error) {
 	if r == nil || r.providers == nil || r.config == nil || ref.TenantID == uuid.Nil || ref.RouteID == uuid.Nil ||
 		(platform != model.APNS && platform != model.FCM) {
 		return tenantDeliveryClient{}, storage.ErrProviderRouteUnavailable
 	}
-	var version int64
-	err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
-		var err error
-		version, err = r.providers.DispatchVersion(ctx, ref, platform)
-		return err
-	})
-	if err != nil {
-		return tenantDeliveryClient{}, pushRouteError(err)
+	if version <= 0 {
+		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+			var err error
+			version, err = r.providers.DispatchVersion(ctx, ref, platform)
+			return err
+		})
+		if err != nil {
+			return tenantDeliveryClient{}, pushRouteError(err)
+		}
 	}
 	cache := r.pushClients
 	if liveActivity {
@@ -192,7 +193,7 @@ func (r *TenantChannelRouter) resolveDelivery(ctx context.Context, ref model.Pro
 
 	var namespace storage.TenantProviderNamespace
 	var credential []byte
-	err = storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+	err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
 		var err error
 		namespace, credential, err = r.providers.DispatchCredentials(ctx, ref, platform, version)
 		return err

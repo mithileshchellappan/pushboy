@@ -38,9 +38,25 @@ type SendTarget struct {
 	Token     string
 }
 
+const PushBatchReplay = -1
+
+type PushPlan struct {
+	EstimatedMembers int64
+	Ordinals         []int
+	RouteVersions    map[uuid.UUID]int64
+}
+
+type PushBatch struct {
+	EstimatedMembers int64
+	RouteVersions    map[uuid.UUID]int64
+	Job              JobItem
+	Ordinal          int
+}
+
 type SendTask struct {
-	Target SendTarget
-	Job    *JobItem
+	RouteVersions map[uuid.UUID]int64
+	Target        SendTarget
+	Job           *JobItem
 }
 
 type JobItem struct {
