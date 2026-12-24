@@ -20,7 +20,6 @@ func (s *PostgresStore) ScanTenantPushPage(ctx context.Context, tenantID uuid.UU
 	if err != nil {
 		return nil, false, fmt.Errorf("prepare push scan: %w", err)
 	}
-	limit = min(limit, 500)
 	ids, done, err := s.scanTenantPushPage(ctx, tenantID, jobID, limit, page)
 	var conflict *pq.Error
 	if errors.As(err, &conflict) && conflict.Code == "23505" && (conflict.Constraint == "delivery_receipts_job_device_idx" || conflict.Constraint == "delivery_receipts_pkey") {

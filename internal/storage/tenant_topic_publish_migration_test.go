@@ -87,6 +87,10 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatal(err)
 	}
+	verify(`SELECT EXISTS (SELECT 1 FROM delivery_receipts WHERE id = 'legacy-receipt' AND legacy_job_id = 'legacy-job')
+		AND EXISTS (SELECT 1 FROM delivery_receipts WHERE id = 'direct-receipt' AND legacy_job_id IS NULL)`)
+	exec(`DELETE FROM publish_jobs WHERE id IN ('legacy-job', 'direct-job')`)
+	verify(`SELECT NOT EXISTS (SELECT 1 FROM delivery_receipts WHERE id IN ('legacy-receipt', 'direct-receipt'))`)
 	store := &PostgresStore{db: db}
 	device := enrollPushRegistrationTestDevice(t, store, tenant)
 	exec(`UPDATE devices SET user_uid = $3 WHERE tenant_id = $1 AND id = $2`, tenant, device.ID, normal)

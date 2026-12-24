@@ -12,6 +12,10 @@ BEGIN
     END IF;
 END $$;
 
+ALTER TABLE delivery_receipts
+    ADD CONSTRAINT delivery_receipts_job_id_fkey FOREIGN KEY (job_id) REFERENCES publish_jobs(id) ON DELETE CASCADE,
+    DROP COLUMN legacy_job_id;
+
 DROP INDEX delivery_receipts_job_device_idx, subscriptions_normal_page_idx;
 ALTER TABLE publish_jobs
     DROP COLUMN expires_at,
@@ -20,5 +24,8 @@ ALTER TABLE publish_jobs
     DROP COLUMN scan_user_uid,
     DROP COLUMN scan_device_id;
 ALTER TABLE topics DROP COLUMN push_generation;
+
+DROP INDEX delivery_receipts_job_page_idx;
+CREATE INDEX delivery_receipts_job_page_idx ON delivery_receipts (job_id, id);
 
 COMMIT;

@@ -16,7 +16,7 @@ import (
 func legacyBackfillFixture(t *testing.T) (*PostgresStore, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Up(); err != nil {
+	if err := migration.Migrate(46); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
@@ -57,6 +57,9 @@ func legacyBackfillFixture(t *testing.T) (*PostgresStore, uuid.UUID, uuid.UUID) 
 		    total_count, success_count, failure_count, created_at)
 		VALUES ('legacy-dispatch', 'legacy-la-job', 'start', '{}', 'QUEUED', 0, 0, 0, '2026-01-02Z');
 	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migration.Up(); err != nil {
 		t.Fatal(err)
 	}
 	return store, tenant, owner.UID

@@ -201,9 +201,15 @@ func (s *PostgresStore) ListTenantJobReceipts(ctx context.Context, tenantID uuid
 		return nil, Errors.NotFound
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, device_id, registration_id, status, COALESCE(status_reason, ''), dispatched_at
-		FROM delivery_receipts
-		WHERE tenant_id = $1 AND job_id = $2 AND id > $3
+		(SELECT id, device_id, registration_id, status, COALESCE(status_reason, ''), dispatched_at
+			FROM delivery_receipts
+			WHERE tenant_id = $1 AND job_id = $2 AND id > $3 AND status = 'PENDING'
+			ORDER BY id LIMIT $4)
+		UNION ALL
+		(SELECT id, device_id, registration_id, status, COALESCE(status_reason, ''), dispatched_at
+			FROM delivery_receipts
+			WHERE tenant_id = $1 AND job_id = $2 AND id > $3 AND status <> 'PENDING'
+			ORDER BY id LIMIT $4)
 		ORDER BY id LIMIT $4`, tenantID, jobID, cursor, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant push receipts: %w", err)
@@ -469,9 +475,10 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 			AND j.payload IS NOT NULL AND j.payload <> 'null'::jsonb
 			AND COALESCE(j.scheduled_at, j.created_at) <= statement_timestamp() - make_interval(secs => $2)
 			AND j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[]))
-			AND (NOT j.scan_complete OR EXISTS (
-				SELECT 1 FROM delivery_receipts r
+			AND (NOT j.scan_complete OR (
+				SELECT true FROM delivery_receipts r
 				WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
+				ORDER BY r.id LIMIT 1
 			))
 			AND NOT EXISTS (
 				SELECT 1 FROM queue_handoffs q

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -101,6 +102,23 @@ func TestPostgresConcurrentPushScan(t *testing.T) {
 	pending, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 30)
 	if err != nil || len(seen) != 23 || len(pending) != 22 {
 		t.Fatalf("scanned %d, pending %d: %v", len(seen), len(pending), err)
+	}
+	want := append(pending, ids[0])
+	slices.Sort(want)
+	var history []string
+	cursor := ""
+	for len(history) < len(want) {
+		page, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, cursor, 5)
+		if err != nil || len(page) == 0 || len(page) > 5 {
+			t.Fatalf("receipt history page = %v, %v", page, err)
+		}
+		for _, receipt := range page {
+			history = append(history, receipt.ID)
+		}
+		cursor = page[len(page)-1].ID
+	}
+	if !slices.Equal(history, want) {
+		t.Fatalf("mixed receipt history = %v, want %v", history, want)
 	}
 }
 

@@ -33,6 +33,7 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 		return fmt.Errorf("%w: %w", ErrTenantPushPublicationAcknowledgement, err)
 	}
 	cursor := ""
+	scanSize := min(batchSize, 256)
 	replay, done := true, false
 	for !done {
 		var ids []string
@@ -47,9 +48,11 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 					}
 				}
 			} else {
-				ids, done, err = store.ScanTenantPushPage(ctx, job.TenantID, job.ID, batchSize)
+				ids, done, err = store.ScanTenantPushPage(ctx, job.TenantID, job.ID, scanSize)
 				if err != nil {
 					cursor, replay, done = "", true, false
+				} else {
+					scanSize = 2048
 				}
 			}
 			return err
