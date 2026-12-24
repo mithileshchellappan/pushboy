@@ -6,14 +6,14 @@ import Testing
     let sandbox = Sandbox()
     let history = Recorder()
     do {
-        let client = try sandbox.client { request in
+        let client = try sandbox.client { request, _ in
             await history.record(request)
             throw Failure.offline
         }
         await #expect(throws: Failure.offline) { try await client.sync() }
         #expect(client.owner == nil)
     }
-    let client = try sandbox.client { request in
+    let client = try sandbox.client { request, _ in
         await history.record(request)
         return request.installed()
     }
@@ -30,7 +30,7 @@ import Testing
 @Test func concurrentSyncsSendOneEnrollment() async throws {
     let sandbox = Sandbox()
     let history = Recorder()
-    let client = try sandbox.client { request in
+    let client = try sandbox.client { request, _ in
         await history.record(request)
         try await Task.sleep(nanoseconds: 20_000_000)
         return request.installed()
@@ -49,7 +49,7 @@ import Testing
 
 @Test func overlappingSyncsAllReportAFailure() async throws {
     let sandbox = Sandbox()
-    let client = try sandbox.client { _ in
+    let client = try sandbox.client { _, _ in
         try await Task.sleep(nanoseconds: 20_000_000)
         throw Failure.offline
     }
@@ -63,7 +63,7 @@ import Testing
 @Test func repliesThatDoNotFitLeaveTheRequestPending() async throws {
     let sandbox = Sandbox()
     let history = Recorder()
-    let client = try sandbox.client { request in
+    let client = try sandbox.client { request, _ in
         await history.record(request)
         switch await history.requests.count {
         case 1: return .accepted
@@ -83,21 +83,58 @@ import Testing
     #expect(await Set(history.requests.map(\.operationId)).count == 2)
 }
 
-@Test func refusedRequestsStayPending() async throws {
+@Test func requestsThatMustCompleteStayPendingWhenRefused() async throws {
     let sandbox = Sandbox()
     let history = Recorder()
-    let client = try sandbox.client { request in
+    let client = try sandbox.client { request, _ in
         await history.record(request)
-        guard await history.requests.count.isMultiple(of: 2) else { return .rejected }
-        return request.operation == .enroll ? request.installed() : .accepted
+        guard await history.requests.filter({ $0 == request }).count == 2 else { return .rejected }
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .logout where request.expectedOwnershipVersion == 1: return .ownershipConflict
+        case .refresh: return request.installed(version: 2)
+        case .logout: return request.installed(version: 3)
+        case .revoke: return .accepted
+        default: throw Failure.unexpected
+        }
     }
-    await #expect(throws: PushboyError.rejected(.enroll)) { try await client.sync() }
-    try await client.sync()
+    try client.logout()
+    #expect(try await syncCollectingRefusals(client) == [.enroll, .logout, .refresh, .logout])
     try client.revoke()
-    await #expect(throws: PushboyError.rejected(.revoke)) { try await client.sync() }
-    try await client.sync()
-    #expect(await history.operations == [.enroll, .enroll, .revoke, .revoke])
-    #expect(client.pendingCount == 0)
+    #expect(try await syncCollectingRefusals(client) == [.revoke])
+    #expect(await history.requests.count == 10)
+}
+
+@Test func refusedTopicsAreReportedAndSkipped() async throws {
+    let sandbox = Sandbox()
+    let client = try sandbox.client(proof: { request in
+        if case .membership = request.operation { return nil }
+        return "mock-proof"
+    }) { request, _ in
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify: return request.installed(account, version: 2)
+        case .membership: return .rejected
+        default: throw Failure.unexpected
+        }
+    }
+    try client.setSubscription(.publicTopic("deleted"), subscribed: true)
+    try client.identify(namespace: "shop", externalId: "alice")
+    var refused = try await syncCollectingRefusals(client)
+    try client.setSubscription(.privateTopic("orders"), subscribed: true)
+    refused += try await syncCollectingRefusals(client)
+    #expect(refused == [
+        .membership(.publicTopic("deleted"), subscribed: true), .membership(.privateTopic("orders"), subscribed: true)
+    ])
+    #expect(client.isIdentified)
+}
+
+private func syncCollectingRefusals(_ client: PushboyClient) async throws -> [InstallationOperation] {
+    var refused: [InstallationOperation] = []
+    while client.pendingCount > 0, refused.count < 10 {
+        do { try await client.sync() } catch PushboyError.rejected(let operation) { refused.append(operation) }
+    }
+    return refused
 }
 
 @Test(arguments: [true, false])
@@ -105,7 +142,7 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     let sandbox = Sandbox()
     let gate = Gate()
     let history = Recorder()
-    let client = try sandbox.client { request in
+    let client = try sandbox.client { request, _ in
         await history.record(request)
         guard request.operation == .enroll else { return .accepted }
         await gate.pause()
@@ -127,7 +164,7 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     let history = Recorder()
     let original: UUID
     do {
-        let client = try sandbox.client { request in
+        let client = try sandbox.client { request, _ in
             if request.operation == .enroll { return request.installed() }
             await history.record(request)
             throw Failure.offline
@@ -140,7 +177,7 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
         await #expect(throws: Failure.offline) { try await client.sync() }
         #expect(throws: PushboyError.installationInUse) { try client.startNewInstallation() }
     }
-    let client = try sandbox.client { request in
+    let client = try sandbox.client { request, _ in
         if request.operation == .enroll { return request.installed() }
         #expect(await history.requests == [request])
         return .revoked
@@ -149,6 +186,7 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     #expect(client.isRevoked)
     try client.revoke()
     try await client.sync()
+    #expect(throws: PushboyError.revoked) { try client.logout() }
     try client.startNewInstallation()
     try await client.sync()
     #expect(client.installationId != original)
@@ -158,7 +196,7 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
 @Test func revocationByTheServerIsReportedUntilTheAppResponds() async throws {
     let sandbox = Sandbox()
     let history = Recorder()
-    let transport: Transport = { request in
+    let transport: Transport = { request, _ in
         await history.record(request)
         return .revoked
     }
@@ -178,7 +216,7 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     let phone = Sandbox()
     let otherPhone = Sandbox()
     func client(_ sandbox: Sandbox, _ key: String) throws -> PushboyClient {
-        try sandbox.client(key: key) { request in
+        try sandbox.client(key: key) { request, _ in
             #expect(request.publicAppKey == key)
             return request.operation == .enroll ? request.installed() : .accepted
         }
@@ -190,4 +228,221 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     try revoked.revoke()
     try await revoked.sync()
     #expect(others.allSatisfy { !$0.isRevoked && $0.owner?.id == $0.installationId })
+}
+
+@Test func loginIsRetriedAfterARestartWithAFreshProof() async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    do {
+        let client = try sandbox.client(proof: { _ in "first-proof" }) { request, proof in
+            if request.operation == .enroll { return request.installed() }
+            #expect(proof == "first-proof")
+            #expect(request.expectedOwnershipVersion == 1)
+            await history.record(request)
+            throw Failure.offline
+        }
+        try client.identify(namespace: "shop", externalId: "customer")
+        await #expect(throws: Failure.offline) { try await client.sync() }
+    }
+    #expect(try !String(contentsOf: sandbox.stateFile(), encoding: .utf8).contains("first-proof"))
+    let client = try sandbox.client(proof: { _ in "second-proof" }) { request, proof in
+        #expect(await history.requests == [request])
+        #expect(proof == "second-proof")
+        return request.installed(account, version: 2)
+    }
+    try await client.sync()
+    #expect(client.owner?.uid == account)
+    #expect(client.pendingCount == 0)
+}
+
+@Test func logoutDoesNotWaitForAHangingLogin() async throws {
+    let sandbox = Sandbox()
+    let gate = Gate()
+    let history = Recorder()
+    let client = try sandbox.client(proof: { _ in
+        await gate.pause()
+        try await Task.sleep(nanoseconds: 20_000_000_000)
+        Issue.record("The replaced login was not cancelled")
+        return nil
+    }) { request, proof in
+        #expect(proof == nil)
+        await history.record(request)
+        return request.installed(version: request.operation == .enroll ? 1 : 2)
+    }
+    try client.identify(namespace: "shop", externalId: "customer")
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    await gate.release()
+    try client.logout()
+    try await client.sync()
+    try await sync.value
+    #expect(await history.operations == [.enroll, .logout])
+    #expect(client.owner?.ownershipVersion == 2)
+    #expect(!client.isIdentified)
+}
+
+@Test(arguments: ["alice", "bob"])
+func refusedLoginSignsOutUnlessItRepeatsTheCurrentAccount(customer: String) async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let transport: Transport = { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify, .refresh: return request.installed(account, version: 2)
+        case .logout: return request.installed(UUID(), version: 3)
+        case .membership: return .accepted
+        default: throw Failure.unexpected
+        }
+    }
+    do {
+        let client = try sandbox.client(proof: { _ in "mock-proof" }, transport: transport)
+        try client.identify(namespace: "shop", externalId: "alice")
+        try await client.sync()
+    }
+    let client = try sandbox.client(proof: { _ in nil }, transport: transport)
+    let login = InstallationOperation.identify(namespace: "shop", externalId: customer)
+    let news = InstallationOperation.membership(.publicTopic("news"), subscribed: true)
+    try client.identify(namespace: "shop", externalId: customer)
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    await #expect(throws: PushboyError.rejected(login)) { try await client.sync() }
+    try await client.sync()
+    #expect(client.isIdentified == (customer == "alice"))
+    #expect(await Array(history.operations.dropFirst(2)) == (customer == "alice" ? [news] : [.refresh, .logout]))
+}
+
+@Test func overtakenLoginCannotRestoreAnAccountOrApplyItsTopics() async throws {
+    let sandbox = Sandbox()
+    let gate = Gate()
+    let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify:
+            await gate.pause()
+            return request.installed(account, version: 2)
+        case .refresh: return request.installed(account, version: 2)
+        case .logout:
+            #expect(request.expectedOwnershipVersion == 2)
+            return request.installed(UUID(), version: 3)
+        default: throw Failure.unexpected
+        }
+    }
+    try client.identify(namespace: "shop", externalId: "alice")
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    try client.logout()
+    #expect(client.owner == nil)
+    await gate.release()
+    try await sync.value
+    #expect(!client.isIdentified)
+    #expect(client.owner?.ownershipVersion == 3)
+}
+
+@Test func logoutThatKeepsConflictingIsReportedAndStaysPending() async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let client = try sandbox.client { request, _ in
+        await history.record(request)
+        return request.operation == .logout ? .ownershipConflict : request.installed()
+    }
+    try client.logout()
+    await #expect(throws: PushboyError.ownershipConflict) { try await client.sync() }
+    #expect(await history.operations == [.enroll, .logout, .refresh, .logout])
+    #expect(client.pendingCount == 2)
+}
+
+private struct InvalidReply: Sendable, CustomTestStringConvertible {
+    typealias Change = @Sendable (PushboyClient) throws -> Void
+    typealias Reply = @Sendable (Request) -> Response
+
+    let testDescription: String
+    let change: Change
+    let reply: Reply
+
+    init(_ description: String, _ change: @escaping Change, _ reply: @escaping Reply) {
+        testDescription = description
+        self.change = change
+        self.reply = reply
+    }
+
+    static let logOut: Change = { try $0.logout() }
+    static let logIn: Change = { try $0.identify(namespace: "shop", externalId: "bob") }
+
+    static let all = [
+        InvalidReply("login that stays logged out", { try logOut($0); try logIn($0) }) { $0.installed(version: 3) },
+        InvalidReply("login that skips a version", logIn) { $0.installed(UUID(), version: 4) },
+        InvalidReply("logout that keeps the account", logOut) { $0.installed(account, version: 3) },
+        InvalidReply("logout that skips a version", logOut) { $0.installed(version: 4) }
+    ]
+}
+
+@Test(arguments: InvalidReply.all)
+private func invalidReplyLeavesTheRequestPending(_ invalid: InvalidReply) async throws {
+    let sandbox = Sandbox()
+    do {
+        let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+            request.operation == .enroll ? request.installed() : request.installed(account, version: 2)
+        }
+        try client.identify(namespace: "shop", externalId: "alice")
+        try await client.sync()
+    }
+    let history = Recorder()
+    let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+        await history.record(request)
+        return invalid.reply(request)
+    }
+    try invalid.change(client)
+    for _ in 1...2 {
+        await #expect(throws: PushboyError.invalidResponse) { try await client.sync() }
+        #expect(client.pendingCount == 1)
+    }
+    let attempts = await history.requests.suffix(2)
+    #expect(attempts.first == attempts.last)
+}
+
+@Test func changesFromManyThreadsAreAllKeptAndSentOnce() async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let client = try sandbox.client { request, _ in
+        await Task.yield()
+        try Task.checkCancellation()
+        await history.record(request)
+        return request.operation == .enroll ? request.installed() : .accepted
+    }
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for thread in 1...8 {
+            group.addTask {
+                for index in 1...25 {
+                    try client.setSubscription(.publicTopic("\(thread)-\(index)"), subscribed: true)
+                    if index.isMultiple(of: 5) { try await client.sync() }
+                }
+            }
+        }
+        try await group.waitForAll()
+    }
+    let operations = await history.operations
+    #expect(client.pendingCount == 0)
+    #expect(operations.count == 201)
+    #expect(Set(operations.map { "\($0)" }).count == 201)
+}
+
+@Test func repeatedOfflineLaunchesDoNotGrowTheQueue() async throws {
+    let sandbox = Sandbox()
+    do {
+        let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+            if request.operation == .enroll { return request.installed() }
+            throw Failure.offline
+        }
+        try client.identify(namespace: "shop", externalId: "alice")
+        await #expect(throws: Failure.offline) { try await client.sync() }
+    }
+    for _ in 1...3 {
+        let client = try sandbox.client(proof: { _ in "mock-proof" }) { _, _ in throw Failure.unexpected }
+        try client.identify(namespace: "shop", externalId: "bob")
+        try client.logout()
+        try client.logout()
+        try client.setSubscription(.publicTopic("news"), subscribed: true)
+        #expect(client.pendingCount == 3)
+    }
 }

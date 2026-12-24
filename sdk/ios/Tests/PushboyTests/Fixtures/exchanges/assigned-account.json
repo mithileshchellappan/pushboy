@@ -1,0 +1,32 @@
+[
+  {
+    "sender": "backend", "method": "POST", "path": "/v1/users",
+    "body": {"identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 201, "reply": {"uid": "$account", "kind": "identified"}
+  },
+  {
+    "sender": "backend", "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {"uid": "$account"},
+    "status": 201, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 1}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/identify",
+    "body": {"operationId": "$identify", "expectedOwnershipVersion": 1, "identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 1}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/logout",
+    "body": {"operationId": "$logout", "expectedOwnershipVersion": 1},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 2}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/logout",
+    "body": {"operationId": "$secondLogout", "expectedOwnershipVersion": 2},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 3}
+  }
+]

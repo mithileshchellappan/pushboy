@@ -26,6 +26,103 @@ import Testing
     #expect(client.installationId != original)
 }
 
+@Test func loginOvertakenByTheBackendIsReportedAndNotRepeated() async throws {
+    let recording = try Recording("stale-login")
+    let client = try recording.client()
+    try await client.sync()
+    try client.identify(namespace: "store", externalId: "customer")
+    await #expect(throws: PushboyError.ownershipConflict) { try await client.sync() }
+    #expect(client.owner == nil)
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.isIdentified)
+}
+
+@Test(arguments: [true, false])
+func loginWhoseReplyWasLostIsUndone(backendRefusesTheRetry: Bool) async throws {
+    let recording = try Recording("lost-login")
+    do {
+        let client = try recording.client()
+        try client.identify(namespace: "store", externalId: "customer")
+        await #expect(throws: Failure.offline) { try await client.sync() }
+    }
+    let client = try recording.client(proof: backendRefusesTheRetry ? nil : "mock-proof")
+    if backendRefusesTheRetry {
+        let login = InstallationOperation.identify(namespace: "store", externalId: "customer")
+        await #expect(throws: PushboyError.rejected(login)) { try await client.sync() }
+    } else {
+        try client.logout()
+    }
+    #expect(client.owner == nil)
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.owner?.ownershipVersion == 3)
+    #expect(!client.isIdentified)
+}
+
+@Test func lateLoginCannotTakeOverTheAccountTheHostReturnedTo() async throws {
+    let recording = try Recording("late-login")
+    let client = try recording.client()
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    try client.identify(namespace: "store", externalId: "other")
+    await #expect(throws: Failure.offline) { try await client.sync() }
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.isIdentified)
+}
+
+@Test func logoutFollowsAnAccountAssignedByTheBackend() async throws {
+    let recording = try Recording("stale-logout")
+    let client = try recording.client()
+    try await client.sync()
+    try client.logout()
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.owner?.ownershipVersion == 3)
+}
+
+@Test func accountAssignedBeforeEnrollmentCanIdentifyAndLogOut() async throws {
+    let recording = try Recording("assigned-account")
+    let client = try recording.client()
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    #expect(client.isIdentified)
+    for _ in 1...2 {
+        try client.logout()
+        try await client.sync()
+        #expect(!client.isIdentified)
+    }
+    #expect(await recording.isFinished)
+}
+
+@Test func deletedAccountRetiresTheInstallation() async throws {
+    let recording = try Recording("deleted-account")
+    let client = try recording.client()
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    try client.logout()
+    await #expect(throws: PushboyError.revoked) { try await client.sync() }
+    try client.startNewInstallation()
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(!client.isIdentified)
+}
+
+@Test func missingTopicIsReportedAndSkipped() async throws {
+    let recording = try Recording("topics")
+    let client = try recording.client()
+    let missing = InstallationOperation.membership(.publicTopic("missing"), subscribed: true)
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    try client.setSubscription(.publicTopic("missing"), subscribed: true)
+    try client.setSubscription(.publicTopic("news"), subscribed: false)
+    await #expect(throws: PushboyError.rejected(missing)) { try await client.sync() }
+    try await client.sync()
+    #expect(await recording.isFinished)
+}
+
 private actor Recording {
     private let sandbox = Sandbox()
     private var exchanges: [[String: Any]]
@@ -41,15 +138,17 @@ private actor Recording {
 
     var isFinished: Bool { exchanges.isEmpty }
 
-    nonisolated func client() throws -> PushboyClient {
-        try sandbox.client { request in try await self.respond(to: request) }
+    nonisolated func client(proof: String? = "mock-proof") throws -> PushboyClient {
+        try sandbox.client(proof: { _ in proof }) { request, _ in try await self.respond(to: request) }
     }
 
     private func respond(to request: Request) throws -> Response {
         let (status, reply) = try send(request.http())
-        switch status {
-        case 200, 201: return try .installation(decode(Installation.self, reply))
-        case 410: return .revoked
+        switch (request.operation, status) {
+        case (_, 200), (_, 201): return try .installation(decode(Installation.self, reply))
+        case (_, 204): return .accepted
+        case (_, 410): return .revoked
+        case (.identify, 409), (.logout, 409): return .ownershipConflict
         default: return .rejected
         }
     }
@@ -61,7 +160,7 @@ private actor Recording {
         match(recorded["method"], sent.method)
         match(path.segments, sent.path.segments)
         match(recorded["body"], sent.body)
-        if recorded["lost"] != nil { throw Failure.offline }
+        if recorded["lost"] != nil || recorded["delayed"] != nil { throw Failure.offline }
         return try (#require(recorded["status"] as? Int), recorded["reply"].map(fill))
     }
 
@@ -98,9 +197,24 @@ private extension Request {
     typealias HTTP = (method: String, path: String, body: [String: Any]?)
 
     func http() throws -> HTTP {
+        let installation = "/v1/devices/\(installationId.text)"
+        var body: [String: Any] = ["operationId": operationId.text]
+        body["expectedOwnershipVersion"] = expectedOwnershipVersion
         switch operation {
-        case .enroll: return ("PUT", "/v1/devices/\(installationId.text)", [:])
-        case .revoke: throw Failure.unexpected
+        case .enroll, .refresh:
+            return ("PUT", installation, [:])
+        case .identify(let namespace, let externalId):
+            body["identity"] = ["namespace": namespace, "externalId": externalId]
+            return ("POST", installation + "/identify", body)
+        case .logout:
+            return ("POST", installation + "/logout", body)
+        case .membership(let topic, let subscribed):
+            let name = switch topic {
+            case .publicTopic(let name), .privateTopic(let name): name
+            }
+            return (subscribed ? "PUT" : "DELETE", "/v1/users/\(owner?.uid.text ?? "")/topics/\(name)", nil)
+        case .revoke:
+            throw Failure.unexpected
         }
     }
 }

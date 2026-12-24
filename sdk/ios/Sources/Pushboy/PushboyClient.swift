@@ -1,22 +1,58 @@
 import Foundation
 
 public final class PushboyClient: Sendable {
+    private let hasProof: Bool
     private let claim: FileClaim
     private let store: InstallationStore
     private let synchronizer: Synchronizer
 
-    public init(publicAppKey: String, storageDirectory: URL? = nil, transport: @escaping Transport) throws {
+    public init(
+        publicAppKey: String, storageDirectory: URL? = nil,
+        proof: BackendProof? = nil, transport: @escaping Transport
+    ) throws {
         guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120 else { throw PushboyError.invalidInput }
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
         claim = try FileClaim(file)
         store = try InstallationStore(file)
-        synchronizer = Synchronizer(publicAppKey: publicAppKey, store: store, transport: transport)
+        hasProof = proof != nil
+        synchronizer = Synchronizer(publicAppKey: publicAppKey, store: store, proof: proof, transport: transport)
     }
 
     public var installationId: UUID { store.read(\.id) }
-    public var owner: Installation? { store.read(\.owner) }
+    public var owner: Installation? { store.read(\.confirmedOwner) }
+    public var isIdentified: Bool { store.read(\.isIdentified) }
     public var isRevoked: Bool { store.read(\.revocation) != nil }
     public var pendingCount: Int { store.read(\.pending.count) }
+
+    public func identify(namespace: String, externalId: String) throws {
+        guard namespace.isNonBlank, namespace.unicodeScalars.count <= 128, namespace.lowercased() != "legacy",
+              externalId.isNonBlank, externalId.unicodeScalars.count <= 512 else {
+            throw PushboyError.invalidInput
+        }
+        guard hasProof else { throw PushboyError.proofRequired }
+        try change { $0.changeOwner(.identify(namespace: namespace, externalId: externalId)) }
+    }
+
+    public func logout() throws {
+        try change { $0.changeOwner(.logout) }
+    }
+
+    public func setSubscription(_ topic: Topic, subscribed: Bool) throws {
+        try change { state in
+            let id: String
+            switch topic {
+            case .publicTopic(let name): id = name
+            case .privateTopic(let name):
+                guard state.isIdentified else { throw PushboyError.identificationRequired }
+                guard hasProof else { throw PushboyError.proofRequired }
+                id = name
+            }
+            guard id.isNonBlank, id.unicodeScalars.count <= 128, id != ".", id != ".." else {
+                throw PushboyError.invalidInput
+            }
+            state.setMembership(topic, subscribed: subscribed)
+        }
+    }
 
     public func revoke() throws {
         try store.update { $0.revoke() }
@@ -31,6 +67,13 @@ public final class PushboyClient: Sendable {
 
     public func sync() async throws {
         try await synchronizer.sync()
+    }
+
+    private func change(_ body: (inout InstallationState) throws -> Void) throws {
+        try store.update { state in
+            guard state.revocation == nil else { throw PushboyError.revoked }
+            try body(&state)
+        }
     }
 }
 
