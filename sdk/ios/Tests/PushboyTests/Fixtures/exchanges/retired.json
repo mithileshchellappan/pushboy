@@ -1,0 +1,21 @@
+[
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}, "lost": true
+  },
+  {
+    "sender": "backend", "method": "DELETE", "path": "/v1/users/$guest",
+    "status": 204
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 410
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$nextInstallation",
+    "body": {},
+    "status": 201, "reply": {"id": "$nextInstallation", "uid": "$nextGuest", "ownershipVersion": 1}
+  }
+]

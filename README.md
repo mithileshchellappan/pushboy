@@ -133,6 +133,33 @@ EOF
 
 </details>
 
+## iOS SDK
+
+The Swift package in [`sdk/ios`](sdk/ios) registers an app installation with Pushboy and keeps its state through lost connections and restarts. It supports iOS 15 or later and builds with Xcode 16 or later. It is a preview without a release. Accounts, topics and push tokens follow in [#150](https://github.com/mithileshchellappan/pushboy/issues/150). Add it to Xcode as a local package and test it with a mock transport. A built-in transport follows the [mobile API](https://github.com/mithileshchellappan/pushboy/issues/149).
+
+```swift
+let pushboy = try PushboyClient(
+    publicAppKey: "store-ios",
+    transport: { request in try await mock.respond(to: request) }
+)
+try await pushboy.sync()
+```
+
+Never put a Pushboy server key in an app.
+
+Create one client per app key at launch and keep it. Each change is saved on the device before its method returns. `sync()` sends what is saved, so call it at launch, after a change and when the network returns. It stops at the first error. An interrupted request is retried with the same operation ID, even after a restart. Overlapping calls share one run, so a `sync()` inside `transport` would wait for itself forever. Cancelling a caller does not stop the run.
+
+- **Reinstall:** state is kept in Application Support and left out of backups. A reinstalled app or restored phone normally enrolls as a new installation.
+- **Revoke:** `revoke()` retires the installation. After it syncs, `startNewInstallation()` enrolls again. A transport replies `.revoked` when Pushboy no longer knows the installation.
+- **Launch:** the initializer throws `.installationInUse` while another client uses the same app key. It throws a file error while the phone has not been unlocked since a restart, so try again after the unlock. Do not share the storage directory with an app extension.
+
+| Error from `sync()` | Cause | Next step |
+| --- | --- | --- |
+| `.rejected(operation)` | Pushboy refused this request. It stays queued. | Check the app key. |
+| `.revoked` | Pushboy revoked the installation. Each `sync()` reports it until the app responds. | Call `startNewInstallation()`. |
+| `.invalidResponse` | The transport returned a reply that does not fit the request. The request stays queued. | Fix the transport. |
+| An error from `transport`, or a file error | The outcome is unknown or could not be saved. | Call `sync()` later. |
+
 ## Architecture
 
 ```mermaid
