@@ -8,7 +8,7 @@ Immediate push jobs, scheduled promotions and Live Activity dispatches insert a 
 
 Each handoff is unique by `(lane, stage, dedupe_key)`. Its payload holds only the tenant and job or dispatch IDs. Normal push uses the same ID for the job, the notification and every queue offer.
 
-After commit, the API or scheduler offers immediate or newly due work to the bounded queue without waiting for space. The API returns HTTP 202 even when the queue is full. A master acknowledges a pending handoff before fanout. The relay leases pending handoffs to recover missed offers, including a crash after commit. Queue saturation leaves work pending. The in-memory queue admits one copy of a push job per process while its fanout or recipient tasks are active.
+After commit, the API or scheduler offers immediate or newly due work to the bounded queue without waiting for space. The API returns HTTP 202 even when the queue is full. A master acknowledges a pending handoff before fanout. The relay leases pending handoffs to recover missed offers, including a crash after commit. When the queue fills, the relay releases its leases on the blocked job and the rest of the unsubmitted batch. They stay pending for the next poll without consuming a retry. If the relay crashes, the leases expire after 30 seconds. The in-memory queue admits one copy of a push job per process while its fanout or recipient tasks are active.
 
 ## Recovery during push dispatch
 

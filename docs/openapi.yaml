@@ -1305,7 +1305,7 @@ paths:
     get:
       tags: [Notifications]
       summary: Read receipt states for a tenant notification job
-      description: Requires read scope. Receipts include pending recipients. Poll the job until it completes to read final outcomes.
+      description: Requires read scope. Receipts include pending recipients. New receipts can sort before a previously returned cursor. For complete results, restart pagination from the first page once the job completes.
       security:
         - TenantKey: []
       parameters:

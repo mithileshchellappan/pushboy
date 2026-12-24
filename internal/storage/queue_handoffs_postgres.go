@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
@@ -106,6 +107,24 @@ func (s *PostgresStore) ClaimPendingQueueHandoffs(ctx context.Context, lane, sta
 		handoffs = append(handoffs, h)
 	}
 	return handoffs, rows.Err()
+}
+
+func (s *PostgresStore) ReleasePushJobHandoffs(ctx context.Context, leaseOwner string, handoffs []QueueHandoff) error {
+	if strings.TrimSpace(leaseOwner) == "" || len(handoffs) == 0 {
+		return ErrInvalidTenantResource
+	}
+	ids := make([]uuid.UUID, len(handoffs))
+	for i := range handoffs {
+		ids[i] = handoffs[i].ID
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE queue_handoffs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = statement_timestamp()
+		WHERE id = ANY($1::uuid[]) AND lease_owner = $2 AND lease_expires_at > clock_timestamp()
+			AND lane = 'push' AND stage = 'job' AND status = 'PENDING'`, pq.Array(ids), leaseOwner)
+	if err != nil {
+		return fmt.Errorf("release push handoffs: %w", err)
+	}
+	return nil
 }
 
 func (s *PostgresStore) MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error {

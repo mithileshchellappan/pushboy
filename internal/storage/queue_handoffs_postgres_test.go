@@ -168,6 +168,45 @@ func TestPostgresQueueHandoffTransactionalInsertLeaseRetryAndPrune(t *testing.T)
 	}
 }
 
+func TestPostgresPushHandoffReleasePreservesAttemptsAndOwnership(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	user, err := store.CreateTenantUser(ctx, tenant, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		if _, err := store.CreateTenantUserJob(ctx, tenant, user.UID, &model.NotificationPayload{Title: "Overflow"}, PushSchedule{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim := func(owner string, count int) []QueueHandoff {
+		t.Helper()
+		rows, err := store.ClaimPendingQueueHandoffs(ctx, QueueLanePush, QueueStageJob, owner, time.Minute, 4)
+		if err != nil || len(rows) != count {
+			t.Fatalf("%s claimed %v, %v, want %d", owner, rows, err, count)
+		}
+		return rows
+	}
+	first := claim("relay-1", 4)
+	if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, first[1].DedupeKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleasePushJobHandoffs(ctx, "relay-1", first[1:]); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range claim("relay-2", 2) {
+		if row.AttemptCount != 0 || (row.ID != first[2].ID && row.ID != first[3].ID) {
+			t.Fatalf("unexpected reclaimed handoff: %+v", row)
+		}
+	}
+	if err := store.ReleasePushJobHandoffs(ctx, "relay-1", first[1:]); err != nil {
+		t.Fatal(err)
+	}
+	claim("relay-3", 0)
+}
+
 func TestPostgresQueueHandoffMigrationDownUp(t *testing.T) {
 	m, db := newTenantMigrationFixture(t)
 	requireHandoffTable := func(want bool) {

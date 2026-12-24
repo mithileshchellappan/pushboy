@@ -273,7 +273,7 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 			SELECT job_id, tenant_id, device_id, ownership_version, token_id, registration_id, registration_version,
 				provider_config_id, credential_version, normal_membership_id, user_uid, claim_id, status
 			FROM delivery_receipts
-			WHERE tenant_id = $1 AND job_id = $2 AND id = $3
+			WHERE tenant_id = $1 AND job_id IS NOT DISTINCT FROM $2 AND id = $3
 		), recipient AS MATERIALIZED (
 			SELECT r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
 				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id, j.status, j.expires_at,
@@ -351,7 +351,7 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 		status == model.NotificationJobStatusDispatched
 	result, err := tx.ExecContext(ctx, `
 		UPDATE delivery_receipts SET status = 'SENDING', claim_id = $4, claimed_at = COALESCE(claimed_at, clock_timestamp())
-		WHERE tenant_id = $1 AND job_id = $2 AND id = $3
+		WHERE tenant_id = $1 AND job_id IS NOT DISTINCT FROM $2 AND id = $3
 			AND ((status = 'PENDING' AND $5) OR (status = 'SENDING' AND claim_id = $4))`,
 		tenantID, jobID, receiptID, claimID, claimable)
 	if err != nil {
