@@ -540,10 +540,10 @@ paths:
       tags: [Notifications]
       summary: Send or schedule a notification to one tenant user
       description: |
-        Requires a backend key with send scope. The job records the user's current registrations
-        at acceptance. A disabled route or a known provider authorization failure produces a
-        SKIPPED receipt immediately, including for scheduled sends. Healthy routes proceed
-        and ownership is checked before each provider attempt.
+        Requires a backend key with send scope. Pushboy stores the user UID and payload,
+        then selects current registrations in pages when the job runs. A disabled route or
+        known provider authorization failure produces a SKIPPED receipt during selection.
+        Healthy routes proceed and ownership is checked before each provider attempt.
       security:
         - TenantKey: []
       requestBody:
@@ -1082,9 +1082,9 @@ paths:
         credentials advances the version under the same route ID. Omit enabled to
         preserve the current setting. Disabling alone keeps the version. To re-enable
         a route, supply credentials and enabled true. A stale version returns 409.
-        After rotation, queued or scheduled recipients still waiting to send under
-        the previous credential version are skipped with reason recipient_stale.
-        New sends use the existing device registration.
+        After rotation, recipients already selected under the previous credential
+        version are skipped with reason recipient_stale if still waiting to send.
+        Later selections use the new credentials with the existing registration.
         The entire JSON request is limited to 16 KiB. Oversized requests return 400.
       security: [{TenantKey: []}]
       requestBody:
@@ -1234,12 +1234,16 @@ paths:
       summary: Publish or schedule a normal push notification to a tenant topic
       description: |
         Requires send scope. Percent-encode the topic ID as a single path segment.
-        The job snapshots active registrations of users subscribed to the normal lane
-        at acceptance, including for scheduled sends. Disabled routes and routes with
-        known authorization failures produce SKIPPED receipts at acceptance. Before each
-        provider attempt, Pushboy checks that the registration and original normal
-        subscription are still eligible. An existing topic with no recipients can still
-        return a job. Use the job ID to read its status and receipts.
+        When the job runs, Pushboy selects active registrations of normal subscribers
+        in pages ordered by user UID and device ID. Changes ahead of the cursor can
+        affect later pages. The scan never goes back for new members behind the cursor.
+        Recreating a topic with the same ID does not transfer pending jobs.
+        Each installation and each token on a given provider route can be selected
+        only once per job, even if the first selection was skipped.
+        Disabled routes and routes with known authorization failures produce SKIPPED
+        receipts during selection. Before each provider attempt, Pushboy checks that
+        the registration and original normal subscription are still eligible.
+        A topic with no recipients can still return a job.
       security:
         - TenantKey: []
       requestBody:
@@ -1301,7 +1305,7 @@ paths:
     get:
       tags: [Notifications]
       summary: Read receipt states for a tenant notification job
-      description: Requires read scope. Receipts include pending recipients. Poll the job until it completes to read final outcomes.
+      description: Requires read scope. Receipts include pending recipients. New receipts can sort before a previously returned cursor. For complete results, restart pagination from the first page once the job completes.
       security:
         - TenantKey: []
       parameters:
@@ -2264,14 +2268,14 @@ components:
         ttl:
           type: integer
           minimum: 0
-          description: Seconds until expiration.
+          description: Provider time to live in seconds, independent of the job deadline.
         thread_id:
           type: string
         category:
           type: string
 
     SendNotificationRequest:
-      description: A single JSON object up to 16 KiB. Top-level field names are case-sensitive. Unknown or repeated top-level fields are rejected.
+      description: A single JSON object up to 16 KiB. Top-level field names are case-sensitive. Unknown or repeated top-level fields and the reserved data.notification_id key are rejected.
       unevaluatedProperties: false
       allOf:
         - $ref: "#/components/schemas/NotificationPayload"
@@ -2281,7 +2285,20 @@ components:
               type: string
               minLength: 1
               format: date-time
-              description: Future RFC3339 timestamp. Omit for immediate delivery.
+              description: Future RFC3339 timestamp. Omit for immediate dispatch.
+            expires_at:
+              type: string
+              format: date-time
+              description: |
+                Optional future RFC3339 deadline for new provider attempts. It must
+                follow scheduled_at when present. Both times use microsecond precision.
+                Expiry before dispatch fails the job. Pending recipients skipped due
+                to expiry receive reason expired. This cannot recall a provider request.
+            data:
+              type: object
+              propertyNames:
+                not:
+                  const: notification_id
         - anyOf:
             - required: [title]
               properties:
@@ -2300,13 +2317,19 @@ components:
 
     QueuedJobResponse:
       type: object
-      required: [status, job_id]
+      required: [status, job_id, notification_id]
       properties:
         status:
           type: string
-          example: queued
+          enum: [queued, scheduled]
         job_id:
           type: string
+          format: uuid
+          example: 018f7b7a-a9b7-7a22-9d6f-6fb3c9b6b9c0
+        notification_id:
+          type: string
+          format: uuid
+          description: Same as job_id. Stable across retries of this job. Each new POST creates a new ID.
           example: 018f7b7a-a9b7-7a22-9d6f-6fb3c9b6b9c0
 
     TenantUser:
@@ -2509,10 +2532,13 @@ components:
 
     PublishJob:
       type: object
-      required: [ID, Status, TotalCount, SuccessCount, FailureCount, CreatedAt]
+      required: [ID, NotificationID, Status, TotalCount, SuccessCount, FailureCount, CreatedAt]
       properties:
         ID:
           type: string
+        NotificationID:
+          type: string
+          description: Same as ID and the notification_id returned at acceptance.
         TopicID:
           type: string
           description: Topic ID for a topic publish. Empty for direct user sends.
@@ -2529,11 +2555,12 @@ components:
           enum: [QUEUED, SCHEDULED, IN_PROGRESS, DISPATCHED, COMPLETED, FAILED]
         TotalCount:
           type: integer
+          description: Registrations selected so far. Starts at zero and grows during dispatch.
         SuccessCount:
           type: integer
         SkippedCount:
           type: integer
-          description: Recipients skipped because their provider route was unavailable at acceptance or their eligibility changed before delivery.
+          description: Recipients skipped due to an unavailable route, changed eligibility or job expiry.
         UnknownCount:
           type: integer
           description: Submissions whose provider outcome could not be confirmed.
@@ -2545,6 +2572,10 @@ components:
           type: string
         ScheduledAt:
           type: string
+          description: UTC timestamp or an empty string for immediate jobs.
+        ExpiresAt:
+          type: string
+          description: UTC deadline or an empty string when omitted.
 
     PaginatedPublishJobs:
       type: object

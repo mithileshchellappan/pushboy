@@ -19,6 +19,7 @@ var ErrTenantPushPublicationAcknowledgement = errors.New("tenant push publicatio
 type tenantPushFanoutStore interface {
 	AcknowledgeTenantPushJobPublication(ctx context.Context, tenantID uuid.UUID, jobID string) error
 	GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error)
+	ScanTenantPushPage(ctx context.Context, tenantID uuid.UUID, jobID string, limit int) ([]string, bool, error)
 	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
 }
 
@@ -32,11 +33,28 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 		return fmt.Errorf("%w: %w", ErrTenantPushPublicationAcknowledgement, err)
 	}
 	cursor := ""
-	for {
+	scanSize := min(batchSize, 256)
+	replay, done := true, false
+	for !done {
 		var ids []string
 		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
 			var err error
-			ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+			if replay {
+				ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+				if err == nil {
+					replay = len(ids) == batchSize
+					if replay {
+						cursor = ids[len(ids)-1]
+					}
+				}
+			} else {
+				ids, done, err = store.ScanTenantPushPage(ctx, job.TenantID, job.ID, scanSize)
+				if err != nil {
+					cursor, replay, done = "", true, false
+				} else {
+					scanSize = 2048
+				}
+			}
 			return err
 		})
 		if err != nil {
@@ -47,10 +65,6 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 				return err
 			}
 		}
-		if len(ids) < batchSize {
-			break
-		}
-		cursor = ids[len(ids)-1]
 	}
 	return storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
 		return store.FinalizeTenantJobDispatch(ctx, job.TenantID, job.ID)
@@ -84,11 +98,13 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 		return err
 	}
 	var admittedRegistrationVersion int64
+	var expired bool
 	if err == nil {
 		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
 			current, e := checkTenantPushRecipient(ctx, store, job, id, claimID)
 			switch {
 			case errors.Is(e, storage.ErrTenantPushRecipientStale), errors.Is(e, storage.ErrTenantPushRecipientDone):
+				expired = errors.Is(e, storage.ErrTenantPushExpired)
 				return model.ErrProviderAdmission
 			case e != nil:
 				return model.ErrProviderAdmissionCheck
@@ -114,6 +130,9 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	case errors.Is(err, storage.ErrTenantPushRecipientStale), errors.Is(err, model.ErrProviderAdmission):
 		receipt.Status = model.DeliveryStatusSkipped
 		receipt.StatusReason = model.TenantPushReasonRecipientStale
+		if expired || errors.Is(err, storage.ErrTenantPushExpired) {
+			receipt.StatusReason = model.TenantPushReasonExpired
+		}
 	case errors.Is(err, model.ErrProviderOutcomeUnknown):
 		receipt.Status = model.DeliveryStatusUnknown
 		receipt.StatusReason = model.TenantPushReasonDeliveryUnknown

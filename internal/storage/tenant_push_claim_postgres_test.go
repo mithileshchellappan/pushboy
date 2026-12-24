@@ -175,10 +175,11 @@ func TestPostgresPushClaimGenerationsAndScope(t *testing.T) {
 	if _, err := store.ClaimPush(ctx, tenant, target.ID, staleTarget, currentClaim); !errors.Is(err, ErrPushRegistrationConflict) {
 		t.Fatalf("claim with stale target registration: %v", err)
 	}
-	job, err := store.CreateTenantUserJob(ctx, tenant, target.UID, &model.NotificationPayload{Title: "Before claim"}, nil)
+	job, err := store.CreateTenantUserJob(ctx, tenant, target.UID, &model.NotificationPayload{Title: "Before claim"}, PushSchedule{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	scanTenantPushJob(t, store, tenant, job.ID, 3)
 	recipients, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 4)
 	if err != nil || len(recipients) != 3 {
 		t.Fatalf("recipients before claim: %+v, %v", recipients, err)

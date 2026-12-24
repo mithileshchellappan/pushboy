@@ -114,7 +114,7 @@ func publish(tenant int, topic, title string, count int, due time.Time) *campaig
 	return j
 }
 
-func enroll(route string, i int) {
+func enroll(route, topicID string, i int) {
 	device := "devices/" + uuid.NewString()
 	var user struct{ UID string }
 	check(request(1, "PUT", device, map[string]string{"os": "iOS", "notificationPermission": "authorized"}, &user))
@@ -123,7 +123,7 @@ func enroll(route string, i int) {
 		"token": fmt.Sprintf("%08x%056x", 1, 1<<31+i),
 	}, nil))
 	path := "users/" + user.UID + "/topics"
-	for _, topic := range []string{"all", "new"} {
+	for _, topic := range []string{topicID, "new"} {
 		check(request(1, "PUT", path+"/"+topic+"?lane=normal", nil, nil))
 	}
 	var memberships []struct {
@@ -131,7 +131,7 @@ func enroll(route string, i int) {
 		NormalSubscribedAt *time.Time
 	}
 	check(request(1, "GET", path, nil, &memberships))
-	if len(memberships) != 2 || memberships[0].TopicID != "all" || memberships[1].TopicID != "new" || memberships[0].NormalSubscribedAt == nil || memberships[1].NormalSubscribedAt == nil {
+	if len(memberships) != 2 || memberships[0].TopicID != topicID || memberships[1].TopicID != "new" || memberships[0].NormalSubscribedAt == nil || memberships[1].NormalSubscribedAt == nil {
 		log.Fatal("membership mismatch")
 	}
 }
@@ -198,10 +198,12 @@ func run(scenario string) {
 	go func() { log.Fatal(server.ServeTLS(ln, "/lab/root.pem", "/lab/keys/test.key")) }()
 	var submits sync.WaitGroup
 	var jobs []*campaign
+	enrollmentTopic := "all"
 	switch scenario {
 	case "solo":
 		jobs = append(jobs, publish(2, "all", "solo", 5000, time.Time{}))
 	case "full":
+		enrollmentTopic = "burst"
 		jobs = append(jobs, publish(1, "all", "million", 1000000, time.Time{}))
 	default:
 		jobs = make([]*campaign, 12)
@@ -225,7 +227,11 @@ func run(scenario string) {
 		for i := range latencies {
 			scheduled := anchor.Add(time.Duration(i) * 50 * time.Millisecond)
 			time.Sleep(time.Until(scheduled))
-			go func() { defer enrollments.Done(); enroll(route, i+1); latencies[i] = time.Since(scheduled) }()
+			go func() {
+				defer enrollments.Done()
+				enroll(route, enrollmentTopic, i+1)
+				latencies[i] = time.Since(scheduled)
+			}()
 		}
 	}()
 	if scenario == "mixed" {

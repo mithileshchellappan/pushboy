@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -18,7 +19,37 @@ import (
 )
 
 type PostgresStore struct {
-	db *sql.DB
+	db            *sql.DB
+	pushPage      pushStatement
+	pushRecipient pushStatement
+	pushAdmission pushStatement
+}
+
+type pushStatement struct {
+	mu   sync.Mutex
+	stmt *sql.Stmt
+}
+
+func (q *pushStatement) prepare(ctx context.Context, db *sql.DB, query string) (*sql.Stmt, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stmt == nil {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		q.stmt = stmt
+	}
+	return q.stmt, nil
+}
+
+func (q *pushStatement) close() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stmt == nil {
+		return nil
+	}
+	return q.stmt.Close()
 }
 
 func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*PostgresStore, error) {
@@ -133,6 +164,7 @@ func scanPublishJob(scanner interface{ Scan(dest ...any) error }) (*PublishJob, 
 		&tenantID,
 		&job.SkippedCount,
 		&job.UnknownCount,
+		&job.ExpiresAt,
 	)
 	if err != nil {
 		return nil, err
@@ -157,6 +189,18 @@ func scanPublishJob(scanner interface{ Scan(dest ...any) error }) (*PublishJob, 
 
 const ScheduledJobsBatchLimit = 500
 
+func (s *PostgresStore) NextScheduledPush(ctx context.Context) (time.Duration, bool, error) {
+	var next, now time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT scheduled_at, statement_timestamp() FROM publish_jobs
+		WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at IS NOT NULL
+		ORDER BY scheduled_at LIMIT 1`).Scan(&next, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return next.Sub(now), err == nil, err
+}
+
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
 	query := `
 		WITH promoted AS (
@@ -167,7 +211,7 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 				LIMIT $1
 				FOR UPDATE SKIP LOCKED
 			) RETURNING id, COALESCE(tenant_topic_id, '') AS tenant_topic_id, COALESCE(user_uid::text, '') AS user_uid_text, payload,
-				status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+				status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
 		), handoffs AS (
 			INSERT INTO queue_handoffs (id, tenant_id, lane, stage, dedupe_key, payload, status, attempt_count, max_attempts, next_attempt_at)
 			SELECT gen_random_uuid(), p.tenant_id, 'push', 'job', p.id,
@@ -177,7 +221,7 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 			ON CONFLICT (lane, stage, dedupe_key) DO NOTHING
 		)
 		SELECT id, tenant_topic_id, user_uid_text, payload,
-			status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+			status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
 		FROM promoted`
 
 	rows, err := s.db.QueryContext(ctx, query, ScheduledJobsBatchLimit, DefaultQueueHandoffMaxAttempts)
@@ -201,5 +245,5 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 }
 
 func (s *PostgresStore) Close() error {
-	return s.db.Close()
+	return errors.Join(s.pushPage.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
 }

@@ -97,7 +97,7 @@ func (s *PostgresStore) applyTenantPushJobSuccesses(ctx context.Context, tenantI
 		), counts AS (
 			SELECT count(*) AS added FROM succeeded
 		), settlement AS (
-			SELECT c.added, j.completed_at IS NULL AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
+			SELECT c.added, j.completed_at IS NULL AND j.status IN ('IN_PROGRESS', 'DISPATCHED', 'FAILED') AND (j.scan_complete OR j.status = 'FAILED')
 				AND j.total_count - (j.success_count::bigint + j.failure_count + j.skipped_count + j.unknown_count)
 					BETWEEN 1 AND c.added AS complete
 			FROM publish_jobs j CROSS JOIN counts c
@@ -143,7 +143,7 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 	}
 
 	if receipt.InvalidateRegistration && reason == model.TenantPushReasonInvalidRegistration && receipt.AdmittedRegistrationVersion > 0 {
-		current, err := readTenantPushRecipient(ctx, tx, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, true)
+		current, err := scanTenantPushAttempt(tx.QueryRowContext(ctx, tenantPushInvalidationSelect, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID), receipt.TenantID)
 		if err != nil && !errors.Is(err, ErrTenantPushRecipientStale) {
 			return err
 		}
@@ -196,6 +196,9 @@ func lockTenantPushOutcomeJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUI
 func tenantPushReceiptResult(receipt model.DeliveryReceipt) (model.DeliveryStatus, string) {
 	switch receipt.Status {
 	case model.DeliveryStatusSkipped:
+		if receipt.StatusReason == model.TenantPushReasonExpired {
+			return receipt.Status, receipt.StatusReason
+		}
 		return receipt.Status, model.TenantPushReasonRecipientStale
 	case model.DeliveryStatusUnknown:
 		return receipt.Status, model.TenantPushReasonDeliveryUnknown

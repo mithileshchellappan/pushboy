@@ -4,10 +4,19 @@ Pushboy persists accepted work, queue handoff instructions, recipient claims, an
 
 ## Transactional Queue Handoff (`queue_handoffs`)
 
-- **Atomic commit:** Accepted immediate tenant push jobs, scheduled-to-queued promotions (`GetScheduledJobs`), and Live Activity dispatches insert a `PENDING` row into `queue_handoffs` in the **same PostgreSQL transaction** as the domain row.
-- **Stable identities:** Pushboy persists a single job-stage handoff per push job or Live Activity dispatch, keyed by `(lane, stage, dedupe_key)`. Normal push uses the job ID as its queue message ID on every publication path. The current in-memory queue admits one copy of a push job per process while its fanout or recipient tasks are active. A later recovery can republish the same job.
-- **No secrets in queue payloads:** `queue_handoffs.payload` stores only identifiers (`jobId` / `dispatchId` and `tenantId`); provider credentials and raw device tokens are never copied into queue payloads.
-- **Publication leases:** For normal push, the API, scheduler, and relay acquire a lease before publishing a pending handoff. The API returns the job ID once acceptance is durable, including when a queue publication attempt needs a retry. A master acknowledges a pending handoff before fanout so a lost publisher acknowledgement cannot cause a relay to fail work the master has already started.
+Immediate push jobs, scheduled promotions and Live Activity dispatches insert a `PENDING` handoff in the same PostgreSQL transaction as the job or dispatch. A scheduled push wakes the scheduler after commit. The scheduler checks the next deadline against the database clock and promotes due jobs in batches of up to 500.
+
+Each handoff is unique by `(lane, stage, dedupe_key)`. Its payload holds only the tenant and job or dispatch IDs. Normal push uses the same ID for the job, the notification and every queue offer.
+
+After commit, the API or scheduler offers immediate or newly due work to the bounded queue without waiting for space. The API returns HTTP 202 even when the queue is full. A master acknowledges a pending handoff before fanout. The relay leases pending handoffs to recover missed offers, including a crash after commit. When the queue fills, the relay releases its leases on the blocked job and the rest of the unsubmitted batch. They stay pending for the next poll without consuming a retry. If the relay crashes, the leases expire after 30 seconds. The in-memory queue admits one copy of a push job per process while its fanout or recipient tasks are active.
+
+## Recovery during push dispatch
+
+A new job starts with zero selected recipients. Each page commits its receipts and scan cursor together. A worker recovering an acknowledged job first queues any pending receipts and resumes an unfinished scan, even if it has no receipts yet. An empty audience completes once the scan ends.
+
+The first receipt for an installation or provider endpoint wins, even if skipped. Moving a token to a new installation on the same route during a scan cannot produce a second receipt for that endpoint. Changing accounts or replacing the token on the same installation cannot produce a second receipt for that installation.
+
+Expiry stops new attempts. A job that expires before dispatch fails. Pending receipts skipped on expiry record `expired`. Requests already in flight can still settle.
 
 ## Stage Acknowledgements, Bounded Retries & Dead-Lettering
 
@@ -15,7 +24,7 @@ Pushboy persists accepted work, queue handoff instructions, recipient claims, an
   - Masters and senders call `Ack` only after fanout/dispatch succeeds, and `Nack` on non-shutdown failures (keeping scheduler tracking reservations alive until final settlement).
   - `OutcomeWorker` calls `Ack` only after PostgreSQL commits the outcome batch, and `Nack`s items that exhaust local flush retries or are evicted from the retry buffer.
 - **Bounded retries & dead-lettering:**
-  - Failed publications are retried with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). If a `QUEUED` or `IN_PROGRESS` normal push job exhausts publication retries with unclaimed recipients, the same transaction records `DEAD_LETTERED`, moves the job to `FAILED`, and marks pending receipts `SKIPPED` with `enqueue_failed`. In-flight claims can still record outcomes, and the job records its completion time once every receipt settles.
+  - Failed publications are retried with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). If a `QUEUED` or `IN_PROGRESS` normal push job exhausts publication retries with an unfinished scan or unclaimed recipients, the same transaction records `DEAD_LETTERED`, moves the job to `FAILED`, and marks pending receipts `SKIPPED` with `enqueue_failed`. In-flight claims can still record outcomes, and the job records its completion time once every receipt settles.
   - A `DISPATCHED` normal push job has finished fanout and may still have `PENDING` receipts. If its publication retries exhaust, the relay reconciles the handoff as `PUBLISHED`, preserving those receipts for normal dispatch or recovery.
   - `MemoryPipeline` retries `Nack`ed deliveries on a non-blocking retry queue up to `MaxAttempts` before invoking `OnDeadLetter`.
 - The relay prunes published handoffs older than 24 hours in the background. After a full pass of 10,000 rows it checks again in five seconds. Otherwise it checks every five minutes. Pending and dead-lettered handoffs stay available for recovery.

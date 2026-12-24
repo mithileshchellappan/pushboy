@@ -157,7 +157,11 @@ func (a PrivateLAAttempt) MatchesAdmission(current PrivateLAAttempt) bool {
 		a.SupportsBroadcastChannels == current.SupportsBroadcastChannels
 }
 
-func readPrivateLAAttempt(ctx context.Context, db tenantPushRecipientReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, startOutcome bool) (PrivateLAAttempt, error) {
+type privateLAAttemptReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readPrivateLAAttempt(ctx context.Context, db privateLAAttemptReader, tenantID uuid.UUID, dispatchID, receiptID string, claimID uuid.UUID, startOutcome bool) (PrivateLAAttempt, error) {
 	var attempt PrivateLAAttempt
 	attempt.ProviderRef.TenantID = tenantID
 	attempt.Job.TenantID = tenantID
