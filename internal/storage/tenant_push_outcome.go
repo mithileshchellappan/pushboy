@@ -196,6 +196,9 @@ func lockTenantPushOutcomeJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUI
 func tenantPushReceiptResult(receipt model.DeliveryReceipt) (model.DeliveryStatus, string) {
 	switch receipt.Status {
 	case model.DeliveryStatusSkipped:
+		if receipt.StatusReason == model.TenantPushReasonExpired {
+			return receipt.Status, receipt.StatusReason
+		}
 		return receipt.Status, model.TenantPushReasonRecipientStale
 	case model.DeliveryStatusUnknown:
 		return receipt.Status, model.TenantPushReasonDeliveryUnknown

@@ -15,6 +15,7 @@ import (
 
 var (
 	ErrTenantPushRecipientStale = errors.New("tenant push recipient changed")
+	ErrTenantPushExpired        = fmt.Errorf("%w: job expired", ErrTenantPushRecipientStale)
 	ErrTenantPushRecipientDone  = errors.New("tenant push recipient already claimed or finished")
 )
 
@@ -264,9 +265,10 @@ var (
 )
 
 func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
-	eligible := ""
+	eligible, expired := "", "false"
 	if membershipFilter != "" {
-		eligible = "WHERE status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED') AND (expires_at IS NULL OR expires_at > clock_timestamp())"
+		eligible = "WHERE status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')"
+		expired = "expires_at IS NOT NULL AND expires_at <= clock_timestamp()"
 	}
 	return fmt.Sprintf(`
 		WITH receipt AS MATERIALIZED (
@@ -305,18 +307,22 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 			SELECT r.* FROM route r JOIN tenants a ON a.id = r.tenant_id AND a.disabled_at IS NULL
 			%s
 		)
-		SELECT token, platform, id, credential_version, registration_version FROM admitted
-		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock, eligible)
+		SELECT token, platform, id, credential_version, registration_version, %s FROM admitted
+		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock, expired, eligible)
 }
 
 func scanTenantPushAttempt(row *sql.Row, tenantID uuid.UUID) (TenantPushAttempt, error) {
 	attempt := TenantPushAttempt{ProviderRef: model.ProviderRef{TenantID: tenantID}}
-	err := row.Scan(&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion, &attempt.RegistrationVersion)
+	var expired bool
+	err := row.Scan(&attempt.Token, &attempt.Platform, &attempt.ProviderRef.RouteID, &attempt.CredentialVersion, &attempt.RegistrationVersion, &expired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TenantPushAttempt{}, ErrTenantPushRecipientStale
 	}
 	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("check tenant push recipient: %w", err)
+	}
+	if expired {
+		return TenantPushAttempt{}, ErrTenantPushExpired
 	}
 	return attempt, nil
 }

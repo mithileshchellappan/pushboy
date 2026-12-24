@@ -175,7 +175,7 @@ func TestPostgresPushExpiresAcrossRecovery(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, "UPDATE publish_jobs SET expires_at = now() - interval '1 minute' WHERE id = $1", job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); !errors.Is(err, ErrTenantPushRecipientStale) {
+	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); !errors.Is(err, ErrTenantPushExpired) {
 		t.Fatalf("expired admission = %v", err)
 	}
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[1], uuid.New()); !errors.Is(err, ErrTenantPushRecipientDone) {
@@ -187,8 +187,12 @@ func TestPostgresPushExpiresAcrossRecovery(t *testing.T) {
 	if page, done, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 2); err != nil || !done || len(page) != 0 {
 		t.Fatalf("expired scan = %v, %v, %v", page, done, err)
 	}
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{TenantID: tenant, JobID: job.ID, ID: ids[0], ClaimID: claim, Status: model.DeliveryStatusSkipped}}); err != nil {
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{TenantID: tenant, JobID: job.ID, ID: ids[0], ClaimID: claim, Status: model.DeliveryStatusSkipped, StatusReason: model.TenantPushReasonExpired}}); err != nil {
 		t.Fatal(err)
+	}
+	receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 3)
+	if err != nil || len(receipts) != 2 || receipts[0].StatusReason != model.TenantPushReasonExpired || receipts[1].StatusReason != model.TenantPushReasonExpired {
+		t.Fatalf("expired receipts = %+v, %v", receipts, err)
 	}
 	settled, err := store.GetTenantJob(ctx, tenant, job.ID)
 	if err != nil || settled.Status != model.NotificationJobStatusFailed || settled.SkippedCount != 2 || settled.TotalCount != 2 || settled.CompletedAt == nil {

@@ -98,11 +98,13 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 		return err
 	}
 	var admittedRegistrationVersion int64
+	var expired bool
 	if err == nil {
 		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
 			current, e := checkTenantPushRecipient(ctx, store, job, id, claimID)
 			switch {
 			case errors.Is(e, storage.ErrTenantPushRecipientStale), errors.Is(e, storage.ErrTenantPushRecipientDone):
+				expired = errors.Is(e, storage.ErrTenantPushExpired)
 				return model.ErrProviderAdmission
 			case e != nil:
 				return model.ErrProviderAdmissionCheck
@@ -128,6 +130,9 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	case errors.Is(err, storage.ErrTenantPushRecipientStale), errors.Is(err, model.ErrProviderAdmission):
 		receipt.Status = model.DeliveryStatusSkipped
 		receipt.StatusReason = model.TenantPushReasonRecipientStale
+		if expired || errors.Is(err, storage.ErrTenantPushExpired) {
+			receipt.StatusReason = model.TenantPushReasonExpired
+		}
 	case errors.Is(err, model.ErrProviderOutcomeUnknown):
 		receipt.Status = model.DeliveryStatusUnknown
 		receipt.StatusReason = model.TenantPushReasonDeliveryUnknown
