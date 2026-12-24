@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -12,7 +13,7 @@ import (
 )
 
 type schedulerStore interface {
-	PushJobHandoffStore
+	NextScheduledPush(context.Context) (time.Duration, bool, error)
 	GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error)
 	GetRecoverableTenantPushJobs(ctx context.Context, minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
 	ReconcileTenantPushJobs(ctx context.Context, claimTimeout, minSettleAge time.Duration, limit int) error
@@ -47,10 +48,16 @@ type pushJobSubmission struct {
 	err  error
 }
 
+type PushJobPipeline interface {
+	pipeline.Pipeline[model.JobItem]
+	TrySubmitWithID(context.Context, string, model.JobItem) error
+}
+
 type Scheduler struct {
 	store         schedulerStore
-	jobPipeline   pipeline.Pipeline[model.JobItem]
+	jobPipeline   PushJobPipeline
 	stopChan      chan struct{}
+	wakeScheduled chan struct{}
 	interval      int
 	claimTimeout  time.Duration
 	submitTimeout time.Duration
@@ -61,7 +68,7 @@ type Scheduler struct {
 	tracked map[string]*pushJobProgress
 }
 
-func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], interval int) *Scheduler {
+func New(store schedulerStore, jobPipeline PushJobPipeline, interval int) *Scheduler {
 	if interval < 1 {
 		interval = 1
 	}
@@ -71,6 +78,7 @@ func New(store schedulerStore, jobPipeline pipeline.Pipeline[model.JobItem], int
 		claimTimeout:  minPushClaimTimeout,
 		submitTimeout: recoverySubmitTimeout,
 		stopChan:      make(chan struct{}),
+		wakeScheduled: make(chan struct{}, 1),
 		tracked:       make(map[string]*pushJobProgress),
 	}
 	scheduler.jobPipeline = &trackedJobPipeline{scheduler: scheduler, next: jobPipeline}
@@ -84,13 +92,13 @@ func (s *Scheduler) SetClaimTimeout(timeout time.Duration) {
 	s.claimTimeout = timeout
 }
 
-func (s *Scheduler) JobPipeline() pipeline.Pipeline[model.JobItem] {
+func (s *Scheduler) JobPipeline() PushJobPipeline {
 	return s.jobPipeline
 }
 
 type trackedJobPipeline struct {
 	scheduler *Scheduler
-	next      pipeline.Pipeline[model.JobItem]
+	next      PushJobPipeline
 }
 
 func (p *trackedJobPipeline) Submit(ctx context.Context, item model.JobItem) error {
@@ -98,6 +106,14 @@ func (p *trackedJobPipeline) Submit(ctx context.Context, item model.JobItem) err
 }
 
 func (p *trackedJobPipeline) SubmitWithID(ctx context.Context, _ string, item model.JobItem) error {
+	return p.submit(ctx, item, true)
+}
+
+func (p *trackedJobPipeline) TrySubmitWithID(ctx context.Context, _ string, item model.JobItem) error {
+	return p.submit(ctx, item, false)
+}
+
+func (p *trackedJobPipeline) submit(ctx context.Context, item model.JobItem, wait bool) error {
 	s := p.scheduler
 	s.mu.Lock()
 	progress := s.tracked[item.ID]
@@ -107,6 +123,14 @@ func (p *trackedJobPipeline) SubmitWithID(ctx context.Context, _ string, item mo
 	}
 	if current := progress.submission; current != nil {
 		s.mu.Unlock()
+		if !wait {
+			select {
+			case <-current.done:
+				return current.err
+			default:
+				return pipeline.ErrFull
+			}
+		}
 		select {
 		case <-current.done:
 			return current.err
@@ -120,7 +144,11 @@ func (p *trackedJobPipeline) SubmitWithID(ctx context.Context, _ string, item mo
 	progress.cooldownUntil = time.Time{}
 	s.mu.Unlock()
 
-	submission.err = p.next.SubmitWithID(ctx, item.ID, item)
+	if wait {
+		submission.err = p.next.SubmitWithID(ctx, item.ID, item)
+	} else {
+		submission.err = p.next.TrySubmitWithID(ctx, item.ID, item)
+	}
 	s.mu.Lock()
 	if submission.err != nil && progress.submission == submission {
 		progress.submission = nil
@@ -229,7 +257,8 @@ func (s *Scheduler) stopping(ctx context.Context) bool {
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
-	s.wg.Add(1)
+	s.wg.Add(2)
+	go s.runScheduled(ctx)
 	go func() {
 		defer s.wg.Done()
 		ticker := time.NewTicker(time.Duration(s.interval) * time.Second)
@@ -248,7 +277,6 @@ func (s *Scheduler) Start(ctx context.Context) {
 				if s.stopping(ctx) {
 					return
 				}
-				s.processScheduledJobs(ctx)
 				if !historicalHandoffsRepaired {
 					historicalHandoffsRepaired = s.repairDeadLetteredPushHandoffs(ctx)
 				}
@@ -270,21 +298,62 @@ func (s *Scheduler) Stop() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) processScheduledJobs(ctx context.Context) {
+func (s *Scheduler) NotifyScheduledPush() {
+	select {
+	case s.wakeScheduled <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Scheduler) runScheduled(ctx context.Context) {
+	defer s.wg.Done()
+	interval := time.Duration(s.interval) * time.Second
+	for !s.stopping(ctx) {
+		wait := interval
+		delay, found, err := s.store.NextScheduledPush(ctx)
+		switch {
+		case err != nil:
+			if !s.stopping(ctx) {
+				log.Printf("Error checking next scheduled push: %v", err)
+			}
+		case found && delay <= 0:
+			promoted, err := s.processScheduledJobs(ctx)
+			if err != nil {
+				log.Printf("Error starting scheduled jobs: %v", err)
+			} else if promoted {
+				continue
+			} else {
+				wait = 200 * time.Millisecond
+			}
+		case found:
+			wait = min(delay, interval)
+		}
+		select {
+		case <-time.After(wait):
+		case <-s.wakeScheduled:
+		case <-s.stopChan:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Scheduler) processScheduledJobs(ctx context.Context) (bool, error) {
+	progress := false
 	for {
 		if s.stopping(ctx) {
-			return
+			return false, nil
 		}
 		jobs, err := s.store.GetScheduledJobs(ctx)
 		if err != nil {
-			log.Printf("Error starting scheduled jobs: %v", err)
-			return
+			return false, err
 		}
 		if len(jobs) == 0 {
-			return
+			return progress, nil
 		}
+		progress = true
 
-		submitFailed := false
 		for _, job := range jobs {
 			jobItem := model.JobItem{
 				ID:       job.ID,
@@ -295,16 +364,18 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) {
 				UserID:   job.UserID,
 			}
 
-			if err := PublishPushJob(ctx, s.store, s.jobPipeline, jobItem, s.submitTimeout); err != nil {
+			if err := s.jobPipeline.TrySubmitWithID(ctx, job.ID, jobItem); err != nil {
 				if s.stopping(ctx) {
-					return
+					return false, nil
 				}
-				log.Printf("Scheduled push fast-path publication (job=%s): %v", job.ID, err)
-				submitFailed = true
+				if !errors.Is(err, pipeline.ErrFull) {
+					log.Printf("Scheduled push queue offer (job=%s): %v", job.ID, err)
+				}
+				return true, nil
 			}
 		}
-		if submitFailed || len(jobs) < storage.ScheduledJobsBatchLimit {
-			return
+		if len(jobs) < storage.ScheduledJobsBatchLimit {
+			return true, nil
 		}
 	}
 }

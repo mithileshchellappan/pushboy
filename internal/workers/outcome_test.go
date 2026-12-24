@@ -327,9 +327,8 @@ func sendOutcome(jobID string) model.SendOutcome {
 			Job: &model.JobItem{ID: jobID, JobType: model.JobTypePush},
 		},
 		Receipt: model.DeliveryReceipt{
-			JobID:   jobID,
-			TokenID: jobID + "-token",
-			Status:  model.DeliveryStatusFailed,
+			JobID:  jobID,
+			Status: model.DeliveryStatusFailed,
 		},
 	}
 }

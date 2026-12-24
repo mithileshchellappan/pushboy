@@ -63,7 +63,7 @@ for app in A B; do
   fi
   create_topic=$(jq -nc --arg id "$topic" --arg name "$name" '{id:$id,name:$name}')
   curl -fsS "${key[@]}" --json "$create_topic" "$api/topics" |
-    jq -e --arg id "$topic" --arg name "$name" '.ID == $id and .Name == $name' >/dev/null
+    jq -e --arg id "$topic" --arg name "$name" '.ID == $id and .Name == $name and .NormalSubscriberCount == 0' >/dev/null
 done
 curl -fsS "${tenant[@]}" "$api/topics/$topic" | jq -e --arg name "Smoke A $request_id" '.Name == $name' >/dev/null
 curl -fsS "${other[@]}" "$api/topics/$topic" | jq -e --arg name "Smoke B $request_id" '.Name == $name' >/dev/null
@@ -73,6 +73,7 @@ membership="users/$uid/topics/$topic"
 expect_status 204 PUT "$membership" "${tenant[@]}"
 expect_status 404 DELETE "$membership" "${other[@]}"
 expect_status 204 DELETE "$membership?lane=liveActivity" "${tenant[@]}"
+curl -fsS "${tenant[@]}" "$api/topics/$topic" | jq -e '.NormalSubscriberCount == 1' >/dev/null
 curl -fsS "${tenant[@]}" "$api/users/$uid/topics" |
   jq -e --arg topic "$topic" 'any(.[]; .topicId == $topic and .normalSubscribedAt != null and .liveActivitySubscribedAt == null)' >/dev/null
 
@@ -82,7 +83,7 @@ expect_status 404 GET "$channel" "${tenant[@]}"
 expect_status 400 PUT "$channel" "${tenant[@]}" --json '{"public":false}'
 
 payload='{"title":"Pushboy HTTP smoke check"}'
-job=$(curl -fsS "${tenant[@]}" --json "$payload" "$api/users/$uid/send" | jq -er 'select(.status == "queued") | .job_id | strings | select(length > 0)')
+job=$(curl -fsS "${tenant[@]}" --json "$payload" "$api/users/$uid/send" | jq -er 'select(.status == "queued" and .notification_id == .job_id) | .job_id | strings | select(length > 0)')
 for ((attempt=0; attempt<30; attempt++)); do
   state=$(curl -fsS "${tenant[@]}" "$api/notifications/$job")
   if jq -e '.Status == "COMPLETED"' <<<"$state" >/dev/null; then
@@ -90,7 +91,7 @@ for ((attempt=0; attempt<30; attempt++)); do
   fi
   sleep 1
 done
-jq -e --arg uid "$uid" '.UserID == $uid and .Status == "COMPLETED" and .TotalCount == 0' <<<"$state" >/dev/null
+jq -e --arg uid "$uid" --arg job "$job" '.UserID == $uid and .ID == $job and .NotificationID == $job and .Status == "COMPLETED" and .TotalCount == 0' <<<"$state" >/dev/null
 curl -fsS "${tenant[@]}" "$api/notifications/$job/receipts" | jq -e '.items == [] and .has_more == false' >/dev/null
 curl -fsS "${tenant[@]}" "$api/users/$uid/notifications" |
   jq -e --arg job "$job" 'any(.items[]; .ID == $job)' >/dev/null
@@ -105,6 +106,7 @@ expect_status 204 DELETE "users/$uid" "${tenant[@]}"
 expect_status 204 DELETE "users/$uid" "${tenant[@]}"
 expect_status 404 DELETE "users/$uid" "${other[@]}"
 expect_status 404 GET "users/$uid" "${tenant[@]}"
+curl -fsS "${tenant[@]}" "$api/topics/$topic" | jq -e '.NormalSubscriberCount == 0' >/dev/null
 expect_status 404 GET "users/$uid/notifications" "${tenant[@]}"
 expect_status 404 POST "users/$uid/send" "${tenant[@]}" --json "$payload"
 curl -fsS "${tenant[@]}" "$api/notifications/$job" |

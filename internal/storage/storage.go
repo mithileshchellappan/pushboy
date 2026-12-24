@@ -26,8 +26,9 @@ type NotificationListQuery struct {
 }
 
 type Topic struct {
-	ID   string
-	Name string
+	ID                    string
+	Name                  string
+	NormalSubscriberCount int64
 }
 
 type TenantTopicMembership struct {
@@ -41,6 +42,11 @@ const (
 	TopicMembershipLaneNormal       = "normal"
 	TopicMembershipLaneLiveActivity = "liveActivity"
 )
+
+type PushSchedule struct {
+	ScheduledAt *time.Time
+	ExpiresAt   *time.Time
+}
 
 type PublishJob struct {
 	TenantID     uuid.UUID
@@ -57,6 +63,7 @@ type PublishJob struct {
 	CreatedAt    time.Time
 	CompletedAt  *time.Time
 	ScheduledAt  *time.Time
+	ExpiresAt    *time.Time
 }
 
 type LiveActivityJob struct {

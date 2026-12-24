@@ -18,6 +18,7 @@ run_go_tests() {
         ["storage", "TestPostgresResourceConsolidation/from-25"],
         ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
         ["storage", "TestPostgresTenantTopicPublishMigration"],
+        ["storage", "TestPostgresTopicSubscriberCountMigration"],
         ["storage", "TestPostgresTenantLiveActivityRegistrationMigration"],
         ["storage", "TestPostgresPrivateLAMigrationPreservesLegacyAssociation"],
         ["storage", "TestPostgresPrivateLAOwnershipAndLateOutcomes"],

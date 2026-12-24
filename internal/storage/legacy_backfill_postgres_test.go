@@ -16,7 +16,7 @@ import (
 func legacyBackfillFixture(t *testing.T) (*PostgresStore, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	migration, db := newTenantMigrationFixture(t)
-	if err := migration.Up(); err != nil {
+	if err := migration.Migrate(46); err != nil {
 		t.Fatal(err)
 	}
 	store := &PostgresStore{db: db}
@@ -57,6 +57,9 @@ func legacyBackfillFixture(t *testing.T) (*PostgresStore, uuid.UUID, uuid.UUID) 
 		    total_count, success_count, failure_count, created_at)
 		VALUES ('legacy-dispatch', 'legacy-la-job', 'start', '{}', 'QUEUED', 0, 0, 0, '2026-01-02Z');
 	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migration.Up(); err != nil {
 		t.Fatal(err)
 	}
 	return store, tenant, owner.UID
@@ -362,7 +365,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 		version int
 		dirty   bool
 	}{
-		{"older", 43, false}, {"dirty", 44, true}, {"newer", 45, false},
+		{"older", 47, false}, {"dirty", 48, true}, {"newer", 49, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -370,7 +373,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 				t.Fatal(err)
 			}
 			mapped, replay, err := BackfillLegacyRegistrations(ctx, store.db, tenant, legacyBackfillInput(record))
-			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 44") || mapped != 0 || replay != 0 {
+			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 48") || mapped != 0 || replay != 0 {
 				t.Fatalf("backfill with unsupported schema = (%d, %d, %v)", mapped, replay, err)
 			}
 			if legacyBackfillSnapshot(t, store, true) != before {

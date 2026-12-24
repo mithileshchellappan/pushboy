@@ -14,7 +14,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
+	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
 func TestTenantTopicCRUD(t *testing.T) {
@@ -68,10 +70,11 @@ func TestTenantTopicCRUD(t *testing.T) {
 		topics    = "/v1/topics"
 		topic     = topics + "/release%2F%25notes"
 		body      = `{"id":"release/%notes","name":"Release notes"}`
-		topicJSON = `{"ID":"release/%notes","Name":"Release notes"}`
+		topicJSON = `{"ID":"release/%notes","Name":"Release notes","NormalSubscriberCount":0}`
 	)
 	request(http.MethodGet, topics, "", "", http.StatusUnauthorized)
 	request(http.MethodPost, topics, readKey, body, http.StatusForbidden)
+	request(http.MethodPost, topics, a, `{"id":"test","name":"Test","NormalSubscriberCount":100}`, http.StatusBadRequest)
 	request(http.MethodGet, topics+"/"+legacy.ID, a, "", http.StatusNotFound)
 	request(http.MethodPost, topics+"/"+legacy.ID+"/publish", a, `{"title":"Legacy topic"}`, http.StatusNotFound)
 	if got := request(http.MethodPost, topics, a, body, http.StatusCreated); got != topicJSON {
@@ -87,10 +90,26 @@ func TestTenantTopicCRUD(t *testing.T) {
 	request(http.MethodPost, topics, a, `{"id":"release/%notes","name":"Other name"}`, http.StatusConflict)
 	request(http.MethodPost, topics, b, `{"id":"other-id","name":"Release notes"}`, http.StatusConflict)
 
-	var list []storage.Topic
-	got := request(http.MethodGet, topics, readKey, "", http.StatusOK)
-	if err := json.Unmarshal([]byte(got), &list); err != nil || len(list) != 1 || list[0].ID != "release/%notes" {
-		t.Fatalf("first tenant topics = %s, err = %v", got, err)
+	user, err := store.CreateTenantUser(ctx, actor.TenantID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	membership := "/v1/users/" + user.UID.String() + "/topics/release%2F%25notes"
+	request(http.MethodPut, membership+"?lane=liveActivity", a, "", http.StatusNoContent)
+	if got := request(http.MethodGet, topic, readKey, "", http.StatusOK); got != topicJSON {
+		t.Fatalf("live-activity-only subscription changed normal count: %s", got)
+	}
+	request(http.MethodPut, membership, a, "", http.StatusNoContent)
+	request(http.MethodPut, membership, a, "", http.StatusNoContent)
+	const subscribed = `{"ID":"release/%notes","Name":"Release notes","NormalSubscriberCount":1}`
+	if got := request(http.MethodGet, topic, readKey, "", http.StatusOK); got != subscribed {
+		t.Fatalf("topic after subscription = %s, want %s", got, subscribed)
+	}
+	if got := request(http.MethodGet, topics, readKey, "", http.StatusOK); got != "["+subscribed+"]" {
+		t.Fatalf("first tenant topics = %s", got)
+	}
+	if got := request(http.MethodGet, topic, b, "", http.StatusOK); got != topicJSON {
+		t.Fatalf("subscription leaked to another tenant: %s", got)
 	}
 	request(http.MethodDelete, topic, readKey, "", http.StatusForbidden)
 	request(http.MethodDelete, topic, a, "", http.StatusNoContent)
@@ -104,7 +123,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	store := openTenantUserSendTestStore(t, ctx)
-	jobs := pipeline.NewMemoryPipeline[model.JobItem](4)
+	jobs := scheduler.New(store, pipeline.NewMemoryPipeline[model.JobItem](1), 10).JobPipeline()
 	router := New(store, jobs, nil, nil).setupRouter()
 	bootstrap := func(name string) string {
 		t.Helper()
@@ -161,8 +180,13 @@ func TestTenantTopicPublish(t *testing.T) {
 	var accepted map[string]string
 	request(http.MethodPost, publishPath, sender, body, http.StatusAccepted, &accepted)
 	jobID := accepted["job_id"]
-	if _, err := uuid.Parse(jobID); err != nil || accepted["status"] != "queued" {
+	if _, err := uuid.Parse(jobID); err != nil || accepted["status"] != "queued" || accepted["notification_id"] != jobID {
 		t.Fatalf("unexpected acceptance response: %+v", accepted)
+	}
+	var overflow map[string]string
+	request(http.MethodPost, publishPath, sender, body, http.StatusAccepted, &overflow)
+	if overflow["job_id"] == "" || overflow["job_id"] == jobID || overflow["status"] != "queued" {
+		t.Fatalf("unexpected acceptance with a full queue: %+v", overflow)
 	}
 	delivery, err := jobs.Receive(ctx)
 	if err != nil {
@@ -174,12 +198,32 @@ func TestTenantTopicPublish(t *testing.T) {
 	jobPath := "/v1/notifications/" + jobID
 	var immediate publishJobResponse
 	request(http.MethodGet, jobPath, reader, "", http.StatusOK, &immediate)
-	if immediate.TopicID != topicID || immediate.UserID != "" || immediate.TotalCount != 0 || immediate.ScheduledAt != "" || immediate.Payload == nil || immediate.Payload.Title != "Release notes" || immediate.Payload.Data["version"] != "1" {
+	if immediate.NotificationID != jobID || immediate.TopicID != topicID || immediate.UserID != "" || immediate.TotalCount != 0 || immediate.ScheduledAt != "" || immediate.ExpiresAt != "" || immediate.Payload == nil || immediate.Payload.Title != "Release notes" || immediate.Payload.Data["version"] != "1" {
 		t.Fatalf("unexpected persisted topic job: %+v", immediate)
 	}
 	request(http.MethodGet, jobPath, sender, "", http.StatusForbidden, nil)
 	request(http.MethodGet, jobPath, other, "", http.StatusNotFound, nil)
 	request(http.MethodGet, jobPath+"/receipts", other, "", http.StatusNotFound, nil)
+	relay := scheduler.NewHandoffRelay(store, jobs, nil)
+	relay.Start(ctx)
+	defer relay.Stop()
+	recovered, err := jobs.Receive(ctx)
+	if err != nil || recovered.ID() != overflow["job_id"] || recovered.Get().ID != overflow["notification_id"] {
+		t.Fatalf("expected the relay to recover only the overflow job, got %v, %v", recovered, err)
+	}
+	relay.Stop()
+	for _, job := range []model.JobItem{delivery.Get(), recovered.Get()} {
+		if err := workers.FanoutTenantPush(ctx, store, 1, job, func(context.Context, model.SendTask) error {
+			return errors.New("empty topic produced a task")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var completed publishJobResponse
+		request(http.MethodGet, "/v1/notifications/"+job.ID, reader, "", http.StatusOK, &completed)
+		if completed.Status != model.NotificationJobStatusCompleted || completed.TotalCount != 0 {
+			t.Fatalf("empty topic did not complete after dispatch: %+v", completed)
+		}
+	}
 	var receipts listResponse[storage.TenantJobReceipt]
 	request(http.MethodGet, jobPath+"/receipts", reader, "", http.StatusOK, &receipts)
 	if receipts.Items == nil || len(receipts.Items) != 0 {
@@ -187,13 +231,14 @@ func TestTenantTopicPublish(t *testing.T) {
 	}
 
 	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-	request(http.MethodPost, publishPath, sender, `{"silent":true,"scheduled_at":"`+future+`"}`, http.StatusAccepted, &accepted)
-	if accepted["job_id"] == "" || accepted["job_id"] == jobID {
+	expiry := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	request(http.MethodPost, publishPath, sender, `{"silent":true,"scheduled_at":"`+future+`","expires_at":"`+expiry+`"}`, http.StatusAccepted, &accepted)
+	if accepted["job_id"] == "" || accepted["job_id"] == jobID || accepted["status"] != "scheduled" || accepted["notification_id"] != accepted["job_id"] {
 		t.Fatalf("unexpected scheduled job id: %+v", accepted)
 	}
 	var scheduled publishJobResponse
 	request(http.MethodGet, "/v1/notifications/"+accepted["job_id"], reader, "", http.StatusOK, &scheduled)
-	if scheduled.Status != model.NotificationJobStatusScheduled || scheduled.ScheduledAt != future || scheduled.TopicID != topicID || scheduled.Payload == nil || !scheduled.Payload.Silent {
+	if scheduled.Status != model.NotificationJobStatusScheduled || scheduled.ScheduledAt != future || scheduled.ExpiresAt != expiry || scheduled.NotificationID != accepted["notification_id"] || scheduled.TopicID != topicID || scheduled.Payload == nil || !scheduled.Payload.Silent {
 		t.Fatalf("unexpected scheduled job: %+v", scheduled)
 	}
 	if err := jobs.Close(ctx); err != nil {

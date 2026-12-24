@@ -35,7 +35,7 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `JOB_QUEUE_SIZE` | `1000` | Buffer for pending push jobs. |
 | `TASK_QUEUE_SIZE` | `10000` | Buffer between push fanout and senders. |
 | `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
-| `BATCH_SIZE` | `5000` | Token batch size read from PostgreSQL. |
+| `BATCH_SIZE` | `5000` | Page size for pending push receipts and Live Activities. New push scans start with up to 256 candidates or this value if smaller, then process up to 2,048 per page. |
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
 | `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |
@@ -63,6 +63,8 @@ Use a tenant server key from a trusted backend. The setup guide covers [creating
 
 <details>
 <summary>Create a topic</summary>
+
+Topic creation, detail and list responses include `NormalSubscriberCount`. This counts each user subscribed to normal push once, regardless of how many devices they have. Users subscribed only to Live Activities are excluded.
 
 ```bash
 curl -X POST http://localhost:8080/v1/topics \

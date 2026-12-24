@@ -5,7 +5,10 @@ import (
 	"errors"
 )
 
-var ErrClosed = errors.New("pipeline closed")
+var (
+	ErrClosed = errors.New("pipeline closed")
+	ErrFull   = errors.New("pipeline full")
+)
 
 type Delivery[T any] interface {
 	ID() string

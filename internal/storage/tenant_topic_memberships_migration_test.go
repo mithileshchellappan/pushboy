@@ -124,10 +124,19 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 		AND bool_and((legacy_normal_topic_id IS NOT NULL) = (tenant_id IS NULL AND normal_subscribed_at IS NOT NULL))
 		AND bool_and((legacy_la_topic_id IS NOT NULL) = (tenant_id IS NULL AND la_subscribed_at IS NOT NULL))
 		FROM user_topic_subscriptions`)
-	if err := m.Steps(1); err != nil {
+	if err := m.Migrate(45); err != nil {
 		t.Fatal(err)
 	}
 	var pgErr *pq.Error
+	for _, query := range []string{
+		`UPDATE user_topic_subscriptions SET user_id = 'normal' WHERE user_id = 'both'`,
+		`UPDATE user_topic_subscriptions SET legacy_normal_subscription_id = 'historical-id' WHERE user_id = 'both'`,
+		`UPDATE user_topic_subscriptions SET legacy_la_subscription_id = 'historical-id' WHERE user_id = 'both'`,
+	} {
+		if _, err := db.ExecContext(ctx, query); !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			t.Fatalf("expected duplicate key for %s, got %v", query, err)
+		}
+	}
 	_, err := db.ExecContext(ctx, `INSERT INTO user_topic_subscriptions
 		(user_id, topic_id, legacy_la_subscription_id, la_subscribed_at)
 		VALUES ('la', 'second-only', 'unassigned', now())`)
@@ -151,4 +160,101 @@ func TestPostgresTopicMembershipConsolidation(t *testing.T) {
 	}
 	verify(`SELECT (SELECT count(*) FROM user_topic_subscriptions WHERE tenant_id IS NOT NULL) = 2
 	    AND to_regclass('live_activity_user_topic_subscriptions') IS NULL`)
+}
+
+func TestPostgresTopicSubscriberCountMigration(t *testing.T) {
+	m, db := newTenantMigrationFixture(t)
+	ctx := t.Context()
+	store := &PostgresStore{db: db}
+	if err := m.Migrate(47); err != nil {
+		t.Fatal(err)
+	}
+	tenant := createTenantResourceTestTenant(t, store)
+	if _, err := store.CreateTenantTopic(ctx, tenant, "alerts", "Alerts"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO users (id) VALUES ('legacy');
+		INSERT INTO topics (id, name) VALUES ('alerts', 'Legacy alerts');
+		INSERT INTO user_topic_subscriptions (user_id, topic_id, legacy_normal_subscription_id, normal_subscribed_at)
+		VALUES ('legacy', 'alerts', 'subscription', now());
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO users (tenant_id, uid, kind)
+		SELECT $1, lpad(to_hex(n), 32, '0')::uuid, 'anonymous' FROM generate_series(1, 64) n`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	subscribe := func(start, end int) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO user_topic_subscriptions (tenant_id, user_uid, topic_id, normal_subscribed_at, normal_membership_id)
+			SELECT $1, lpad(to_hex(n), 32, '0')::uuid, 'alerts', now(), gen_random_uuid()
+			FROM generate_series($2::int, $3::int) n`, tenant, start, end); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want int64) {
+		t.Helper()
+		topic, err := store.GetTenantTopic(ctx, tenant, "alerts")
+		if err != nil || topic.NormalSubscriberCount != want {
+			t.Fatalf("subscriber count = %d, want %d: %v", topic.NormalSubscriberCount, want, err)
+		}
+	}
+
+	subscribe(1, 32)
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback() }()
+	var pid int
+	if err := writer.QueryRowContext(ctx, `UPDATE topics SET name = 'renamed' WHERE tenant_id = $1 AND id = 'alerts' RETURNING pg_backend_pid()`, tenant).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	migrated := make(chan error, 1)
+	go func() { migrated <- m.Steps(1) }()
+	waitForPrivateLALock(t, ctx, db, pid)
+	_, lockErr := writer.ExecContext(ctx, `LOCK TABLE user_topic_subscriptions IN ROW EXCLUSIVE MODE NOWAIT`)
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-migrated; err != nil {
+		t.Fatal(err)
+	}
+	if lockErr != nil {
+		t.Fatalf("migration blocked membership writes before locking topics: %v", lockErr)
+	}
+	check(32)
+	subscribe(33, 64)
+	check(64)
+	var shards int
+	if err := db.QueryRowContext(ctx, `
+		SELECT count(*) FROM topic_subscriber_counts WHERE tenant_id = $1 AND topic_id = 'alerts' AND subscribers = 4
+	`, tenant).Scan(&shards); err != nil || shards != 16 {
+		t.Fatalf("shards with four subscribers = %d, want 16: %v", shards, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM users WHERE tenant_id = $1 AND uid::text LIKE '%0'`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	check(60)
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	var dropped bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('topic_subscriber_counts') IS NULL`).Scan(&dropped); err != nil || !dropped {
+		t.Fatalf("subscriber counts not removed on rollback: %v", err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	check(60)
+	if err := store.DeleteTenantTopic(ctx, tenant, "alerts"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTenantTopic(ctx, tenant, "alerts", "Alerts"); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
 }

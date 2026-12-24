@@ -3,6 +3,8 @@ package storage
 import (
 	"errors"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestTenantTopicMembershipRetryOrderAndTopicDeletion(t *testing.T) {
@@ -75,6 +77,13 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	checkCount := func(want int64) {
+		t.Helper()
+		topic, err := store.GetTenantTopic(ctx, tenantID, "alerts")
+		if err != nil || topic.NormalSubscriberCount != want {
+			t.Fatalf("subscriber count = %d, want %d: %v", topic.NormalSubscriberCount, want, err)
+		}
+	}
 	for _, subscribed := range []bool{true, false} {
 		lanes := []string{TopicMembershipLaneNormal, TopicMembershipLaneLiveActivity}
 		results := make([]error, len(lanes))
@@ -91,6 +100,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 			t.Fatal(err)
 		}
 		if subscribed {
+			checkCount(1)
 			if len(memberships) != 1 || memberships[0].NormalSubscribedAt == nil || memberships[0].LiveActivitySubscribedAt == nil {
 				t.Fatalf("concurrent subscriptions: %+v", memberships)
 			}
@@ -99,8 +109,27 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 		}
 	}
 
+	checkCount(0)
 	if err := store.SetTenantTopicMembership(ctx, tenantID, user.UID, "alerts", TopicMembershipLaneNormal, true); err != nil {
 		t.Fatal(err)
+	}
+	checkCount(1)
+	counterVersion := func() string {
+		t.Helper()
+		var version string
+		if err := store.db.QueryRowContext(ctx, `SELECT xmin::text FROM topic_subscriber_counts WHERE tenant_id=$1 AND topic_id='alerts'`, tenantID).Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		return version
+	}
+	version := counterVersion()
+	for _, enabled := range []bool{true, false} {
+		if err := store.SetTenantTopicMembership(ctx, tenantID, user.UID, "alerts", TopicMembershipLaneLiveActivity, enabled); err != nil {
+			t.Fatal(err)
+		}
+		if counterVersion() != version {
+			t.Fatal("Live Activity change rewrote a normal subscriber count")
+		}
 	}
 	var deleteErr, subscribeErr error
 	runConcurrently(2, func(i int) {
@@ -113,6 +142,7 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 	if deleteErr != nil || (subscribeErr != nil && !errors.Is(subscribeErr, Errors.NotFound)) {
 		t.Fatalf("concurrent user deletion: delete = %v, subscribe = %v", deleteErr, subscribeErr)
 	}
+	checkCount(0)
 	var count int
 	if err := store.db.QueryRowContext(ctx, `
 		SELECT count(*) FROM user_topic_subscriptions WHERE tenant_id = $1 AND user_uid = $2
@@ -124,5 +154,92 @@ func TestConcurrentTenantTopicMembershipChangesAndUserDeletion(t *testing.T) {
 	}
 	if _, err := store.ListTenantTopicMemberships(ctx, tenantID, user.UID); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("list deleted user memberships: %v", err)
+	}
+}
+
+func TestConcurrentSubscribersSharingTopicCounter(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := createTenantResourceTestTenant(t, store)
+	if _, err := store.CreateTenantTopic(ctx, tenant, "alerts", "alerts"); err != nil {
+		t.Fatal(err)
+	}
+	var users [8]uuid.UUID
+	for i := range users {
+		users[i] = uuid.New()
+		users[i][15] = 7
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1,$2,'anonymous')`, tenant, users[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int64{int64(len(users)), 0} {
+		failures := make([]error, len(users))
+		runConcurrently(len(users), func(i int) {
+			failures[i] = store.SetTenantTopicMembership(ctx, tenant, users[i], "alerts", TopicMembershipLaneNormal, want != 0)
+		})
+		for _, err := range failures {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		topic, err := store.GetTenantTopic(ctx, tenant, "alerts")
+		if err != nil || topic.NormalSubscriberCount != want {
+			t.Fatalf("concurrent update count = %d, want %d: %v", topic.NormalSubscriberCount, want, err)
+		}
+	}
+}
+
+func TestConcurrentUserDeletionsLockSharedTopicCountersInKeyOrder(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := createTenantResourceTestTenant(t, store)
+	users := []uuid.UUID{{1}, {2}}
+	for _, uid := range users {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1,$2,'anonymous')`, tenant, uid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, topic := range []string{"z", "a"} {
+		if _, err := store.CreateTenantTopic(ctx, tenant, topic, topic); err != nil {
+			t.Fatal(err)
+		}
+		for _, uid := range users {
+			if err := store.SetTenantTopicMembership(ctx, tenant, uid, topic, TopicMembershipLaneNormal, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var pid int
+	if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM topic_subscriber_counts WHERE tenant_id=$1 AND topic_id='a' FOR NO KEY UPDATE`, tenant).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	deleted := make(chan error, len(users))
+	for _, uid := range users {
+		go func() { deleted <- store.DeleteTenantUser(ctx, tenant, uid) }()
+		pid = waitForPrivateLALock(t, ctx, store.db, pid)
+	}
+	_, lockErr := tx.ExecContext(ctx, `SELECT 1 FROM topic_subscriber_counts WHERE tenant_id=$1 AND topic_id='z' FOR NO KEY UPDATE NOWAIT`, tenant)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range users {
+		if err := <-deleted; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if lockErr != nil {
+		t.Fatalf("later counter locked before the first: %v", lockErr)
+	}
+	for _, topic := range []string{"a", "z"} {
+		got, err := store.GetTenantTopic(ctx, tenant, topic)
+		if err != nil || got.NormalSubscriberCount != 0 {
+			t.Fatalf("topic %s after both deletions: %+v, %v", topic, got, err)
+		}
 	}
 }

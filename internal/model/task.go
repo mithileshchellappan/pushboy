@@ -27,6 +27,7 @@ const (
 	TenantPushReasonInvalidRegistration = "invalid_registration"
 	TenantPushReasonDeliveryUnknown     = "delivery_unknown"
 	TenantPushReasonEnqueueFailed       = "enqueue_failed"
+	TenantPushReasonExpired             = "expired"
 
 	TenantPushReasonProviderDisabled            = "provider_disabled"
 	TenantPushReasonProviderAuthorizationFailed = "provider_authorization_failed"
@@ -60,7 +61,6 @@ type SendOutcome struct {
 type DeliveryReceipt struct {
 	ID                          string
 	JobID                       string
-	TokenID                     string
 	Status                      DeliveryStatus
 	StatusReason                string
 	DispatchedAt                time.Time

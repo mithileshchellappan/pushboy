@@ -120,7 +120,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	readJob := func() (*PublishJob, error) {
 		return scanPublishJob(store.db.QueryRowContext(ctx, `
 			SELECT id, topic_id, COALESCE(user_id, ''), payload, status, total_count, success_count,
-			    failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count
+			    failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
 			FROM publish_jobs WHERE id = 'legacy-job' AND tenant_id IS NULL`))
 	}
 	job, err := readJob()
@@ -134,66 +134,25 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("migrated job payload = %+v", job.Payload)
 	}
 
-	if _, err := store.db.ExecContext(ctx, `
-		ALTER TABLE publish_jobs ADD CONSTRAINT reject_test_completion CHECK (status <> 'COMPLETED')
-	`); err != nil {
-		t.Fatalf("install completion failure: %v", err)
+	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
+		ID: "new-receipt", JobID: job.ID, ClaimID: uuid.New(), Status: model.DeliveryStatusFailed, DispatchedAt: wantTime,
+	}}); err != nil {
+		t.Fatal(err)
 	}
-	receipts := []model.DeliveryReceipt{{
-		ID:           "new-receipt",
-		JobID:        job.ID,
-		TokenID:      "new-token",
-		Status:       model.DeliveryStatusFailed,
-		DispatchedAt: wantTime,
-	}}
-	var pgErr *pq.Error
-	if err := store.ApplyPushOutcomeBatch(ctx, receipts); !errors.As(err, &pgErr) || pgErr.Constraint != "reject_test_completion" {
-		t.Fatalf("apply batch with completion blocked: %v", err)
-	}
-
 	job, err = readJob()
 	if err != nil {
-		t.Fatalf("read job after rollback: %v", err)
+		t.Fatal(err)
 	}
-	if job.Status != model.NotificationJobStatusDispatched || job.FailureCount != 1 || job.CompletedAt != nil {
-		t.Fatalf("job after rollback = %s, %d failures, completion %v", job.Status, job.FailureCount, job.CompletedAt)
+	if job.Status != model.NotificationJobStatusDispatched || job.FailureCount != 1 || job.SuccessCount != 0 || job.CompletedAt != nil {
+		t.Fatalf("archived job changed: %+v", job)
 	}
 	var legacyDispatchedAt time.Time
-	if err := store.db.QueryRowContext(ctx, `
-		SELECT dispatched_at FROM delivery_receipts WHERE id = 'legacy-receipt' AND job_id = 'legacy-job'
-	`).Scan(&legacyDispatchedAt); err != nil || !legacyDispatchedAt.Equal(wantTime) {
-		t.Fatalf("legacy receipt dispatch time = %s, error = %v", legacyDispatchedAt, err)
-	}
-
-	if _, err := store.db.ExecContext(ctx, "ALTER TABLE publish_jobs DROP CONSTRAINT reject_test_completion"); err != nil {
-		t.Fatalf("remove completion failure: %v", err)
-	}
-	if err := store.ApplyPushOutcomeBatch(ctx, receipts); err != nil {
-		t.Fatalf("retry batch: %v", err)
-	}
-	job, err = readJob()
-	if err != nil {
-		t.Fatalf("read job after retry: %v", err)
-	}
-	if job.Status != model.NotificationJobStatusCompleted || job.FailureCount != 2 || job.CompletedAt == nil {
-		t.Fatalf("job after retry = %s, %d failures, completion %v", job.Status, job.FailureCount, job.CompletedAt)
-	}
-
 	var receiptCount int
 	if err := store.db.QueryRowContext(ctx, `
-		SELECT count(*) FROM delivery_receipts WHERE job_id = 'legacy-job'
-	`).Scan(&receiptCount); err != nil || receiptCount != 2 {
-		t.Fatalf("receipt count after retry = %d, error = %v", receiptCount, err)
-	}
-
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
-		ID:           "deleted-job-receipt",
-		JobID:        "deleted-legacy-job",
-		TokenID:      "new-token",
-		Status:       model.DeliveryStatusFailed,
-		DispatchedAt: wantTime,
-	}}); err != nil {
-		t.Fatalf("apply receipt for deleted legacy job: %v", err)
+		SELECT count(*), max(dispatched_at) FILTER (WHERE id = 'legacy-receipt')
+		FROM delivery_receipts WHERE job_id = 'legacy-job'
+	`).Scan(&receiptCount, &legacyDispatchedAt); err != nil || receiptCount != 1 || !legacyDispatchedAt.Equal(wantTime) {
+		t.Fatalf("archived receipts = %d, dispatch time = %s, error = %v", receiptCount, legacyDispatchedAt, err)
 	}
 }
 
@@ -228,6 +187,9 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 		t.Fatalf("seed due scheduled jobs: %v", err)
 	}
 
+	if delay, found, err := store.NextScheduledPush(ctx); err != nil || !found || delay >= 0 {
+		t.Fatalf("due job delay %v, found %t, error %v", delay, found, err)
+	}
 	first, err := store.GetScheduledJobs(ctx)
 	if err != nil {
 		t.Fatalf("first GetScheduledJobs: %v", err)
@@ -242,6 +204,16 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 	}
 	if len(second) != 2 {
 		t.Fatalf("second GetScheduledJobs len = %d, want 2", len(second))
+	}
+	if _, found, err := store.NextScheduledPush(ctx); err != nil || found {
+		t.Fatalf("promoted jobs still scheduled: found %t, error %v", found, err)
+	}
+	future := time.Now().Add(time.Hour)
+	if _, err := store.CreateTenantUserJob(ctx, tenantID, user.UID, &model.NotificationPayload{Title: "Later"}, PushSchedule{ScheduledAt: &future}); err != nil {
+		t.Fatal(err)
+	}
+	if delay, found, err := store.NextScheduledPush(ctx); err != nil || !found || delay <= 0 {
+		t.Fatalf("future job delay %v, found %t, error %v", delay, found, err)
 	}
 	gotSecond := map[string]bool{second[0].ID: true, second[1].ID: true}
 	if !gotSecond["sched-501"] || !gotSecond["sched-502"] {
