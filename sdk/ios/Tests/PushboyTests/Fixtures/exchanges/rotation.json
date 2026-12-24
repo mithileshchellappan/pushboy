@@ -1,0 +1,46 @@
+[
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "01", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$first", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}, "lost": true
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "01", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$first", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {"notificationPermission": "denied"},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$rotate", "providerConfigId": "$route", "token": "02", "expectedRegistrationVersion": 1, "expectedRegistrationId": "$first"},
+    "status": 200, "reply": {"id": "$second", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 2, "valid": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$confirm", "providerConfigId": "$route", "token": "02", "expectedRegistrationVersion": 2, "expectedRegistrationId": "$second"},
+    "status": 200, "reply": {"id": "$second", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 3, "valid": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {"notificationPermission": "denied"},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "DELETE", "path": "/v1/users/$guest/tokens/$second?ownershipVersion=1&registrationVersion=3",
+    "status": 204
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$reactivate", "providerConfigId": "$route", "token": "02", "expectedRegistrationVersion": 3, "expectedRegistrationId": "$second"},
+    "status": 200, "reply": {"id": "$second", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 4, "valid": true}
+  }
+]

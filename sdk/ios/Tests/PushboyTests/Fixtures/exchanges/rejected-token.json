@@ -1,0 +1,26 @@
+[
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}, "lost": true
+  },
+  {
+    "sender": "backend", "method": "DELETE", "path": "/v1/users/$guest/tokens/$registration?ownershipVersion=1&registrationVersion=1",
+    "status": 204
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": false}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$again", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 1, "expectedRegistrationId": "$registration"},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 2, "valid": true}
+  }
+]

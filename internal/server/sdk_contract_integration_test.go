@@ -1,7 +1,12 @@
 package server
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"maps"
 	"net/http/httptest"
 	"os"
@@ -55,7 +60,26 @@ func (ids sdkExchangeIDs) match(t *testing.T, want, got any) {
 func TestIOSInstallationContract(t *testing.T) {
 	ctx := t.Context()
 	store := openTenantUserSendTestStore(t, ctx)
-	router := New(store, nil, nil, nil).setupRouter()
+	providers, err := storage.NewTenantProviderStore(store, "fixture", `{"fixture":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := New(store, nil, nil, providers).setupRouter()
+	signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedKey, err := x509.MarshalECPrivateKey(signingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := json.Marshal(storage.APNsCredentials{
+		KeyID: "AAAAAAAAAA", TeamID: "BBBBBBBBBB",
+		PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: encodedKey})),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	files, err := filepath.Glob("sdk/ios/Tests/PushboyTests/Fixtures/exchanges/*.json")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("find recorded SDK exchanges: %v", err)
@@ -77,14 +101,21 @@ func TestIOSInstallationContract(t *testing.T) {
 			if err := json.Unmarshal(data, &exchanges); err != nil {
 				t.Fatal(err)
 			}
+			var tenantID uuid.UUID
 			var key string
-			if err := store.BootstrapTenant(ctx, name, func(_ storage.Tenant, issued string) error {
-				key = issued
+			if err := store.BootstrapTenant(ctx, name, func(tenant storage.Tenant, issued string) error {
+				tenantID, key = tenant.ID, issued
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			ids := sdkExchangeIDs{}
+			route, err := providers.Create(ctx, tenantID, storage.TenantProviderNamespace{
+				Provider: "apns", Environment: "sandbox", ApplicationID: "com.example.sdk",
+			}, true, credentials)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := sdkExchangeIDs{"$route": route.ID.String()}
 			for _, exchange := range exchanges {
 				if exchange.Delayed {
 					continue

@@ -14,7 +14,7 @@ actor Synchronizer {
     }
 
     func sync() async throws {
-        if let sending, !store.isPending(sending.request) { sending.response.cancel() }
+        if let sending, isOvertaken(sending.request) { sending.response.cancel() }
         if let running { return try await running.value }
         let task = Task {
             defer { running = nil }
@@ -26,17 +26,18 @@ actor Synchronizer {
 
     private func drain(while isWanted: (InstallationOperation) -> Bool = { _ in true }) async throws {
         var hasRetried = false
-        while let request = store.read({ $0.nextRequest(publicAppKey: publicAppKey) }), isWanted(request.operation) {
+        while let request = try store.update({ $0.nextRequest(publicAppKey: publicAppKey) }), isWanted(request.operation) {
             let sent = Task { try await send(request) }
             sending = (request, sent)
-            let response: Response
+            let outcome: Outcome?
             do {
-                response = try await sent.value
+                let response = try await sent.value
+                outcome = try store.resolve(request) { try $0.apply(response, to: request) }
             } catch {
-                guard store.isPending(request) else { continue }
+                if isOvertaken(request) { continue }
                 throw error
             }
-            switch try store.resolve(request, { try $0.apply(response, to: request) }) {
+            switch outcome {
             case .failed(let error):
                 if case .rejected = error { try? await drain(while: \.mustComplete) }
                 throw error
@@ -47,6 +48,10 @@ actor Synchronizer {
             }
         }
         if store.read(\.revocation) == .byServer { throw PushboyError.revoked }
+    }
+
+    private func isOvertaken(_ request: Request) -> Bool {
+        store.read { $0.isOvertaken(request) }
     }
 
     private func send(_ request: Request) async throws -> Response {
