@@ -157,9 +157,11 @@ Migrations 45 and 46 rebuild indexes on historical user and subscription IDs. Sc
 
 Stop all Pushboy processes before applying migration 47. Older workers can complete a newly accepted job before it has selected any devices. The migration keeps previously selected recipients. It backfills the job reference on historical unscoped receipts, validates foreign keys, replaces the receipt history index and adds three indexes. Allow space for index creation and updates to unscoped rows. It takes `ACCESS EXCLUSIVE` locks on `topics`, `publish_jobs` and `delivery_receipts` and a `SHARE` lock on `user_topic_subscriptions`. Start only the matching server version. Before rollback, drain jobs with incomplete scans or deadlines and stop all processes. Rollback takes `ACCESS EXCLUSIVE` locks on all four tables.
 
+Stop Pushboy writers before applying or rolling back migration 48. The migration scans memberships once to populate up to 16 normal subscriber counters per topic. It takes `SHARE ROW EXCLUSIVE` locks on `topics` and `user_topic_subscriptions`, blocking writes to both tables. Rolling back to 47 takes `ACCESS EXCLUSIVE` locks on both tables and drops the counters and triggers. Memberships and delivery history remain intact.
+
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 47. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 48. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 

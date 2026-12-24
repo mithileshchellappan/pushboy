@@ -422,9 +422,17 @@ func (s *PostgresStore) CreateTenantTopic(ctx context.Context, tenantID uuid.UUI
 	return Topic{ID: id, Name: name}, nil
 }
 
+const tenantTopicsQuery = `
+	SELECT t.id, t.name, COALESCE((
+	    SELECT sum(c.subscribers) FROM topic_subscriber_counts c
+	    WHERE c.tenant_id = t.tenant_id AND c.topic_id = t.id
+	), 0)::bigint
+	FROM topics t WHERE t.tenant_id = $1`
+
 func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, id string) (Topic, error) {
-	topic := Topic{ID: id}
-	err := s.db.QueryRowContext(ctx, `SELECT name FROM topics WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&topic.Name)
+	var topic Topic
+	err := s.db.QueryRowContext(ctx, tenantTopicsQuery+` AND t.id = $2`, tenantID, id).
+		Scan(&topic.ID, &topic.Name, &topic.NormalSubscriberCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Topic{}, Errors.NotFound
 	}
@@ -435,7 +443,7 @@ func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, 
 }
 
 func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID) ([]Topic, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM topics WHERE tenant_id = $1 ORDER BY id`, tenantID)
+	rows, err := s.db.QueryContext(ctx, tenantTopicsQuery+` ORDER BY t.id`, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant topics: %w", err)
 	}
@@ -444,7 +452,7 @@ func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID
 	topics := []Topic{}
 	for rows.Next() {
 		var topic Topic
-		if err := rows.Scan(&topic.ID, &topic.Name); err != nil {
+		if err := rows.Scan(&topic.ID, &topic.Name, &topic.NormalSubscriberCount); err != nil {
 			return nil, fmt.Errorf("scan tenant topic: %w", err)
 		}
 		topics = append(topics, topic)
