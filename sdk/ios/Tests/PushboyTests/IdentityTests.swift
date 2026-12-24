@@ -188,6 +188,27 @@ import Testing
     #expect(client.owner?.ownershipVersion == 3)
 }
 
+@Test func ownerReplacedBeforeARepeatedLoginIsReported() async throws {
+    let sandbox = Sandbox()
+    let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify where request.expectedOwnershipVersion == 1: return request.installed(account, version: 2)
+        case .identify: return .ownershipConflict
+        case .refresh: return request.installed(UUID(), version: 3)
+        default: throw Failure.unexpected
+        }
+    }
+    try client.identify(namespace: "shop", externalId: "alice")
+    try await client.sync()
+    try client.identify(namespace: "shop", externalId: "alice")
+    try client.setSubscription(.privateTopic("orders"), subscribed: true)
+    await #expect(throws: PushboyError.ownershipConflict) { try await client.sync() }
+    #expect(client.owner?.ownershipVersion == 3)
+    #expect(!client.isIdentified)
+    #expect(client.pendingCount == 0)
+}
+
 private enum HostChange: CaseIterable, Sendable {
     case nothing, topic, topicThenLogin, logout
 }

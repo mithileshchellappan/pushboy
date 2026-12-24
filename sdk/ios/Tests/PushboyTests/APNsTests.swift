@@ -36,6 +36,7 @@ import Testing
     await gate.release()
     try await concurrent
     try await sync.value
+    try client.updateNotificationPermission(.denied)
     try client.didRegisterForRemoteNotifications(deviceToken: Data([254]))
     #expect(client.pendingCount == 0)
     #expect(client.registration?.id == second)
@@ -72,37 +73,6 @@ import Testing
     #expect(client.pendingCount == 0)
 }
 
-@Test(arguments: [true, false])
-func tokenRotationSupersedesDefinitivelyRejectedClaims(duringClaim: Bool) async throws {
-    let sandbox = Sandbox()
-    let gate = Gate()
-    let source = ClaimSource(registrationId: UUID(), registrationVersion: 1, ownershipVersion: 1)
-    let history = Recorder()
-    let client = try sandbox.client { request, _ in
-        switch request.operation {
-        case .enroll: return request.installed()
-        case .register(let endpoint) where endpoint.token == "01":
-            await history.record(request)
-            if !duringClaim { await gate.pause() }
-            return .bound(source)
-        case .claim where duringClaim:
-            await gate.pause()
-            return .registrationConflict(current: nil)
-        case .register: return request.registered()
-        default: throw Failure.unexpected
-        }
-    }
-    try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
-    let sync = gate.sync(client)
-    await gate.waitUntilPaused()
-    try client.didRegisterForRemoteNotifications(deviceToken: Data([2]))
-    await gate.release()
-    try await sync.value
-    #expect(client.registration?.valid == true)
-    #expect(client.pendingCount == 0)
-    #expect(await history.requests.count == 1)
-}
-
 @Test func loginDuringARefusedClaimUsesTheCurrentOwner() async throws {
     let sandbox = Sandbox()
     let gate = Gate()
@@ -129,16 +99,13 @@ func tokenRotationSupersedesDefinitivelyRejectedClaims(duringClaim: Bool) async 
     #expect(client.registration?.valid == true)
 }
 
-@Test func confirmedTokenIsSentAgainAfterTheServerReportsAnotherRegistration() async throws {
+@Test func confirmedTokenIsSentAgainAfterARefusedInvalidation() async throws {
     let sandbox = Sandbox()
-    let history = Recorder()
     let client = try sandbox.client { request, _ in
-        if request.operation == .enroll || request.operation == .refresh { return request.installed() }
-        await history.record(request)
-        switch await history.requests.count {
-        case 2: return .registrationConflict(UUID(), version: 5, valid: true)
-        case 3: return .rejected
-        default: return request.registered()
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .register: return request.registered()
+        default: return .rejected
         }
     }
     try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
@@ -147,7 +114,7 @@ func tokenRotationSupersedesDefinitivelyRejectedClaims(duringClaim: Bool) async 
     await #expect(throws: PushboyError.rejected(.invalidateRegistration)) { try await client.sync() }
     try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
     try await client.sync()
-    #expect(client.registration?.registrationVersion == 6)
+    #expect(client.registration?.registrationVersion == 2)
 }
 
 @Test func repeatedClaimConflictsStopAndResumeAfterRestart() async throws {

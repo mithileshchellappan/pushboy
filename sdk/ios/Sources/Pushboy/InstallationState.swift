@@ -43,6 +43,11 @@ struct InstallationState: Codable, Equatable {
         confirmedOwner != nil && ownership?.isIdentify == true
     }
 
+    func isOvertaken(_ request: Request) -> Bool {
+        let isPending = pending.contains { $0.id == request.operationId }
+        return !isPending || confirmedOwner == nil && !request.operation.concernsAccount
+    }
+
     private var requestedOwner: InstallationOperation? {
         pending.last { $0.operation.changesOwner }?.operation
     }
@@ -69,9 +74,9 @@ struct InstallationState: Codable, Equatable {
     }
 
     mutating func register(_ endpoint: APNsEndpoint) {
-        let isConfirmed = confirmedEndpoint == endpoint && registration?.valid == true
-        let isRequested = requestedRegistration.map { $0.endpoint == endpoint }
-        if !(isRequested ?? isConfirmed) { pending.append(Pending(.register(endpoint))) }
+        if requestedRegistration == nil, confirmedEndpoint == endpoint { return }
+        pending.removeAll { $0.operation == .invalidateRegistration }
+        if requestedRegistration?.endpoint != endpoint { pending.append(Pending(.register(endpoint))) }
     }
 
     mutating func invalidateRegistration() {
@@ -116,6 +121,7 @@ struct InstallationState: Codable, Equatable {
         let operation = request.operation
         if case .rejected = response, operation.mustComplete { throw PushboyError.rejected(operation) }
         pending.removeAll { $0.id == request.operationId }
+        if operation.changesRegistration { confirmedEndpoint = nil }
 
         switch (operation, response) {
         case (.revoke, .accepted), (.revoke, .revoked), (.membership, .accepted):
@@ -139,6 +145,9 @@ struct InstallationState: Codable, Equatable {
             return .settled
         case (_, .installation(let result)):
             return try adoptOwner(result, after: operation)
+        case (.identify, .ownershipConflict) where operation == ownership:
+            pending.insert(Pending(.refresh), at: 0)
+            return .settled
         case (.identify, .ownershipConflict), (.membership, .ownershipConflict):
             discardMembershipsOfCurrentOwner()
             refreshOwner()
@@ -149,10 +158,9 @@ struct InstallationState: Codable, Equatable {
             return .retrying(.ownershipConflict)
         case (_, .registrationConflict(let current)) where operation.changesRegistration:
             registration = current
-            confirmedEndpoint = nil
             return retryRegistration(request)
         case (.register(let endpoint), .bound(let source)):
-            if requestedRegistration == nil { pending.append(Pending(.claim(endpoint, source))) }
+            followUp(with: .claim(endpoint, source))
             return .settled
         case (.register(let endpoint), .registration(let result)), (.claim(let endpoint, _), .registration(let result)):
             guard result.provider == "apns", result.providerConfigId == endpoint.providerConfigId,
@@ -189,11 +197,18 @@ struct InstallationState: Codable, Equatable {
     }
 
     private mutating func retryRegistration(_ request: Request) -> Outcome {
-        guard requestedRegistration == nil else { return .settled }
         let retry = request.operation.endpoint.map(InstallationOperation.register) ?? .invalidateRegistration
-        pending.append(Pending(retry))
+        guard followUp(with: retry) else { return .settled }
         if request.expectedOwnershipVersion != nil { pending.insert(Pending(.refresh), at: 0) }
-        return .retrying(.registrationConflict)
+        return confirmedOwner == nil ? .settled : .retrying(.registrationConflict)
+    }
+
+    @discardableResult
+    private mutating func followUp(with operation: InstallationOperation) -> Bool {
+        guard !pending.contains(where: { $0.operation.endpoint != nil }) else { return false }
+        let invalidation = pending.firstIndex(where: \.operation.changesRegistration).map { pending.remove(at: $0) }
+        pending += [Pending(operation), invalidation].compactMap { $0 }
+        return true
     }
 
     private mutating func abandonLogin() {

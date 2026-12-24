@@ -46,10 +46,6 @@ final class InstallationStore: @unchecked Sendable {
         }
     }
 
-    func isPending(_ request: Request) -> Bool {
-        read { state in state.pending.contains { $0.id == request.operationId } }
-    }
-
     func resolve<Value>(_ request: Request, _ change: (inout InstallationState) throws -> Value) throws -> Value? {
         try update { state in
             guard state.pending.contains(where: { $0.id == request.operationId }) else { return nil }

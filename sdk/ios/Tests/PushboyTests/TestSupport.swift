@@ -54,14 +54,6 @@ extension Request {
     }
 }
 
-extension Response {
-    static func registrationConflict(_ id: UUID, version: Int64, valid: Bool) -> Response {
-        .registrationConflict(current: Registration(
-            id: id, providerConfigId: route, provider: "apns", registrationVersion: version, valid: valid
-        ))
-    }
-}
-
 actor Recorder {
     private(set) var requests: [Request] = []
     var operations: [InstallationOperation] { requests.map(\.operation) }

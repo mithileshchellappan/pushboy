@@ -6,6 +6,7 @@ struct Backend {
         var owner = UUID()
         var version: Int64 = 1
         var latest: UUID?
+        var permission: NotificationPermission?
         var isLegacy = false
         var isRetired = false
     }
@@ -50,13 +51,25 @@ struct Backend {
         accounts.first { $0.value == devices[id]?.owner }?.key
     }
 
+    func permission(of id: UUID) -> NotificationPermission? {
+        devices[id]?.permission
+    }
+
     func activeToken(of id: UUID) -> String? {
         endpoints[id].flatMap { $0.isValid ? $0.token : nil }
+    }
+
+    func isHeld(_ token: String, otherThan id: UUID) -> Bool {
+        holder(of: token, otherThan: id) != nil
     }
 
     func canClaim(_ token: String, for id: UUID) -> Bool {
         guard let holder = holder(of: token, otherThan: id), let device = devices[holder] else { return true }
         return !device.isLegacy || device.owner == devices[id]?.owner
+    }
+
+    func hasApplied(_ request: Request) -> Bool {
+        applied[request.operationId] != nil
     }
 
     func isSubscribed(_ id: UUID, to topic: String) -> Bool {
@@ -70,7 +83,10 @@ struct Backend {
         devices[id] = device
         let isCurrentOwner = request.expectedOwnershipVersion == device.version
         switch request.operation {
-        case .enroll, .refresh, .permission:
+        case .enroll, .refresh:
+            return .installation(installation(id)!)
+        case .permission(let permission):
+            devices[id]?.permission = permission
             return .installation(installation(id)!)
         case .identify(_, let customer):
             return changeOwner(request, to: customer)
@@ -213,6 +229,10 @@ struct Backend {
 
     mutating func changeOtherOwners(than id: UUID) {
         for other in others(than: id) { devices[other]?.version += 1 }
+    }
+
+    mutating func releaseOthers(than id: UUID) {
+        for other in endpoints.keys where other != id { rejectToken(of: other) }
     }
 
     private func others(than id: UUID) -> [UUID] {

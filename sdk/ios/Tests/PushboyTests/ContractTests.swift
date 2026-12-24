@@ -94,6 +94,17 @@ private let token = Data([0, 0xab, 0xff])
     #expect(client.registration?.valid == true)
 }
 
+@Test func turningPushOffAlsoReleasesThePreviousInstallation() async throws {
+    let recording = try Recording("push-off")
+    let client = try recording.client()
+    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    try client.invalidateRegistration()
+    await #expect(throws: Failure.offline) { try await client.sync() }
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.valid == false)
+}
+
 @Test func tokenClaimedElsewhereIsClaimedBackAtTheNextLaunch() async throws {
     let recording = try Recording("claimed-elsewhere")
     do {
@@ -129,6 +140,18 @@ private let token = Data([0, 0xab, 0xff])
     await #expect(throws: PushboyError.ownershipConflict) { try await client.sync() }
     #expect(client.owner == nil)
     try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.isIdentified)
+}
+
+@Test func repeatedLoginIsCheckedBeforeAConflictIsReported() async throws {
+    let recording = try Recording("repeated-login")
+    let client = try recording.client()
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    try client.identify(namespace: "store", externalId: "customer")
+    await #expect(throws: Failure.offline) { try await client.sync() }
     try await client.sync()
     #expect(await recording.isFinished)
     #expect(client.isIdentified)

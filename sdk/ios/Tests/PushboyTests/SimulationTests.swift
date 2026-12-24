@@ -10,7 +10,7 @@ import Testing
 
 private actor Simulation {
     private enum Aspect {
-        case account, push, topics
+        case account, topics
     }
 
     private let sandbox = Sandbox()
@@ -23,12 +23,15 @@ private actor Simulation {
     private var accountChanges = 0
     private var refusedLogin: InstallationOperation?
     private var hasRequestedAccount = false
-    private var token: String?
+    private var token: UInt8?
+    private var isPushOn = false
+    private var hasSentToken = false
+    private var pushChangedElsewhere = false
+    private var permission: NotificationPermission?
     private var topics: [String: Bool] = [:]
     private var undetermined: Set<Aspect> = []
     private var ownerChangedElsewhere = false
-    private var lostEndpointThisLaunch = false
-    private var lateLoginWasAccepted = false
+    private var lastRequest: InstallationOperation?
     private var delayed: [Request] = []
     private var isUnreliable = false
     private var pushIsDown = false
@@ -60,11 +63,16 @@ private actor Simulation {
         pushIsDown = false
         for _ in 1...12 where client.pendingCount > 0 { try await sync() }
         #expect(client.pendingCount == 0 || !canClaimToken, "\(log)")
-        expectAccount()
-        expectPushAndTopics()
+        expectEverything()
         while !delayed.isEmpty { deliverDelayedRequest() }
+        expectEverything()
+    }
+
+    private func expectEverything() {
         expectAccount()
-        expectPushAndTopics()
+        expectPush()
+        expectPermission()
+        expectTopics()
     }
 
     private func expectAccount() {
@@ -74,12 +82,22 @@ private actor Simulation {
         #expect(client.owner == backend.installation(client.installationId), "\(log)")
     }
 
-    private func expectPushAndTopics() {
+    private func expectPush() {
+        guard !isRetired, canClaimToken, !isPushOn || !pushChangedElsewhere else { return }
+        let id = client.installationId
+        #expect(backend.activeToken(of: id) == (isPushOn ? tokenText : nil), "\(log)")
+        #expect((client.registration?.valid == true) == isPushOn, "\(log)")
+        #expect(pushChangedElsewhere || !isTokenHeldElsewhere, "\(log)")
+    }
+
+    private func expectPermission() {
         guard !isRetired else { return }
-        if !undetermined.contains(.push), canClaimToken {
-            #expect(backend.activeToken(of: client.installationId) == token, "\(log)")
-        }
-        guard !undetermined.contains(.topics) else { return }
+        #expect(backend.permission(of: client.installationId) == permission, "\(log)")
+        #expect(client.notificationPermission == permission, "\(log)")
+    }
+
+    private func expectTopics() {
+        guard !isRetired, !undetermined.contains(.topics) else { return }
         for (topic, subscribed) in topics {
             #expect(backend.isSubscribed(client.installationId, to: topic) == subscribed, "\(topic)\n\(log)")
         }
@@ -89,14 +107,18 @@ private actor Simulation {
         hasRequestedAccount && !undetermined.contains(.account) ? account ?? "guest" : "anyone"
     }
 
-    private var canClaimToken: Bool { token.map { backend.canClaim($0, for: client.installationId) } ?? true }
+    private var tokenText: String? { token.map { "0\($0)" } }
+    private var canClaimToken: Bool { tokenText.map { backend.canClaim($0, for: client.installationId) } ?? true }
+    private var isTokenHeldElsewhere: Bool {
+        tokenText.map { backend.isHeld($0, otherThan: client.installationId) } ?? false
+    }
     private var isRetired: Bool { backend.isRetired(client.installationId) }
     private var log: String { history.joined(separator: "\n") }
 
     private func launch() throws {
         history.append("launch")
         client = nil
-        lostEndpointThisLaunch = false
+        hasSentToken = false
         client = try sandbox.client(
             proof: { [unowned self] request in try await self.prove(request) },
             transport: { [unowned self] request, proof in try await self.respond(to: request, proof) }
@@ -112,16 +134,9 @@ private actor Simulation {
         case 3, 4:
             try changeAccount(to: nil)
         case 5, 6:
-            let byte = UInt8.random(in: 1...3, using: &random)
-            history.append("token 0\(byte)")
-            token = "0\(byte)"
-            if lostEndpointThisLaunch { undetermined.insert(.push) } else { undetermined.remove(.push) }
-            try client.didRegisterForRemoteNotifications(deviceToken: Data([byte]))
+            try passToken(UInt8.random(in: 1...3, using: &random))
         case 7:
-            history.append("invalidate")
-            token = nil
-            undetermined.remove(.push)
-            try client.invalidateRegistration()
+            try turnPushOff()
         case 8, 9:
             let topic = "\(oneIn(2) ? audience : "anyone") \(oneIn(2) ? "news" : "sport")"
             let subscribed = oneIn(2)
@@ -136,9 +151,28 @@ private actor Simulation {
                 (account, confirmedAccount) = (nil, nil)
                 try client.revoke()
             } else {
-                try client.updateNotificationPermission(oneIn(2) ? .authorized : .denied)
+                try reportPermission(oneIn(2) ? .authorized : .denied)
             }
         }
+    }
+
+    private func passToken(_ token: UInt8) throws {
+        history.append("token 0\(token)")
+        if token != self.token || !isPushOn || !hasSentToken { pushChangedElsewhere = false }
+        (self.token, isPushOn, hasSentToken) = (token, true, true)
+        try client.didRegisterForRemoteNotifications(deviceToken: Data([token]))
+    }
+
+    private func turnPushOff() throws {
+        history.append("invalidate")
+        isPushOn = false
+        try client.invalidateRegistration()
+    }
+
+    private func reportPermission(_ permission: NotificationPermission) throws {
+        history.append("\(permission)")
+        self.permission = permission
+        try client.updateNotificationPermission(permission)
     }
 
     private func changeAccount(to customer: String?) throws {
@@ -164,17 +198,15 @@ private actor Simulation {
         let id = client.installationId
         let customer = oneIn(2) ? "alice" : "bob"
         let token = "0\(Int.random(in: 1...3, using: &random))"
-        switch Int.random(in: 0..<8, using: &random) {
+        let active = backend.activeToken(of: id)
+        let wasTokenHeldElsewhere = isTokenHeldElsewhere
+        switch Int.random(in: 0..<9, using: &random) {
         case 0:
             history.append("endpoint claimed elsewhere")
             backend.claimElsewhere(from: id)
-            undetermined.insert(.push)
-            lostEndpointThisLaunch = true
         case 1:
             history.append("token rejected by APNs")
             backend.rejectToken(of: id)
-            undetermined.insert(.push)
-            lostEndpointThisLaunch = true
         case 2:
             history.append("\(token) held elsewhere")
             backend.holdElsewhere(token)
@@ -185,16 +217,22 @@ private actor Simulation {
             history.append("others change owner")
             backend.changeOtherOwners(than: id)
         case 5:
+            history.append("others let go")
+            backend.releaseOthers(than: id)
+        case 6:
             history.append("backend assigns \(customer)")
             backend.assignOwner(of: id, to: oneIn(3) ? nil : customer)
             ownerChangedElsewhere = true
             undetermined.formUnion([.account, .topics])
-        case 6:
+        case 7:
             history.append("\(token) held by a legacy device of \(customer)")
             backend.holdLegacy(token, for: customer)
         default:
             history.append("account deleted")
             backend.deleteAccount(of: id)
+        }
+        if active != backend.activeToken(of: id) || !wasTokenHeldElsewhere && isTokenHeldElsewhere {
+            pushChangedElsewhere = true
         }
     }
 
@@ -206,19 +244,24 @@ private actor Simulation {
                 #expect(isRetired, "\(log)")
                 try startNewInstallation()
             }
-            expectAccount()
-            expectPushAndTopics()
+            expectEverything()
         } catch Failure.offline {
             history.append("offline")
+            expectAccountWasNotHeldBack()
         } catch let error as PushboyError {
             history.append("\(error)")
             switch error {
-            case .registrationConflict, .rejected(.membership(.publicTopic("missing"), _)):
+            case .registrationConflict:
+                expectAccountWasNotHeldBack()
+            case .rejected(let operation) where isPushRequest(operation):
+                if account == nil { expectAccountWasNotHeldBack() }
+                if !client.isRevoked { try repeatRefused(operation) }
+            case .rejected(.membership(.publicTopic("missing"), _)):
                 break
             case .rejected(let login) where login == refusedLogin:
                 refusedLogin = nil
             case .ownershipConflict:
-                #expect(ownerChangedElsewhere || lateLoginWasAccepted, "\(log)")
+                #expect(ownerChangedElsewhere, "\(log)")
                 if account != nil { undetermined.insert(.account) }
                 undetermined.insert(.topics)
             case .revoked:
@@ -232,16 +275,30 @@ private actor Simulation {
         #expect(client.isIdentified == (account != nil && account == confirmedAccount), "\(log)")
         #expect(isRetired || ownerChangedElsewhere || client.owner == nil || client.owner == owner, "\(log)")
         if client.owner == owner { ownerChangedElsewhere = false }
-        lateLoginWasAccepted = false
+    }
+
+    private func expectAccountWasNotHeldBack() {
+        if isPushRequest(lastRequest), !ownerChangedElsewhere { expectAccount() }
+    }
+
+    private func repeatRefused(_ operation: InstallationOperation) throws {
+        if case .permission = operation, let permission {
+            try reportPermission(permission)
+        } else if let token, oneIn(2) {
+            try passToken(token)
+        } else {
+            try turnPushOff()
+        }
     }
 
     private func startNewInstallation() throws {
         try client.startNewInstallation()
-        (account, confirmedAccount, hasRequestedAccount, token, topics, undetermined) = (nil, nil, false, nil, [:], [])
-        ownerChangedElsewhere = false
+        (account, confirmedAccount, hasRequestedAccount, topics, undetermined) = (nil, nil, false, [:], [])
+        (token, isPushOn, permission, ownerChangedElsewhere) = (nil, false, nil, false)
     }
 
     private func prove(_ request: Request) throws -> String? {
+        lastRequest = request.operation
         try interrupt()
         if isUnreliable, oneIn(4) {
             refuse(request)
@@ -251,7 +308,18 @@ private actor Simulation {
         return "mock-proof"
     }
 
+    private func isPushRequest(_ operation: InstallationOperation?) -> Bool {
+        switch operation {
+        case .register, .claim, .invalidateRegistration, .permission: true
+        default: false
+        }
+    }
+
     private func refuse(_ request: Request) {
+        if request.expectedRegistrationVersion != nil {
+            pushChangedElsewhere = true
+            delayed.removeAll { $0.expectedRegistrationVersion != nil }
+        }
         guard case .identify(_, let customer) = request.operation, customer == account else { return }
         history.append("refused \(customer)")
         (refusedLogin, isLoginSent) = (request.operation, false)
@@ -261,26 +329,31 @@ private actor Simulation {
 
     private func respond(to request: Request, _ proof: String?) throws -> Response {
         history.append("  \(request.operation)")
+        lastRequest = request.operation
         let changes = accountChanges
-        switch request.operation {
-        case .identify(_, let customer):
+        let isInvalidation = request.operation == .invalidateRegistration
+        let changesRegistration = request.expectedRegistrationVersion != nil
+        if case .identify(_, let customer) = request.operation {
             #expect(proof == "mock-proof" && customer == account, "\(log)")
             isLoginSent = true
-        case .invalidateRegistration:
-            #expect(request.expectedRegistrationId != nil, "\(log)")
-        default:
+        } else {
             #expect(proof == nil, "\(log)")
         }
-        if pushIsDown, request.expectedRegistrationVersion != nil { throw Failure.offline }
+        #expect(!isInvalidation || request.expectedRegistrationId != nil, "\(log)")
+        if pushIsDown, changesRegistration { throw Failure.offline }
         try interrupt()
-        if isUnreliable, case .identify = request.operation, oneIn(8) {
+        if isUnreliable, oneIn(8), proof != nil || isPushRequest(request.operation) && !backend.hasApplied(request) {
             refuse(request)
             return .rejected
         }
         if isUnreliable, oneIn(5) {
-            if case .membership = request.operation {} else if oneIn(2) { delayed.append(request) }
+            switch request.operation {
+            case .membership, .permission: break
+            default: if oneIn(2) { delayed.append(request) }
+            }
             throw Failure.offline
         }
+        if changesRegistration, !isInvalidation { (pushChangedElsewhere, hasSentToken) = (false, true) }
         let response = backend.respond(to: request)
         history.append("  \(response)")
         if case .membership(.publicTopic(let topic), _) = request.operation, case .accepted = response {
@@ -291,7 +364,9 @@ private actor Simulation {
         if isUnreliable, oneIn(5) { throw Failure.offline }
         switch (request.operation, response) {
         case (.identify, _) where changes != accountChanges, (.membership, _) where changes != accountChanges: break
+        case (.invalidateRegistration, _) where isPushOn: break
         case (.identify, .installation): (confirmedAccount, isLoginSent) = (account, false)
+        case (.identify, .ownershipConflict) where account == confirmedAccount: isLoginSent = false
         case (_, .installation(let owner)) where owner != request.owner: confirmedAccount = nil
         case (_, .ownershipConflict), (_, .revoked): (confirmedAccount, isLoginSent) = (nil, false)
         default: break
@@ -301,9 +376,8 @@ private actor Simulation {
 
     private func deliverDelayedRequest() {
         guard let request = delayed.popLast() else { return }
-        let response = backend.respond(to: request)
-        history += ["late \(request.operation)", "  \(response)"]
-        if case (.identify, .installation) = (request.operation, response) { lateLoginWasAccepted = true }
+        history.append("late \(request.operation)")
+        history.append("  \(backend.respond(to: request))")
     }
 
     private func interrupt() throws {

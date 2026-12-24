@@ -1,0 +1,32 @@
+[
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 1}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/identify",
+    "body": {"operationId": "$login", "expectedOwnershipVersion": 1, "identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 2}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/identify",
+    "body": {"operationId": "$repeat", "expectedOwnershipVersion": 2, "identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 2}, "lost": true
+  },
+  {
+    "sender": "backend", "method": "POST", "path": "/v1/devices/$installation/identify",
+    "body": {"operationId": "$assign", "expectedOwnershipVersion": 2, "identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 2}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/identify",
+    "body": {"operationId": "$repeat", "expectedOwnershipVersion": 2, "identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 409
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 2}
+  }
+]

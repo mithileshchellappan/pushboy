@@ -338,6 +338,77 @@ func loginThatCannotBeApprovedYetStaysPending(hasProof: Bool) async throws {
     #expect(!client.isIdentified)
 }
 
+private enum PushFailure: CaseIterable, Sendable {
+    case offline, hanging, refused, invalidReply, secondConflict
+}
+
+@Test(arguments: PushFailure.allCases)
+private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) async throws {
+    let sandbox = Sandbox()
+    let gate = Gate()
+    let history = Recorder()
+    let client = try sandbox.client { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .enroll: return request.installed(account)
+        case .logout: return request.installed(version: 2)
+        case .register where request.owner?.uid == anonymous: return request.registered()
+        default: break
+        }
+        if failure == .secondConflict, await history.requests.count == 2 { return .registrationConflict(current: nil) }
+        await gate.pause()
+        switch failure {
+        case .offline: throw Failure.offline
+        case .hanging: try await Task.sleep(nanoseconds: 20_000_000_000)
+        case .refused: return .rejected
+        case .secondConflict: return .registrationConflict(current: nil)
+        case .invalidReply: break
+        }
+        return .accepted
+    }
+    try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    try client.logout()
+    await gate.release()
+    if failure == .hanging { try await client.sync() }
+    let result = await sync.result
+    #expect(client.owner?.ownershipVersion == 2)
+    #expect(client.registration?.valid == (failure == .refused ? nil : true))
+    if failure != .refused { try result.get() }
+}
+
+@Test(arguments: ["alice", "bob"])
+func onlyAnotherAccountInterruptsARegistration(customer: String) async throws {
+    let sandbox = Sandbox()
+    let gate = Gate()
+    let history = Recorder()
+    let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify(_, "alice"): return request.installed(account, version: 2)
+        case .identify: return request.installed(UUID(), version: 3)
+        case .register where request.owner?.uid == account:
+            await gate.pause()
+            try await Task.sleep(nanoseconds: customer == "alice" ? 20_000_000 : 20_000_000_000)
+            return request.registered()
+        default: return request.registered()
+        }
+    }
+    try client.identify(namespace: "shop", externalId: "alice")
+    try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    try client.identify(namespace: "shop", externalId: customer)
+    async let afterLogin: Void = client.sync()
+    await gate.release()
+    try await afterLogin
+    try await sync.value
+    #expect(await history.requests.count == (customer == "alice" ? 4 : 5))
+    #expect(client.owner?.ownershipVersion == (customer == "alice" ? 2 : 3))
+}
+
 @Test(arguments: ["alice", "bob"])
 func refusedLoginSignsOutUnlessItRepeatsTheCurrentAccount(customer: String) async throws {
     let sandbox = Sandbox()
@@ -582,8 +653,9 @@ private func invalidReplyLeavesTheRequestPending(_ invalid: InvalidReply) async 
         try client.logout()
         try client.logout()
         try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
+        try client.invalidateRegistration()
         try client.updateNotificationPermission(.authorized)
         try client.setSubscription(.publicTopic("news"), subscribed: true)
-        #expect(client.pendingCount == 5)
+        #expect(client.pendingCount == 6)
     }
 }
