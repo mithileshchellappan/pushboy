@@ -75,7 +75,7 @@ type fakeTenantPushRoutes struct {
 	err   error
 }
 
-func (r *fakeTenantPushRoutes) SendPush(ctx context.Context, ref model.ProviderRef, _ model.Platform, _ string, _ *model.NotificationPayload, admit dispatch.TenantAdmission) error {
+func (r *fakeTenantPushRoutes) SendPush(ctx context.Context, ref model.ProviderRef, _ model.Platform, _ int64, _ string, _ *model.NotificationPayload, admit dispatch.TenantAdmission) error {
 	if err := admit(ctx, ref, 1); err != nil {
 		return err
 	}
@@ -270,36 +270,65 @@ func TestDispatchTenantPushRetriesAdmissionBeforeSending(t *testing.T) {
 	}
 }
 
-func TestFanoutTenantPushRetriesCurrentPageAndFinalization(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+func TestPushPlanReplaysPendingReceiptsAndScansOnlyClaimedRanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	store := &fakeTenantPushFanoutStore{}
+	store := &fakeTenantPushFanoutStore{finalizeError: &pq.Error{Code: "57014"}}
+	job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New()}
 	var emitted []string
-	err := FanoutTenantPush(ctx, store, 2, model.JobItem{ID: uuid.NewString()}, func(_ context.Context, task model.SendTask) error {
-		emitted = append(emitted, task.Target.ReceiptID)
-		return nil
+	err := PlanTenantPush(ctx, store, job, func(ctx context.Context, batch model.PushBatch) error {
+		if batch.Job != job || batch.RangeCount != 4 {
+			t.Fatalf("plan changed the job: %+v", batch)
+		}
+		return FanoutTenantPush(ctx, store, 2, batch, func(_ context.Context, task model.SendTask) error {
+			if task.RouteVersions[uuid.Nil] != 3 {
+				t.Fatal("lost provider version on fanout")
+			}
+			emitted = append(emitted, task.Target.ReceiptID)
+			return nil
+		})
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(store.scanLimits, []int{2, 2048}) {
-		t.Fatalf("scan page limits = %v", store.scanLimits)
+	if !slices.Equal(store.claimed, []int{2}) || !slices.Equal(store.scanLimits, []int{2, 2048}) {
+		t.Fatalf("claims = %v, scan page limits = %v", store.claimed, store.scanLimits)
 	}
 	if !slices.Equal(emitted, []string{"a", "b", "c", "d"}) ||
-		!slices.Equal(store.cursors, []string{"", "", "b", "b"}) || store.finalizeCalls != 2 {
+		!slices.Equal(store.cursors, []string{"", "", "b", "b"}) || store.finalizeCalls != 3 {
 		t.Fatalf("emitted %v with cursors %v and %d finalize attempts", emitted, store.cursors, store.finalizeCalls)
 	}
 }
 
 type fakeTenantPushFanoutStore struct {
 	publicationError error
+	finalizeError    error
 	cursors          []string
+	claimed          []int
 	scanLimits       []int
 	finalizeCalls    int
+	renew            func() bool
+	scan             func(context.Context) ([]string, bool, error)
 }
 
 func (s *fakeTenantPushFanoutStore) AcknowledgeTenantPushJobPublication(context.Context, uuid.UUID, string) error {
 	return s.publicationError
+}
+
+func (s *fakeTenantPushFanoutStore) PlanTenantPush(context.Context, uuid.UUID, string) (model.PushPlan, error) {
+	return model.PushPlan{RangeCount: 4, Ordinals: []int{model.PushBatchReplay, 2}, RouteVersions: map[uuid.UUID]int64{uuid.Nil: 3}}, nil
+}
+
+func (s *fakeTenantPushFanoutStore) ClaimTenantPushBatch(_ context.Context, batch model.PushBatch, _ time.Duration) (int64, error) {
+	s.claimed = append(s.claimed, batch.Ordinal)
+	if len(s.claimed) > 1 {
+		return 0, nil
+	}
+	return 7, nil
+}
+
+func (s *fakeTenantPushFanoutStore) RenewTenantPushBatch(_ context.Context, _ model.PushBatch, generation int64, _ time.Duration) (bool, error) {
+	return generation == 7 && s.renew(), nil
 }
 
 func (s *fakeTenantPushFanoutStore) GetTenantPushRecipientBatch(_ context.Context, _ uuid.UUID, _, cursor string, _ int) ([]string, error) {
@@ -316,7 +345,13 @@ func (s *fakeTenantPushFanoutStore) GetTenantPushRecipientBatch(_ context.Contex
 	}
 }
 
-func (s *fakeTenantPushFanoutStore) ScanTenantPushPage(_ context.Context, _ uuid.UUID, _ string, limit int) ([]string, bool, error) {
+func (s *fakeTenantPushFanoutStore) ScanTenantPushPage(ctx context.Context, _ model.PushBatch, generation int64, limit int) ([]string, bool, error) {
+	if generation != 7 {
+		return nil, false, errors.New("wrong generation")
+	}
+	if s.scan != nil {
+		return s.scan(ctx)
+	}
 	s.scanLimits = append(s.scanLimits, limit)
 	if len(s.scanLimits) == 1 {
 		return nil, false, nil
@@ -327,19 +362,109 @@ func (s *fakeTenantPushFanoutStore) ScanTenantPushPage(_ context.Context, _ uuid
 func (s *fakeTenantPushFanoutStore) FinalizeTenantJobDispatch(context.Context, uuid.UUID, string) error {
 	s.finalizeCalls++
 	if s.finalizeCalls == 1 {
-		return &pq.Error{Code: "57014"}
+		return s.finalizeError
 	}
 	return nil
 }
 
-func TestFanoutTenantPushPropagatesPublicationAcknowledgementFailure(t *testing.T) {
-	failure := errors.New("publication write failed")
-	store := &fakeTenantPushFanoutStore{publicationError: failure}
-	err := FanoutTenantPush(t.Context(), store, 2, model.JobItem{ID: uuid.NewString()}, func(context.Context, model.SendTask) error {
-		t.Fatal("sent a task without acknowledging publication")
+func TestPlanTenantPushPublicationFailuresStayRecoverable(t *testing.T) {
+	failure := errors.New("publication failed")
+	for _, ackErr := range []error{failure, nil} {
+		store := &fakeTenantPushFanoutStore{publicationError: ackErr}
+		err := PlanTenantPush(t.Context(), store, model.JobItem{ID: uuid.NewString()}, func(context.Context, model.PushBatch) error {
+			if ackErr != nil {
+				t.Fatal("offered a batch without acknowledging publication")
+			}
+			return failure
+		})
+		if !errors.Is(err, failure) || !errors.Is(err, ErrTenantPushPublication) {
+			t.Fatalf("plan returned %v, want a recoverable publication failure", err)
+		}
+	}
+}
+
+func TestBatchRedeliveryRetriesFinalizationWithoutRescanning(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	store := &fakeTenantPushFanoutStore{finalizeError: errors.New("finalize failed")}
+	batches := pipeline.NewMemoryPipeline[model.PushBatch](1)
+	tasks := pipeline.NewMemoryPipeline[model.SendTask](1)
+	if err := batches.Submit(ctx, model.PushBatch{Ordinal: 2, RangeCount: 4}); err != nil {
+		t.Fatal(err)
+	}
+	scanner := NewMaster(batches, tasks, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
+		return FanoutTenantPush(ctx, store, 500, batch, emit)
+	})
+	scanner.SetOnSettled(func(model.PushBatch) { stop() })
+	scanner.Start(ctx)
+	if !slices.Equal(store.claimed, []int{2, 2}) || !slices.Equal(store.scanLimits, []int{64, 2048}) || store.finalizeCalls != 2 {
+		t.Fatalf("claims = %v, page limits = %v, finalize calls = %d", store.claimed, store.scanLimits, store.finalizeCalls)
+	}
+}
+
+func TestBatchRenewsWhileBackpressuredAndStopsOnLeaseLoss(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	tasks := pipeline.NewMemoryPipeline[string](0)
+	renewals := 0
+	store := &fakeTenantPushFanoutStore{
+		renew: func() bool {
+			renewals++
+			return renewals == 1
+		},
+		scan: func(context.Context) ([]string, bool, error) { return []string{"blocked"}, false, nil },
+	}
+	err := scanPushBatch(ctx, store, model.PushBatch{}, 1, 60*time.Millisecond, func(ctx context.Context, ids []string) error {
+		return tasks.Submit(ctx, ids[0])
+	})
+	if !errors.Is(err, context.Canceled) || renewals != 2 {
+		t.Fatalf("blocked offer ended with error=%v after %d renewals", err, renewals)
+	}
+}
+
+func TestFinalPageOffersSurviveConcurrentLeaseCompletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	store := &fakeTenantPushFanoutStore{
+		renew: func() bool { return false },
+		scan: func(ctx context.Context) ([]string, bool, error) {
+			<-ctx.Done()
+			return []string{"committed"}, true, nil
+		},
+	}
+	tasks := pipeline.NewMemoryPipeline[string](1)
+	err := scanPushBatch(ctx, store, model.PushBatch{}, 1, 60*time.Millisecond, func(ctx context.Context, ids []string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return tasks.Submit(ctx, ids[0])
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := tasks.Receive(ctx)
+	if err != nil || item.Get() != "committed" {
+		t.Fatalf("last offer = %v, %v", item, err)
+	}
+}
+
+func TestFanoutReplaysPendingReceiptsAfterLostCommitReply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	first := true
+	store := &fakeTenantPushFanoutStore{scan: func(context.Context) ([]string, bool, error) {
+		if first {
+			first = false
+			return nil, false, driver.ErrBadConn
+		}
+		return nil, true, nil
+	}}
+	var receipts []string
+	err := FanoutTenantPush(ctx, store, 2, model.PushBatch{}, func(_ context.Context, task model.SendTask) error {
+		receipts = append(receipts, task.Target.ReceiptID)
 		return nil
 	})
-	if !errors.Is(err, failure) || !errors.Is(err, ErrTenantPushPublicationAcknowledgement) {
-		t.Fatalf("fanout returned %v, want the acknowledgement failure", err)
+	if err != nil || !slices.Equal(receipts, []string{"a", "b", "c"}) {
+		t.Fatalf("replayed %v after lost commit, err=%v", receipts, err)
 	}
 }

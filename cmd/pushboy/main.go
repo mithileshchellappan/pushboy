@@ -102,6 +102,7 @@ func main() {
 	tenantRoutes := dispatch.NewTenantChannelRouter(tenantProviders, cfg)
 
 	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, store.RecordTenantPushFanoutFailure)
+	batchPipeline := pipeline.NewMemoryPipeline[model.PushBatch](cfg.JobQueueSize)
 	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](cfg.TaskQueueSize)
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
@@ -116,21 +117,11 @@ func main() {
 	}
 	pushScheduler.Start(workerCtx)
 
-	var masterWg sync.WaitGroup
-	var senderWg sync.WaitGroup
+	var masterWg, scannerWg, senderWg sync.WaitGroup
 
 	for range cfg.WorkerCount {
-		masterWg.Add(1)
-		master := workers.NewMaster[model.JobItem, model.SendTask](jobPipeline, taskPipeline, func(ctx context.Context,
-			job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-			return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, job, func(ctx context.Context, task model.SendTask) error {
-				pushScheduler.TaskQueued(job.ID)
-				if err := emit(ctx, task); err != nil {
-					pushScheduler.TaskComplete(job.ID)
-					return err
-				}
-				return nil
-			})
+		master := workers.NewMaster(jobPipeline, batchPipeline, func(ctx context.Context, job model.JobItem, emit func(context.Context, model.PushBatch) error) error {
+			return workers.PlanTenantPush(ctx, store, job, trackPushOffer(pushScheduler, job.ID, emit))
 		})
 		master.SetOnStart(func(job model.JobItem) {
 			pushScheduler.FanoutStarted(job.ID)
@@ -138,9 +129,22 @@ func main() {
 		master.SetOnSettled(func(job model.JobItem) {
 			pushScheduler.FanoutComplete(job.ID)
 		})
+		masterWg.Add(1)
 		go func() {
 			defer masterWg.Done()
 			master.Start(workerCtx)
+		}()
+
+		scanner := workers.NewMaster(batchPipeline, taskPipeline, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
+			return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, batch, trackPushOffer(pushScheduler, batch.Job.ID, emit))
+		})
+		scanner.SetOnSettled(func(batch model.PushBatch) {
+			pushScheduler.TaskComplete(batch.Job.ID)
+		})
+		scannerWg.Add(1)
+		go func() {
+			defer scannerWg.Done()
+			scanner.Start(workerCtx)
 		}()
 	}
 
@@ -199,6 +203,7 @@ func main() {
 		},
 		append([]drainStage{
 			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
+			{name: "batch pipeline", pipe: batchPipeline, workers: &scannerWg},
 			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
 			{name: "outcome pipeline", pipe: dlqPipeline, workers: &outcomeWg},
 		}, laStages...),
@@ -210,10 +215,21 @@ func main() {
 	log.Println("Pushboy exiting. See ya!")
 }
 
+func trackPushOffer[T any](sched *scheduler.Scheduler, jobID string, emit func(context.Context, T) error) func(context.Context, T) error {
+	return func(ctx context.Context, item T) error {
+		sched.TaskQueued(jobID)
+		if err := emit(ctx, item); err != nil {
+			sched.TaskComplete(jobID)
+			return err
+		}
+		return nil
+	}
+}
+
 func newPushJobPipeline(shutdownCtx context.Context, size int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.MemoryPipeline[model.JobItem] {
 	return pipeline.NewMemoryPipelineWithOptions(size, pipeline.MemoryOptions[model.JobItem]{
 		OnDeadLetter: func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
-			if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublicationAcknowledgement) {
+			if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublication) {
 				return
 			}
 			failCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)

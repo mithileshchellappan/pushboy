@@ -8,11 +8,15 @@ Immediate push jobs, scheduled promotions and Live Activity dispatches insert a 
 
 Each handoff is unique by `(lane, stage, dedupe_key)`. Its payload holds only the tenant and job or dispatch IDs. Normal push uses the same ID for the job, the notification and every queue offer.
 
-After commit, the API or scheduler offers immediate or newly due work to the bounded queue without waiting for space. The API returns HTTP 202 even when the queue is full. A master acknowledges a pending handoff before fanout. The relay leases pending handoffs to recover missed offers, including a crash after commit. When the queue fills, the relay releases its leases on the blocked job and the rest of the unsubmitted batch. They stay pending for the next poll without consuming a retry. If the relay crashes, the leases expire after 30 seconds. The in-memory queue admits one copy of a push job per process while its fanout or recipient tasks are active.
+After commit, the API or scheduler offers immediate or newly due work to the bounded queue without waiting for space. The API returns HTTP 202 even when the queue is full. A master acknowledges a pending handoff before fanout. The relay leases pending handoffs to recover missed offers, including a crash after commit. When the queue fills, the relay releases its leases on the blocked job and the rest of the unsubmitted batch. They stay pending for the next poll without consuming a retry. If the relay crashes, the leases expire after 30 seconds. The in-memory queue coalesces ordinary offers of the same job. Recovery can reoffer a lost range while other ranges or recipients for that job are still active.
 
 ## Recovery during push dispatch
 
-A new job starts with zero selected recipients. Each page commits its receipts and scan cursor together. A worker recovering an acknowledged job first queues any pending receipts and resumes an unfinished scan, even if it has no receipts yet. An empty audience completes once the scan ends.
+A new job starts with zero selected recipients. The master uses the normal topic subscriber count to choose 1–256 disjoint user UUID ranges. A direct send uses one range. The ranges cover the entire UUID space even when the count is stale. After committing the plan in PostgreSQL, the master queues each range with the job and provider version hints. A matching hint and receipt claim allow a cached provider client to be reused. Admission still checks current eligibility before sending.
+
+A scanner claims a range for 30 seconds and renews it every 10 seconds. Each page commits its receipts and user/device cursor together. A new claim increments the generation, so a previous owner cannot advance the cursor. The scheduler reoffers unclaimed or expired ranges through the master. Recovery also replays pending receipts. A duplicate offer must win the corresponding database claim to do work. An empty audience completes once all ranges finish.
+
+Before rolling migration 49 back, allow all active range scans to finish. The rollback refuses to discard unfinished ranges on active jobs.
 
 The first receipt for an installation or provider endpoint wins, even if skipped. Moving a token to a new installation on the same route during a scan cannot produce a second receipt for that endpoint. Changing accounts or replacing the token on the same installation cannot produce a second receipt for that installation.
 

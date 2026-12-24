@@ -159,9 +159,11 @@ Stop all Pushboy processes before applying migration 47. Older workers can compl
 
 Migration 48 scans memberships once to populate up to 16 normal subscriber counters per topic. It takes `SHARE ROW EXCLUSIVE` locks on `topics` and `user_topic_subscriptions`, blocking writes to both tables. Rolling back to 47 takes `ACCESS EXCLUSIVE` locks on both tables and drops the counters and triggers. Memberships and delivery history remain intact.
 
+Stop Pushboy before migration 49. It takes an `ACCESS EXCLUSIVE` lock on `publish_jobs`, moves each unfinished scan with a cursor into one full-range batch, and leaves unstarted sends for the planner. Drain active batches before rolling back. The downgrade refuses to discard unfinished ranges.
+
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 48. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 49. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 

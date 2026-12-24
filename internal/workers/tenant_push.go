@@ -14,61 +14,157 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
 
-var ErrTenantPushPublicationAcknowledgement = errors.New("tenant push publication acknowledgement failed")
+var ErrTenantPushPublication = errors.New("tenant push publication failed")
 
-type tenantPushFanoutStore interface {
+type tenantPushPlanStore interface {
 	AcknowledgeTenantPushJobPublication(ctx context.Context, tenantID uuid.UUID, jobID string) error
-	GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error)
-	ScanTenantPushPage(ctx context.Context, tenantID uuid.UUID, jobID string, limit int) ([]string, bool, error)
-	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
+	PlanTenantPush(ctx context.Context, tenantID uuid.UUID, jobID string) (model.PushPlan, error)
 }
 
-func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSize int, job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-	if batchSize < 1 {
-		return errors.New("tenant push batch size must be positive")
-	}
+func PlanTenantPush(ctx context.Context, store tenantPushPlanStore, job model.JobItem, emit func(context.Context, model.PushBatch) error) error {
 	if err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
 		return store.AcknowledgeTenantPushJobPublication(ctx, job.TenantID, job.ID)
 	}); err != nil {
-		return fmt.Errorf("%w: %w", ErrTenantPushPublicationAcknowledgement, err)
+		return fmt.Errorf("%w: acknowledge job: %w", ErrTenantPushPublication, err)
 	}
-	cursor := ""
-	scanSize := min(batchSize, 256)
-	replay, done := true, false
-	for !done {
-		var ids []string
-		err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
-			var err error
-			if replay {
-				ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
-				if err == nil {
-					replay = len(ids) == batchSize
-					if replay {
-						cursor = ids[len(ids)-1]
-					}
-				}
-			} else {
-				ids, done, err = store.ScanTenantPushPage(ctx, job.TenantID, job.ID, scanSize)
-				if err != nil {
-					cursor, replay, done = "", true, false
-				} else {
-					scanSize = 2048
-				}
-			}
-			return err
-		})
-		if err != nil {
-			return err
+	var plan model.PushPlan
+	if err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		var err error
+		plan, err = store.PlanTenantPush(ctx, job.TenantID, job.ID)
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, ordinal := range plan.Ordinals {
+		if err := emit(ctx, model.PushBatch{Job: job, Ordinal: ordinal, RangeCount: plan.RangeCount, RouteVersions: plan.RouteVersions}); err != nil {
+			return fmt.Errorf("%w: offer batch %d: %w", ErrTenantPushPublication, ordinal, err)
 		}
+	}
+	return nil
+}
+
+type tenantPushFanoutStore interface {
+	ClaimTenantPushBatch(ctx context.Context, batch model.PushBatch, ttl time.Duration) (int64, error)
+	RenewTenantPushBatch(ctx context.Context, batch model.PushBatch, generation int64, ttl time.Duration) (bool, error)
+	ScanTenantPushPage(ctx context.Context, batch model.PushBatch, generation int64, limit int) ([]string, bool, error)
+	GetTenantPushRecipientBatch(ctx context.Context, tenantID uuid.UUID, jobID, cursor string, batchSize int) ([]string, error)
+	FinalizeTenantJobDispatch(ctx context.Context, tenantID uuid.UUID, jobID string) error
+}
+
+func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSize int, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
+	if batchSize < 1 {
+		return errors.New("tenant push batch size must be positive")
+	}
+	offer := func(ctx context.Context, ids []string) error {
 		for _, id := range ids {
-			if err := emit(ctx, model.SendTask{Job: &job, Target: model.SendTarget{ReceiptID: id}}); err != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := emit(ctx, model.SendTask{Job: &batch.Job, RouteVersions: batch.RouteVersions, Target: model.SendTarget{ReceiptID: id}}); err != nil {
 				return err
 			}
 		}
+		return nil
+	}
+	if batch.Ordinal == model.PushBatchReplay {
+		if err := replayPushReceipts(ctx, store, batch.Job, batchSize, offer); err != nil {
+			return err
+		}
+	} else if err := scanPushBatch(ctx, store, batch, batchSize, 30*time.Second, offer); err != nil {
+		return err
 	}
 	return storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
-		return store.FinalizeTenantJobDispatch(ctx, job.TenantID, job.ID)
+		return store.FinalizeTenantJobDispatch(ctx, batch.Job.TenantID, batch.Job.ID)
 	})
+}
+
+func replayPushReceipts(ctx context.Context, store tenantPushFanoutStore, job model.JobItem, batchSize int, offer func(context.Context, []string) error) error {
+	cursor := ""
+	for {
+		var ids []string
+		if err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+			var err error
+			ids, err = store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, cursor, batchSize)
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := offer(ctx, ids); err != nil {
+			return err
+		}
+		if len(ids) < batchSize {
+			return nil
+		}
+		cursor = ids[len(ids)-1]
+	}
+}
+
+func scanPushBatch(ctx context.Context, store tenantPushFanoutStore, batch model.PushBatch, batchSize int, ttl time.Duration, offer func(context.Context, []string) error) error {
+	var generation int64
+	if err := storage.RetryTenantPushDB(ctx, func(ctx context.Context) error {
+		var err error
+		generation, err = store.ClaimTenantPushBatch(ctx, batch, ttl)
+		return err
+	}); err != nil || generation == 0 {
+		return err
+	}
+	lease, cancel := context.WithCancelCause(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(ttl / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-lease.Done():
+				return
+			case <-ticker.C:
+				renew, stop := context.WithTimeout(lease, ttl/3)
+				ok, err := store.RenewTenantPushBatch(renew, batch, generation, ttl)
+				stop()
+				if err != nil || !ok {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancel(nil)
+		<-stopped
+	}()
+	limit := min(batchSize, 256)
+	if batch.RangeCount > 1 {
+		limit = min(limit, 64)
+	}
+	for ; ; limit = 2048 {
+		var ids []string
+		var done, retry bool
+		err := storage.RetryTenantPushDB(lease, func(ctx context.Context) error {
+			if retry {
+				if err := replayPushReceipts(ctx, store, batch.Job, batchSize, offer); err != nil {
+					return err
+				}
+			}
+			var err error
+			ids, done, err = store.ScanTenantPushPage(ctx, batch, generation, limit)
+			retry = err != nil
+			return err
+		})
+		if err == nil && done {
+			cancel(nil)
+			return offer(ctx, ids)
+		}
+		if err == nil {
+			err = offer(lease, ids)
+		}
+		if err != nil {
+			if lease.Err() != nil {
+				return context.Cause(lease)
+			}
+			return err
+		}
+	}
 }
 
 type tenantPushDispatchStore interface {
@@ -78,7 +174,7 @@ type tenantPushDispatchStore interface {
 }
 
 type tenantPushDispatchRoutes interface {
-	SendPush(ctx context.Context, ref model.ProviderRef, platform model.Platform, token string, payload *model.NotificationPayload, admit dispatch.TenantAdmission) error
+	SendPush(ctx context.Context, ref model.ProviderRef, platform model.Platform, version int64, token string, payload *model.NotificationPayload, admit dispatch.TenantAdmission) error
 }
 
 func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, routes tenantPushDispatchRoutes, task model.SendTask, outcomes pipeline.Pipeline[model.SendOutcome]) error {
@@ -100,7 +196,11 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	var admittedRegistrationVersion int64
 	var expired bool
 	if err == nil {
-		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
+		version := task.RouteVersions[attempt.ProviderRef.RouteID]
+		if version != attempt.CredentialVersion {
+			version = 0
+		}
+		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, version, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
 			current, e := checkTenantPushRecipient(ctx, store, job, id, claimID)
 			switch {
 			case errors.Is(e, storage.ErrTenantPushRecipientStale), errors.Is(e, storage.ErrTenantPushRecipientDone):

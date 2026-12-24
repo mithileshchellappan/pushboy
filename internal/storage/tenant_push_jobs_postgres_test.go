@@ -23,12 +23,27 @@ func tenantPushJobTestTenant(t *testing.T, store *PostgresStore) uuid.UUID {
 	return tenant
 }
 
+func claimScanBatch(t *testing.T, store *PostgresStore, tenant uuid.UUID, jobID string) (model.PushBatch, int64) {
+	t.Helper()
+	plan, err := store.PlanTenantPush(t.Context(), tenant, jobID)
+	if err != nil || len(plan.Ordinals) != 1 || plan.Ordinals[0] != 0 {
+		t.Fatalf("plan for %s = %v, %v", jobID, plan, err)
+	}
+	batch := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: jobID}, Ordinal: plan.Ordinals[0]}
+	epoch, err := store.ClaimTenantPushBatch(t.Context(), batch, time.Minute)
+	if err != nil || epoch < 1 {
+		t.Fatalf("claim for %s = %d, %v", jobID, epoch, err)
+	}
+	return batch, epoch
+}
+
 func scanTenantPushJob(t *testing.T, store *PostgresStore, tenant uuid.UUID, jobID string, wantTotal int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	batch, epoch := claimScanBatch(t, store, tenant, jobID)
 	for {
-		_, done, err := store.ScanTenantPushPage(ctx, tenant, jobID, 2)
+		_, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1047,7 +1062,8 @@ func TestPostgresTenantPushCrashRecoveryAndClaimExpiration(t *testing.T) {
 	if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, interrupted.ID); err != nil {
 		t.Fatal(err)
 	}
-	claimed, done, err := store.ScanTenantPushPage(ctx, tenant, interrupted.ID, 3)
+	batch, epoch := claimScanBatch(t, store, tenant, interrupted.ID)
+	claimed, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 3)
 	if err != nil || !done || len(claimed) != 2 {
 		t.Fatalf("final page = %v, %t, %v", claimed, done, err)
 	}

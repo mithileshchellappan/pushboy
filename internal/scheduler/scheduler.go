@@ -55,7 +55,7 @@ type PushJobPipeline interface {
 
 type Scheduler struct {
 	store         schedulerStore
-	jobPipeline   PushJobPipeline
+	jobPipeline   *trackedJobPipeline
 	stopChan      chan struct{}
 	wakeScheduled chan struct{}
 	interval      int
@@ -106,14 +106,14 @@ func (p *trackedJobPipeline) Submit(ctx context.Context, item model.JobItem) err
 }
 
 func (p *trackedJobPipeline) SubmitWithID(ctx context.Context, _ string, item model.JobItem) error {
-	return p.submit(ctx, item, true)
+	return p.submit(ctx, item, true, false)
 }
 
 func (p *trackedJobPipeline) TrySubmitWithID(ctx context.Context, _ string, item model.JobItem) error {
-	return p.submit(ctx, item, false)
+	return p.submit(ctx, item, false, false)
 }
 
-func (p *trackedJobPipeline) submit(ctx context.Context, item model.JobItem, wait bool) error {
+func (p *trackedJobPipeline) submit(ctx context.Context, item model.JobItem, wait, recovery bool) error {
 	s := p.scheduler
 	s.mu.Lock()
 	progress := s.tracked[item.ID]
@@ -121,7 +121,8 @@ func (p *trackedJobPipeline) submit(ctx context.Context, item model.JobItem, wai
 		progress = &pushJobProgress{}
 		s.tracked[item.ID] = progress
 	}
-	if current := progress.submission; current != nil {
+	current := progress.submission
+	if current != nil && (!recovery || progress.queued != 0 || progress.activeFanouts != 0) {
 		s.mu.Unlock()
 		if !wait {
 			select {
@@ -151,7 +152,7 @@ func (p *trackedJobPipeline) submit(ctx context.Context, item model.JobItem, wai
 	}
 	s.mu.Lock()
 	if submission.err != nil && progress.submission == submission {
-		progress.submission = nil
+		progress.submission = current
 		progress.queued--
 		if progress.activeFanouts == 0 && progress.tasks == 0 {
 			delete(s.tracked, item.ID)
@@ -421,7 +422,7 @@ func (s *Scheduler) recoverTenantPushJobs(ctx context.Context, minAge time.Durat
 			UserID:   job.UserID,
 		}
 		submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
-		err := s.jobPipeline.Submit(submitCtx, jobItem)
+		err := s.jobPipeline.submit(submitCtx, jobItem, true, true)
 		cancel()
 		if err != nil {
 			return

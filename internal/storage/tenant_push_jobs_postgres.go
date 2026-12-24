@@ -416,7 +416,7 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	var id string
 	err = tx.QueryRowContext(ctx, `
 		SELECT id FROM publish_jobs
-		WHERE tenant_id = $1 AND id = $2
+		WHERE tenant_id = $1 AND id = $2 AND remaining_batches = 0
 			AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
 		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -480,12 +480,22 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 			AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
 			AND j.payload IS NOT NULL AND j.payload <> 'null'::jsonb
 			AND COALESCE(j.scheduled_at, j.created_at) <= statement_timestamp() - make_interval(secs => $2)
-			AND j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[]))
-			AND (NOT j.scan_complete OR (
-				SELECT true FROM delivery_receipts r
-				WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
-				ORDER BY r.id LIMIT 1
-			))
+			AND (
+				(j.remaining_batches > 0 AND NOT j.scan_complete AND (
+					j.expires_at <= statement_timestamp() OR (
+						SELECT true FROM push_batches b WHERE b.tenant_id = j.tenant_id AND b.job_id = j.id
+							AND NOT b.complete AND b.available_at <= statement_timestamp()
+							AND (b.lease_until IS NULL OR b.lease_until <= statement_timestamp()) LIMIT 1
+					)
+				))
+				OR (j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[])) AND (
+					(NOT j.scan_complete AND j.batch_count = 0) OR (
+						SELECT true FROM delivery_receipts r
+						WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
+						ORDER BY r.id LIMIT 1
+					)
+				))
+			)
 			AND NOT EXISTS (
 				SELECT 1 FROM queue_handoffs q
 				WHERE q.tenant_id = j.tenant_id AND q.lane = 'push' AND q.stage = 'job'

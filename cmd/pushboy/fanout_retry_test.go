@@ -14,16 +14,16 @@ import (
 
 func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
 	for _, tt := range []struct {
-		name         string
-		failures     int
-		shutdown     bool
-		ackFailure   bool
-		wantAttempts int
-		wantRecorded bool
+		name               string
+		failures           int
+		shutdown           bool
+		publicationFailure bool
+		wantAttempts       int
+		wantRecorded       bool
 	}{
 		{name: "second attempt succeeds", failures: 1, wantAttempts: 2},
 		{name: "attempts exhausted", failures: 3, wantAttempts: 3, wantRecorded: true},
-		{name: "acknowledgement attempts exhausted", failures: 3, ackFailure: true, wantAttempts: 3},
+		{name: "publication attempts exhausted", failures: 3, publicationFailure: true, wantAttempts: 3},
 		{name: "shutdown during last attempt", failures: 3, shutdown: true, wantAttempts: 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -42,14 +42,14 @@ func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
 				recorded = true
 				return nil
 			})
-			tasks := pipeline.NewMemoryPipeline[model.SendTask](1)
-			master := workers.NewMaster(jobs, tasks, func(context.Context, model.JobItem, func(context.Context, model.SendTask) error) error {
+			tasks := pipeline.NewMemoryPipeline[model.PushBatch](1)
+			master := workers.NewMaster(jobs, tasks, func(context.Context, model.JobItem, func(context.Context, model.PushBatch) error) error {
 				attempts++
 				if tt.shutdown && attempts == tt.wantAttempts {
 					beginShutdown()
 				}
-				if tt.ackFailure {
-					return workers.ErrTenantPushPublicationAcknowledgement
+				if tt.publicationFailure {
+					return workers.ErrTenantPushPublication
 				}
 				if attempts <= tt.failures {
 					return errors.New("injected push fanout failure")

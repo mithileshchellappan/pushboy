@@ -12,58 +12,75 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
-func (s *PostgresStore) ScanTenantPushPage(ctx context.Context, tenantID uuid.UUID, jobID string, limit int) ([]string, bool, error) {
-	if limit < 1 {
+func (s *PostgresStore) ScanTenantPushPage(ctx context.Context, batch model.PushBatch, epoch int64, limit int) ([]string, bool, error) {
+	if limit < 1 || epoch <= 0 {
 		return nil, false, ErrInvalidTenantResource
 	}
 	page, err := s.pushPage.prepare(ctx, s.db, insertPushPage+advancePushScan)
 	if err != nil {
 		return nil, false, fmt.Errorf("prepare push scan: %w", err)
 	}
-	ids, done, err := s.scanTenantPushPage(ctx, tenantID, jobID, limit, page)
+	ids, done, err := s.scanTenantPushPage(ctx, batch, epoch, limit, page)
 	var conflict *pq.Error
 	if errors.As(err, &conflict) && conflict.Code == "23505" && (conflict.Constraint == "delivery_receipts_job_device_idx" || conflict.Constraint == "delivery_receipts_pkey") {
-		return s.scanTenantPushPage(ctx, tenantID, jobID, limit, nil)
+		return s.scanTenantPushPage(ctx, batch, epoch, limit, nil)
 	}
 	return ids, done, err
 }
 
-func (s *PostgresStore) scanTenantPushPage(ctx context.Context, tenantID uuid.UUID, jobID string, limit int, page *sql.Stmt) ([]string, bool, error) {
+func (s *PostgresStore) scanTenantPushPage(ctx context.Context, batch model.PushBatch, epoch int64, limit int, page *sql.Stmt) ([]string, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	defer tx.Rollback()
 
-	var user, cursorUser, cursorDevice, generation uuid.NullUUID
+	tenantID, jobID := batch.Job.TenantID, batch.Job.ID
+	var user, cursorUser, cursorDevice, generation, upper uuid.NullUUID
+	var lower uuid.UUID
 	var topic sql.NullString
 	var complete, expired bool
 	err = tx.QueryRowContext(ctx, `
-		SELECT user_uid, tenant_topic_id, topic_generation, scan_user_uid, scan_device_id, scan_complete,
-			expires_at IS NOT NULL AND expires_at <= clock_timestamp()
-		FROM publish_jobs WHERE tenant_id = $1 AND id = $2 AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
-		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&user, &topic, &generation, &cursorUser, &cursorDevice, &complete, &expired)
+		WITH owned AS MATERIALIZED (
+			SELECT lower_uid, upper_uid, cursor_uid, cursor_device, lease_until
+			FROM push_batches
+			WHERE tenant_id = $1 AND job_id = $2 AND ordinal = $3 AND generation = $4 AND NOT complete
+			FOR NO KEY UPDATE
+		)
+		SELECT j.user_uid, j.tenant_topic_id, j.topic_generation, b.cursor_uid, b.cursor_device,
+			b.lower_uid, b.upper_uid, j.expires_at IS NOT NULL AND j.expires_at <= clock_timestamp()
+		FROM owned b CROSS JOIN publish_jobs j
+		WHERE j.tenant_id = $1 AND j.id = $2 AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+			AND NOT j.scan_complete AND b.lease_until > clock_timestamp()`, tenantID, jobID, batch.Ordinal, epoch).
+		Scan(&user, &topic, &generation, &cursorUser, &cursorDevice, &lower, &upper, &expired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, true, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("lock push scan: %w", err)
+		return nil, false, fmt.Errorf("lock push range: %w", err)
 	}
 	if expired {
-		if _, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, true, model.TenantPushReasonExpired); err != nil {
+		var active bool
+		err := tx.QueryRowContext(ctx, `
+			WITH locked AS MATERIALIZED (
+				SELECT expires_at FROM publish_jobs WHERE tenant_id = $1 AND id = $2 AND NOT scan_complete
+					AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED') FOR NO KEY UPDATE
+			)
+			SELECT l.expires_at <= clock_timestamp() AND b.lease_until > clock_timestamp()
+			FROM locked l CROSS JOIN push_batches b
+			WHERE b.tenant_id = $1 AND b.job_id = $2 AND b.ordinal = $3 AND b.generation = $4`,
+			tenantID, jobID, batch.Ordinal, epoch).Scan(&active)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !active) {
+			return nil, true, nil
+		}
+		if err != nil {
 			return nil, false, err
 		}
-		if err := completeTenantPushJob(ctx, tx, tenantID, jobID); err != nil {
-			return nil, false, err
-		}
-		return nil, true, tx.Commit()
-	}
-	if complete {
-		return nil, true, nil
+		return nil, true, expirePushScan(ctx, tx, tenantID, jobID)
 	}
 
 	args := []any{tenantID, jobID, user, topic, generation, cursorUser, cursorDevice, limit,
-		model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed}
+		model.TenantPushReasonProviderDisabled, model.TenantPushReasonProviderAuthorizationFailed, lower, upper, batch.Ordinal, epoch}
 	var row *sql.Row
 	if page != nil {
 		row = tx.StmtContext(ctx, page).QueryRowContext(ctx, args...)
@@ -71,7 +88,12 @@ func (s *PostgresStore) scanTenantPushPage(ctx context.Context, tenantID uuid.UU
 		row = tx.QueryRowContext(ctx, insertPushPage+" ON CONFLICT DO NOTHING "+advancePushScan, args...)
 	}
 	var ids pq.StringArray
-	if err := row.Scan(&ids, &complete); err != nil {
+	var current bool
+	err = row.Scan(&ids, &complete, &current)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !current) {
+		return nil, true, nil
+	}
+	if err != nil {
 		return nil, false, fmt.Errorf("scan tenant push page: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -87,7 +109,9 @@ const insertPushPage = `
 		(SELECT m.user_uid, m.normal_membership_id
 			FROM user_topic_subscriptions m
 			WHERE $3 IS NULL AND m.tenant_id = $1 AND m.topic_id = $4 AND m.normal_subscribed_at IS NOT NULL
-				AND m.user_uid >= COALESCE($6::uuid, '00000000-0000-0000-0000-000000000000')
+				AND m.user_uid >= COALESCE($6::uuid, $11::uuid)
+				AND m.user_uid <= COALESCE($12::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff')
+				AND m.user_uid IS DISTINCT FROM $12
 				AND (m.user_uid IS DISTINCT FROM $6 OR $7::uuid IS NOT NULL)
 				AND EXISTS (SELECT 1 FROM topics WHERE tenant_id = $1 AND id = $4 AND push_generation IS NOT DISTINCT FROM $5::uuid)
 			ORDER BY m.user_uid LIMIT $8 + 2)
@@ -135,9 +159,16 @@ const advancePushScan = `
 			array_agg(id) FILTER (WHERE status = 'PENDING') AS pending FROM recipients
 	), last_row AS (
 		SELECT uid, device_id FROM page ORDER BY uid DESC, device_id DESC LIMIT 1
+	), progress AS (
+		UPDATE push_batches SET cursor_uid = (SELECT uid FROM last_row), cursor_device = (SELECT device_id FROM last_row),
+			complete = (SELECT count(*) <= $8 FROM candidates)
+		WHERE tenant_id = $1 AND job_id = $2 AND ordinal = $13 AND generation = $14
+		RETURNING complete, lease_until
 	)
 	UPDATE publish_jobs SET total_count = total_count + counts.total, skipped_count = skipped_count + counts.skipped,
-		scan_user_uid = (SELECT uid FROM last_row), scan_device_id = (SELECT device_id FROM last_row),
-		scan_complete = (SELECT count(*) <= $8 FROM candidates)
-	FROM counts WHERE tenant_id = $1 AND id = $2
-	RETURNING counts.pending, scan_complete`
+		remaining_batches = remaining_batches - progress.complete::int,
+		scan_complete = remaining_batches = 1 AND progress.complete
+	FROM counts, progress WHERE tenant_id = $1 AND id = $2 AND NOT scan_complete
+		AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
+	RETURNING counts.pending, progress.complete,
+		progress.lease_until > clock_timestamp() AND (expires_at IS NULL OR expires_at > clock_timestamp())`

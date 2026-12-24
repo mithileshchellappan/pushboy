@@ -46,7 +46,8 @@ func TestPostgresConcurrentPushScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, done, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 1)
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 1)
 	if err != nil || done || len(ids) != 1 {
 		t.Fatalf("first page = %v, %v, %v", ids, done, err)
 	}
@@ -76,7 +77,7 @@ func TestPostgresConcurrentPushScan(t *testing.T) {
 		go func() {
 			defer scans.Done()
 			for {
-				page, done, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 3)
+				page, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 3)
 				if err != nil || len(page) > 3 {
 					t.Errorf("page = %v, %v", page, err)
 					return
@@ -160,7 +161,8 @@ func TestPostgresPushExpiresAcrossRecovery(t *testing.T) {
 	if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	ids, done, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 2)
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 2)
 	if err != nil || done || len(ids) != 2 {
 		t.Fatalf("page = %v, %v, %v", ids, done, err)
 	}
@@ -184,7 +186,7 @@ func TestPostgresPushExpiresAcrossRecovery(t *testing.T) {
 	if ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 2); err != nil || len(ids) != 0 {
 		t.Fatalf("expired pending = %v, %v", ids, err)
 	}
-	if page, done, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 2); err != nil || !done || len(page) != 0 {
+	if page, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 2); err != nil || !done || len(page) != 0 {
 		t.Fatalf("expired scan = %v, %v, %v", page, done, err)
 	}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{TenantID: tenant, JobID: job.ID, ID: ids[0], ClaimID: claim, Status: model.DeliveryStatusSkipped, StatusReason: model.TenantPushReasonExpired}}); err != nil {
@@ -256,7 +258,8 @@ func TestPostgresPushScanEndpointTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, done, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 1)
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 1)
 	if err != nil || done || len(ids) != 1 {
 		t.Fatalf("first page = %v, %v, %v", ids, done, err)
 	}
@@ -275,7 +278,7 @@ func TestPostgresPushScanEndpointTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, done, err = store.ScanTenantPushPage(ctx, tenant, job.ID, 2)
+	ids, done, err = store.ScanTenantPushPage(ctx, batch, epoch, 2)
 	if err != nil || !done || len(ids) != 1 {
 		t.Fatalf("remaining page after transfer = %v, %v, %v", ids, done, err)
 	}
@@ -294,7 +297,8 @@ func TestPostgresPushAdmissionExpiresWaitingForDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, _, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 1)
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	ids, _, err := store.ScanTenantPushPage(ctx, batch, epoch, 1)
 	if err != nil || len(ids) != 1 {
 		t.Fatalf("page = %v, %v", ids, err)
 	}
