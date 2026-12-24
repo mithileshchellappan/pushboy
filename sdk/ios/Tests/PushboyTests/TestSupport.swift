@@ -10,16 +10,22 @@ enum Failure: Error {
     case offline, unexpected
 }
 
-final class Sandbox {
+final class Sandbox: Sendable {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
     func client(
         key: String = "app", proof: BackendProof? = nil, transport: @escaping Transport
-    ) throws -> Pushboy {
-        try Pushboy(
+    ) throws -> PushboyClient {
+        try PushboyClient(
             publicAppKey: key, providerConfigId: route, storageDirectory: directory,
             proof: proof, transport: transport
         )
+    }
+
+    func stateFile() throws -> URL {
+        let folder = directory.appendingPathComponent("Pushboy")
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        return try #require(files.first { $0.pathExtension == "json" })
     }
 
     deinit {
@@ -40,8 +46,17 @@ extension Request {
     }
 }
 
+extension Response {
+    static func registrationConflict(_ id: UUID, version: Int64, valid: Bool) -> Response {
+        .registrationConflict(current: Registration(
+            id: id, providerConfigId: route, provider: "apns", registrationVersion: version, valid: valid
+        ))
+    }
+}
+
 actor Recorder {
     private(set) var requests: [Request] = []
+    var operations: [InstallationOperation] { requests.map(\.operation) }
 
     func record(_ request: Request) {
         requests.append(request)
@@ -49,23 +64,27 @@ actor Recorder {
 }
 
 actor Gate {
-    private var resume: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+    private var paused: [CheckedContinuation<Void, Never>] = []
     private var waiting: CheckedContinuation<Void, Never>?
 
     func pause() async {
+        guard !isOpen else { return }
         await withCheckedContinuation {
-            resume = $0
+            paused.append($0)
             waiting?.resume()
+            waiting = nil
         }
     }
 
     func waitUntilPaused() async {
-        if resume == nil {
-            await withCheckedContinuation { waiting = $0 }
-        }
+        guard paused.isEmpty else { return }
+        await withCheckedContinuation { waiting = $0 }
     }
 
     func release() {
-        resume?.resume()
+        isOpen = true
+        for continuation in paused { continuation.resume() }
+        paused = []
     }
 }

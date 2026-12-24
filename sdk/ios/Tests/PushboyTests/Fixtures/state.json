@@ -1,0 +1,24 @@
+{
+  "confirmedThisLaunch": true,
+  "endpoint": {"providerConfigId": "AAAA0000-0000-4000-8000-000000000001", "token": "00abff"},
+  "id": "DDDD0000-0000-4000-8000-000000000001",
+  "loginSent": false,
+  "owner": {"id": "DDDD0000-0000-4000-8000-000000000001", "ownershipVersion": 2, "uid": "CCCC0000-0000-4000-8000-000000000001"},
+  "ownership": {"identify": {"externalId": "customer", "namespace": "store"}},
+  "permission": "authorized",
+  "registration": {"id": "EEEE0000-0000-4000-8000-000000000001", "provider": "apns", "providerConfigId": "AAAA0000-0000-4000-8000-000000000001", "registrationVersion": 3, "valid": true},
+  "revoked": false,
+  "pending": [
+    {"id": "11110000-0000-4000-8000-000000000001", "operation": {"membership": {"_0": {"privateTopic": {"_0": "orders"}}, "subscribed": true}}},
+    {"id": "11110000-0000-4000-8000-000000000002", "operation": {"membership": {"_0": {"publicTopic": {"_0": "news"}}, "subscribed": false}}},
+    {"id": "11110000-0000-4000-8000-000000000003", "operation": {"enroll": {}}},
+    {"id": "11110000-0000-4000-8000-000000000004", "operation": {"refresh": {}}},
+    {"id": "11110000-0000-4000-8000-000000000005", "operation": {"identify": {"externalId": "other", "namespace": "store"}}},
+    {"id": "11110000-0000-4000-8000-000000000006", "operation": {"logout": {}}},
+    {"id": "11110000-0000-4000-8000-000000000007", "operation": {"revoke": {}}},
+    {"id": "11110000-0000-4000-8000-000000000008", "operation": {"permission": {"_0": "denied"}}},
+    {"id": "11110000-0000-4000-8000-000000000009", "operation": {"register": {"_0": {"providerConfigId": "AAAA0000-0000-4000-8000-000000000001", "token": "00abff"}}}},
+    {"id": "11110000-0000-4000-8000-000000000010", "operation": {"claim": {"_0": {"providerConfigId": "AAAA0000-0000-4000-8000-000000000001", "token": "00abff"}, "_1": {"ownershipVersion": 3, "registrationId": "EEEE0000-0000-4000-8000-000000000002", "registrationVersion": 5}}}},
+    {"id": "11110000-0000-4000-8000-000000000011", "operation": {"invalidateRegistration": {}}}
+  ]
+}

@@ -1,0 +1,102 @@
+import Foundation
+
+public final class PushboyClient: Sendable {
+    private let providerConfigId: UUID
+    private let hasProof: Bool
+    private let store: InstallationStore
+    private let synchronizer: Synchronizer
+
+    public init(
+        publicAppKey: String, providerConfigId: UUID, storageDirectory: URL? = nil,
+        proof: BackendProof? = nil, transport: @escaping Transport
+    ) throws {
+        guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120, !providerConfigId.isZero else {
+            throw PushboyError.invalidInput
+        }
+        store = try InstallationStore(publicAppKey: publicAppKey, directory: storageDirectory)
+        self.providerConfigId = providerConfigId
+        hasProof = proof != nil
+        synchronizer = Synchronizer(publicAppKey: publicAppKey, store: store, proof: proof, transport: transport)
+    }
+
+    public var installationId: UUID { store.read(\.id) }
+    public var owner: Installation? { store.read(\.confirmedOwner) }
+    public var isIdentified: Bool { store.read(\.isIdentified) }
+    public var isRevoked: Bool { store.read(\.revoked) }
+    public var registration: Registration? { store.read(\.registration) }
+    public var notificationPermission: NotificationPermission? { store.read(\.permission) }
+    public var pendingCount: Int { store.read(\.pending.count) }
+
+    public func identify(namespace: String, externalId: String) throws {
+        guard namespace.isNonBlank, namespace.unicodeScalars.count <= 128, namespace.lowercased() != "legacy",
+              externalId.isNonBlank, externalId.unicodeScalars.count <= 512 else {
+            throw PushboyError.invalidInput
+        }
+        guard hasProof else { throw PushboyError.proofRequired }
+        try change { $0.changeOwner(.identify(namespace: namespace, externalId: externalId)) }
+    }
+
+    public func logout() throws {
+        try change { $0.changeOwner(.logout) }
+    }
+
+    public func setSubscription(_ topic: Topic, subscribed: Bool) throws {
+        try change { state in
+            let id: String
+            switch topic {
+            case .publicTopic(let name): id = name
+            case .privateTopic(let name):
+                guard state.isIdentified else { throw PushboyError.identificationRequired }
+                guard hasProof else { throw PushboyError.proofRequired }
+                id = name
+            }
+            guard id.isNonBlank, id.unicodeScalars.count <= 128, id != ".", id != ".." else {
+                throw PushboyError.invalidInput
+            }
+            state.setMembership(topic, subscribed: subscribed)
+        }
+    }
+
+    public func didRegisterForRemoteNotifications(deviceToken: Data) throws {
+        guard (1...2048).contains(deviceToken.count) else { throw PushboyError.invalidInput }
+        let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        let endpoint = APNsEndpoint(providerConfigId: providerConfigId, token: token)
+        try change { $0.register(endpoint) }
+    }
+
+    public func invalidateRegistration() throws {
+        try change { $0.invalidateRegistration() }
+    }
+
+    public func updateNotificationPermission(_ permission: NotificationPermission) throws {
+        try change { $0.updatePermission(permission) }
+    }
+
+    public func revoke() throws {
+        try store.update { if !$0.revoked { $0.revoke() } }
+    }
+
+    public func startNewInstallation() throws {
+        try store.update { state in
+            guard state.revoked, state.pending.isEmpty else { throw PushboyError.installationInUse }
+            state = InstallationState()
+        }
+    }
+
+    public func sync() async throws {
+        try await synchronizer.sync()
+    }
+
+    private func change(_ body: (inout InstallationState) throws -> Void) throws {
+        try store.update { state in
+            guard !state.revoked else { throw PushboyError.revoked }
+            try body(&state)
+        }
+    }
+}
+
+extension String {
+    var isNonBlank: Bool {
+        !contains("\0") && !trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}

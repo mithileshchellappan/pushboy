@@ -7,6 +7,7 @@ public enum PushboyError: Error, Equatable {
     case identificationRequired
     case ownershipConflict
     case registrationConflict
+    case rejected(InstallationOperation)
     case invalidResponse
     case revoked
 }
@@ -60,12 +61,14 @@ public struct ClaimSource: Codable, Equatable, Sendable {
     }
 }
 
-public struct APNsEndpoint: Codable, Equatable, Sendable {
+public struct APNsEndpoint: Codable, Equatable, Sendable, CustomStringConvertible {
     public let providerConfigId: UUID
     public let token: String
+
+    public var description: String { "APNsEndpoint(providerConfigId: \(providerConfigId))" }
 }
 
-public enum Operation: Codable, Equatable, Sendable {
+public enum InstallationOperation: Codable, Equatable, Sendable {
     case enroll
     case refresh
     case permission(NotificationPermission)
@@ -76,34 +79,13 @@ public enum Operation: Codable, Equatable, Sendable {
     case invalidateRegistration
     case membership(Topic, subscribed: Bool)
     case revoke
-
-    var requiresProof: Bool {
-        switch self {
-        case .identify, .membership(.privateTopic, _): true
-        default: false
-        }
-    }
-
-    var changesRegistration: Bool {
-        switch self {
-        case .register, .claim, .invalidateRegistration: true
-        default: false
-        }
-    }
-
-    var endpoint: APNsEndpoint? {
-        switch self {
-        case .register(let endpoint), .claim(let endpoint, _): endpoint
-        default: nil
-        }
-    }
 }
 
 public struct Request: Equatable, Sendable {
     public let publicAppKey: String
     public let installationId: UUID
     public let operationId: UUID
-    public let operation: Operation
+    public let operation: InstallationOperation
     public let owner: Installation?
     public let expectedRegistrationId: UUID?
     public let expectedRegistrationVersion: Int64?
@@ -123,8 +105,9 @@ public enum Response: Sendable {
     case bound(ClaimSource)
     case accepted
     case ownershipConflict
+    case rejected
     case revoked
 }
 
-public typealias BackendProof = @Sendable (Request) async throws -> String
+public typealias BackendProof = @Sendable (Request) async throws -> String?
 public typealias Transport = @Sendable (Request, _ proof: String?) async throws -> Response

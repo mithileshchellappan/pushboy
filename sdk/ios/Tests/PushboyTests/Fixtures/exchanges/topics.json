@@ -1,0 +1,24 @@
+[
+  {
+    "sender": "backend", "method": "POST", "path": "/v1/topics",
+    "body": {"id": "news", "name": "News"},
+    "status": 201, "reply": {"ID": "news", "Name": "News"}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/users/$guest/topics/news",
+    "status": 204
+  },
+  {
+    "method": "PUT", "path": "/v1/users/$guest/topics/missing",
+    "status": 404
+  },
+  {
+    "method": "DELETE", "path": "/v1/users/$guest/topics/news",
+    "status": 204
+  }
+]

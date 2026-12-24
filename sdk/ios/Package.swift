@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.iOS(.v15), .macOS(.v13)],
     products: [.library(name: "Pushboy", targets: ["Pushboy"])],
     targets: [
-        .target(name: "Pushboy"),
+        .target(name: "Pushboy", resources: [.copy("PrivacyInfo.xcprivacy")]),
         .testTarget(name: "PushboyTests", dependencies: ["Pushboy"], resources: [.copy("Fixtures")])
     ]
 )

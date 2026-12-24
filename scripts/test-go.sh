@@ -30,7 +30,8 @@ run_go_tests() {
         ["server", "TestTenantServerKeyManagement"],
         ["server", "TestOperatorAdminHTTP"],
         ["server", "TestTenantLiveActivityChannelHTTP"],
-        ["server", "TestTenantLiveActivityRegistrationHTTP"]
+        ["server", "TestTenantLiveActivityRegistrationHTTP"],
+        ["server", "TestIOSInstallationContract"]
       ][]; . as [$package, $test] |
         any($events[]; .Action == "pass" and
           .Package == ("github.com/mithileshchellappan/pushboy/internal/" + $package) and

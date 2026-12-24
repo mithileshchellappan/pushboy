@@ -1,13 +1,10 @@
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#else
-import Glibc
-#endif
 
-final class InstallationStore {
+final class InstallationStore: @unchecked Sendable {
+    private let lock = NSLock()
     private let file: URL
-    private let lock: Int32
+    private let claim: FileClaim
+    private var state: InstallationState
 
     init(publicAppKey: String, directory: URL?) throws {
         let manager = FileManager.default
@@ -21,38 +18,64 @@ final class InstallationStore {
         values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
         #endif
-
         let name = publicAppKey.utf8.map { String(format: "%02x", $0) }.joined()
-        file = folder.appendingPathComponent(name + ".json")
-        let descriptor = open(folder.appendingPathComponent(name + ".lock").path, O_CREAT | O_RDWR, 0o600)
-        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            close(descriptor)
-            throw PushboyError.installationInUse
-        }
-        lock = descriptor
-    }
-
-    deinit {
-        close(lock)
-    }
-
-    func load() throws -> InstallationState {
+        file = folder.resolvingSymlinksInPath().appendingPathComponent(name + ".json")
+        claim = try FileClaim(file)
         do {
-            return try JSONDecoder().decode(InstallationState.self, from: Data(contentsOf: file))
-        } catch CocoaError.fileReadNoSuchFile {
-            let state = InstallationState()
+            state = try JSONDecoder().decode(InstallationState.self, from: Data(contentsOf: file))
+            state.confirmedThisLaunch = false
+        } catch let error where error is DecodingError || (error as? CocoaError)?.code == .fileReadNoSuchFile {
+            state = InstallationState()
             try save(state)
-            return state
         }
     }
 
-    func save(_ state: InstallationState) throws {
+    func read<Value>(_ body: (InstallationState) throws -> Value) rethrows -> Value {
+        try lock.withLock { try body(state) }
+    }
+
+    func update<Value>(_ change: (inout InstallationState) throws -> Value) throws -> Value {
+        try lock.withLock {
+            var next = state
+            let value = try change(&next)
+            if next != state { try save(next) }
+            state = next
+            return value
+        }
+    }
+
+    func isPending(_ request: Request) -> Bool {
+        read { state in state.pending.contains { $0.id == request.operationId } }
+    }
+
+    func resolve<Value>(_ request: Request, _ change: (inout InstallationState) throws -> Value) throws -> Value? {
+        try update { state in
+            guard state.pending.contains(where: { $0.id == request.operationId }) else { return nil }
+            return try change(&state)
+        }
+    }
+
+    private func save(_ state: InstallationState) throws {
         let data = try JSONEncoder().encode(state)
         #if os(iOS)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
         try data.write(to: file, options: .atomic)
         #endif
+    }
+}
+
+private final class FileClaim {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var claimed: Set<URL> = []
+    private let file: URL
+
+    init(_ file: URL) throws {
+        guard Self.lock.withLock({ Self.claimed.insert(file).inserted }) else { throw PushboyError.installationInUse }
+        self.file = file
+    }
+
+    deinit {
+        _ = Self.lock.withLock { Self.claimed.remove(file) }
     }
 }

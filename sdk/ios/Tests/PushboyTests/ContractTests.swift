@@ -2,112 +2,297 @@ import Foundation
 import Pushboy
 import Testing
 
-private struct Exchange<Result: Decodable & Sendable>: Decodable, Sendable {
-    struct Body: Decodable {
-        struct Identity: Decodable {
-            let namespace: String
-            let externalId: String
-        }
+private let token = Data([0, 0xab, 0xff])
 
-        let operationId: UUID?
-        let expectedOwnershipVersion: Int64?
-        let identity: Identity?
-        let providerConfigId: UUID?
-        let token: String?
-        let expectedRegistrationId: UUID?
-        let expectedRegistrationVersion: Int64?
-        let source: ClaimSource?
-    }
-
-    let request: Body
-    let response: Result
-
-    func check(_ actual: Request) {
-        #expect((request.operationId == nil) == (actual.operation == .enroll))
-        #expect(actual.expectedOwnershipVersion == request.expectedOwnershipVersion)
-        #expect(actual.expectedRegistrationId == request.expectedRegistrationId)
-        #expect(actual.expectedRegistrationVersion == request.expectedRegistrationVersion)
-        switch actual.operation {
-        case .identify(let namespace, let externalId):
-            #expect(namespace == request.identity?.namespace)
-            #expect(externalId == request.identity?.externalId)
-        case .register(let endpoint), .claim(let endpoint, _):
-            #expect(endpoint.providerConfigId == request.providerConfigId)
-            #expect(endpoint.token == request.token)
-            if case .claim(_, let source) = actual.operation {
-                #expect(source == request.source)
-            }
-        default: break
-        }
-    }
-}
-
-private struct Reinstall: Decodable {
-    struct Bound: Decodable {
-        let source: ClaimSource
-    }
-
-    let enrollInstallation: Exchange<Installation>
-    let identifyInstallation: Exchange<Installation>
-    let registerInstallationPush: Exchange<Bound>
-    let claimInstallationPush: Exchange<Registration>
-    let logoutInstallation: Exchange<Installation>
-
-    func ownerResponse(_ exchange: Exchange<Installation>, for request: Request) -> Response {
-        exchange.check(request)
-        let result = exchange.response
-        #expect(result.id == enrollInstallation.response.id)
-        return request.installed(result.uid, version: result.ownershipVersion)
-    }
-}
-
-@Test func reinstallClaimsOnlyTheExactCollisionAndRetriesWithTheSameSource() async throws {
-    let url = try #require(Bundle.module.url(forResource: "reinstall", withExtension: "json", subdirectory: "Fixtures"))
-    let fixture = try JSONDecoder().decode(Reinstall.self, from: Data(contentsOf: url))
-    let sandbox = Sandbox()
-    let history = Recorder()
-    let original = try sandbox.client { request, _ in request.installed() }
-    let oldId = original.installationId
-    try await original.sync()
-    let fresh = Sandbox()
+@Test func reinstalledAppClaimsItsToken() async throws {
+    let recording = try Recording("reinstall")
     do {
-        let client = try fresh.client(proof: { _ in "mock-proof" }) { request, _ in
-            await history.record(request)
-            switch request.operation {
-            case .enroll: return fixture.ownerResponse(fixture.enrollInstallation, for: request)
-            case .identify: return fixture.ownerResponse(fixture.identifyInstallation, for: request)
-            case .register:
-                fixture.registerInstallationPush.check(request)
-                return .bound(fixture.registerInstallationPush.response.source)
-            case .claim:
-                fixture.claimInstallationPush.check(request)
-                throw Failure.offline
-            default: throw Failure.unexpected
-            }
-        }
-        #expect(client.installationId != oldId)
-        try await client.identify(namespace: "store", externalId: "customer")
-        try await client.didRegisterForRemoteNotifications(deviceToken: Data([0, 171, 255]))
+        let client = try recording.client()
+        try client.identify(namespace: "store", externalId: "customer")
+        try client.didRegisterForRemoteNotifications(deviceToken: token)
         await #expect(throws: Failure.offline) { try await client.sync() }
-        #expect(await client.owner?.uid == account)
     }
-    let resumed = try fresh.client { request, _ in
-        switch request.operation {
-        case .claim:
-            #expect(await history.requests.last == request)
-            return .registration(fixture.claimInstallationPush.response)
-        case .logout:
-            await history.record(request)
-            return fixture.ownerResponse(fixture.logoutInstallation, for: request)
-        default: throw Failure.unexpected
+    let client = try recording.client()
+    try await client.sync()
+    try client.logout()
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.valid == true)
+}
+
+@Test func rotatedTokenReplacesTheLastOneAndIsConfirmedOncePerLaunch() async throws {
+    let recording = try Recording("rotation")
+    do {
+        let client = try recording.client()
+        try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
+        await #expect(throws: Failure.offline) { try await client.sync() }
+    }
+    do {
+        let client = try recording.client()
+        try client.updateNotificationPermission(.denied)
+        try client.didRegisterForRemoteNotifications(deviceToken: Data([2]))
+        try await client.sync()
+        try client.didRegisterForRemoteNotifications(deviceToken: Data([2]))
+        #expect(client.pendingCount == 0)
+    }
+    let client = try recording.client()
+    try client.didRegisterForRemoteNotifications(deviceToken: Data([2]))
+    try client.invalidateRegistration()
+    try client.invalidateRegistration()
+    try await client.sync()
+    #expect(client.registration?.valid == false)
+    try client.didRegisterForRemoteNotifications(deviceToken: Data([2]))
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.registrationVersion == 4)
+}
+
+@Test func claimFollowsASourceThatChanged() async throws {
+    let recording = try Recording("stale-claim")
+    let client = try recording.client()
+    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.valid == true)
+}
+
+@Test func tokenClaimedElsewhereIsClaimedBackAtTheNextLaunch() async throws {
+    let recording = try Recording("claimed-elsewhere")
+    do {
+        let client = try recording.client()
+        try client.didRegisterForRemoteNotifications(deviceToken: token)
+        try await client.sync()
+    }
+    let client = try recording.client()
+    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.valid == true)
+}
+
+@Test func invalidationFollowsARegistrationThatChanged() async throws {
+    let recording = try Recording("stale-invalidation")
+    let client = try recording.client()
+    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    try client.invalidateRegistration()
+    await #expect(throws: Failure.offline) { try await client.sync() }
+    #expect(client.registration?.valid == true)
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.valid == false)
+}
+
+@Test func loginOvertakenByTheBackendIsReportedAndNotRepeated() async throws {
+    let recording = try Recording("stale-login")
+    let client = try recording.client()
+    try await client.sync()
+    try client.identify(namespace: "store", externalId: "customer")
+    await #expect(throws: PushboyError.ownershipConflict) { try await client.sync() }
+    #expect(client.owner == nil)
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.isIdentified)
+}
+
+@Test func logoutUndoesALoginWhoseReplyWasLost() async throws {
+    let recording = try Recording("lost-login")
+    do {
+        let client = try recording.client()
+        try client.identify(namespace: "store", externalId: "customer")
+        await #expect(throws: Failure.offline) { try await client.sync() }
+    }
+    let client = try recording.client()
+    try client.logout()
+    #expect(client.owner == nil)
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.owner?.ownershipVersion == 3)
+    #expect(!client.isIdentified)
+}
+
+@Test func logoutFollowsAnAccountAssignedByTheBackend() async throws {
+    let recording = try Recording("stale-logout")
+    let client = try recording.client()
+    try await client.sync()
+    try client.logout()
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.owner?.ownershipVersion == 3)
+}
+
+@Test func accountAssignedBeforeEnrollmentCanIdentifyAndLogOut() async throws {
+    let recording = try Recording("assigned-account")
+    let client = try recording.client()
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    #expect(client.isIdentified)
+    for _ in 1...2 {
+        try client.logout()
+        try await client.sync()
+        #expect(!client.isIdentified)
+    }
+    #expect(await recording.isFinished)
+}
+
+@Test func deletedAccountRetiresTheInstallationAndFreesItsToken() async throws {
+    let recording = try Recording("deleted-account")
+    let client = try recording.client()
+    try client.identify(namespace: "store", externalId: "customer")
+    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    try client.logout()
+    await #expect(throws: PushboyError.revoked) { try await client.sync() }
+    #expect(client.registration == nil)
+    try client.startNewInstallation()
+    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.valid == true)
+}
+
+@Test func missingTopicIsReportedAndSkipped() async throws {
+    let recording = try Recording("topics")
+    let client = try recording.client()
+    let missing = InstallationOperation.membership(.publicTopic("missing"), subscribed: true)
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    try client.setSubscription(.publicTopic("missing"), subscribed: true)
+    try client.setSubscription(.publicTopic("news"), subscribed: false)
+    await #expect(throws: PushboyError.rejected(missing)) { try await client.sync() }
+    try await client.sync()
+    #expect(await recording.isFinished)
+}
+
+private actor Recording {
+    private let sandbox = Sandbox()
+    private var exchanges: [[String: Any]]
+    private var ids = ["$route": route.text]
+
+    init(_ name: String) throws {
+        let file = try #require(Bundle.module.url(
+            forResource: name, withExtension: "json", subdirectory: "Fixtures/exchanges"
+        ))
+        let recorded = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
+        exchanges = try #require(recorded as? [[String: Any]]).filter { $0["sender"] == nil }
+    }
+
+    var isFinished: Bool { exchanges.isEmpty }
+
+    nonisolated func client() throws -> PushboyClient {
+        try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in try await self.respond(to: request) }
+    }
+
+    private func respond(to request: Request) throws -> Response {
+        let (status, reply) = try send(request.http())
+        switch (request.operation, status) {
+        case (_, 204): return .accepted
+        case (_, 410): return .revoked
+        case (.identify, 409), (.logout, 409): return .ownershipConflict
+        case (.register, 409) where reply != nil:
+            return try .bound(#require(decode([String: ClaimSource].self, reply)["source"]))
+        case (.register, 409), (.claim, 409), (.invalidateRegistration, 404), (.invalidateRegistration, 409):
+            let (status, current) = try send(("GET", request.registrationPath, nil))
+            return try .registrationConflict(current: status == 404 ? nil : decode(Registration.self, current))
+        case (.register, 200), (.claim, 200): return try .registration(decode(Registration.self, reply))
+        case (_, 200), (_, 201): return try .installation(decode(Installation.self, reply))
+        default: return .rejected
         }
     }
-    try await resumed.sync()
-    #expect(await resumed.owner?.uid == account)
-    #expect(await resumed.registration?.registrationVersion == 1)
-    try await resumed.logout()
-    try await resumed.sync()
-    #expect(await resumed.owner?.uid == fixture.logoutInstallation.response.uid)
-    #expect(await original.owner?.uid == anonymous)
-    #expect(await Set(history.requests.map(\.operationId)).count == 5)
+
+    private func send(_ sent: Request.HTTP) throws -> (status: Int, reply: Any?) {
+        let recorded = try #require(exchanges.first, "\(sent.method) \(sent.path) was not recorded")
+        exchanges.removeFirst()
+        let path = try #require(recorded["path"] as? String)
+        match(recorded["method"], sent.method)
+        match(path.segments, sent.path.segments)
+        match(recorded["body"], sent.body)
+        if recorded["lost"] != nil { throw Failure.offline }
+        return try (#require(recorded["status"] as? Int), recorded["reply"].map(fill))
+    }
+
+    private func match(_ recorded: Any?, _ sent: Any?) {
+        switch (recorded, sent) {
+        case let (recorded as [String: Any], sent as [String: Any]):
+            #expect(Set(recorded.keys) == Set(sent.keys))
+            for (name, value) in recorded { match(value, sent[name]) }
+        case let (recorded as [String], sent as [String]):
+            #expect(recorded.count == sent.count)
+            for (value, sent) in zip(recorded, sent) { match(value, sent) }
+        case let (name as String, id as String) where name.hasPrefix("$"):
+            if ids[name] == nil, !ids.values.contains(id) { ids[name] = id }
+            #expect(ids[name] == id, "\(name)")
+        default:
+            #expect(recorded as? NSObject == sent as? NSObject)
+        }
+    }
+
+    private func fill(_ recorded: Any) -> Any {
+        if let fields = recorded as? [String: Any] { return fields.mapValues(fill) }
+        guard let name = recorded as? String, name.hasPrefix("$") else { return recorded }
+        let id = ids[name] ?? UUID().text
+        ids[name] = id
+        return id
+    }
+
+    private func decode<Value: Decodable>(_ type: Value.Type, _ reply: Any?) throws -> Value {
+        try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: #require(reply)))
+    }
+}
+
+private extension Request {
+    typealias HTTP = (method: String, path: String, body: [String: Any]?)
+
+    var registrationPath: String { "/v1/devices/\(installationId.text)/push-registration" }
+
+    func http() throws -> HTTP {
+        let installation = "/v1/devices/\(installationId.text)"
+        let user = "/v1/users/\(owner?.uid.text ?? "")"
+        var body: [String: Any] = ["operationId": operationId.text]
+        body["expectedOwnershipVersion"] = expectedOwnershipVersion
+        body["expectedRegistrationId"] = expectedRegistrationId?.text
+        body["expectedRegistrationVersion"] = expectedRegistrationVersion
+        switch operation {
+        case .enroll, .refresh:
+            return ("PUT", installation, [:])
+        case .permission(let permission):
+            return ("PUT", installation, ["notificationPermission": permission.rawValue])
+        case .identify(let namespace, let externalId):
+            body["identity"] = ["namespace": namespace, "externalId": externalId]
+            return ("POST", installation + "/identify", body)
+        case .logout:
+            return ("POST", installation + "/logout", body)
+        case .register(let endpoint):
+            body["providerConfigId"] = endpoint.providerConfigId.text
+            body["token"] = endpoint.token
+            return ("PUT", registrationPath, body)
+        case .claim(let endpoint, let source):
+            body["providerConfigId"] = endpoint.providerConfigId.text
+            body["token"] = endpoint.token
+            body["source"] = [
+                "registrationId": source.registrationId.text,
+                "registrationVersion": source.registrationVersion,
+                "ownershipVersion": source.ownershipVersion
+            ]
+            return ("POST", registrationPath + "/claim", body)
+        case .invalidateRegistration:
+            let versions = "ownershipVersion=\(expectedOwnershipVersion ?? 0)&registrationVersion=\(expectedRegistrationVersion ?? 0)"
+            return ("DELETE", "\(user)/tokens/\(expectedRegistrationId?.text ?? "")?\(versions)", nil)
+        case .membership(let topic, let subscribed):
+            let name = switch topic {
+            case .publicTopic(let name), .privateTopic(let name): name
+            }
+            return (subscribed ? "PUT" : "DELETE", "\(user)/topics/\(name)", nil)
+        case .revoke:
+            throw Failure.unexpected
+        }
+    }
+}
+
+private extension String {
+    var segments: [String] { components(separatedBy: CharacterSet(charactersIn: "/?&=")) }
+}
+
+private extension UUID {
+    var text: String { uuidString.lowercased() }
 }
