@@ -331,6 +331,23 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	if claimID == uuid.Nil {
 		return TenantPushAttempt{}, ErrInvalidTenantResource
 	}
+	if err := s.pushSlots.acquire(ctx); err != nil {
+		return TenantPushAttempt{}, err
+	}
+	defer s.pushSlots.release()
+	claim, err := s.pushClaim.prepare(ctx, s.db, `
+		WITH locked AS MATERIALIZED (
+			SELECT status, expires_at FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE
+		)
+		UPDATE delivery_receipts r SET status = 'SENDING', claim_id = $4, claimed_at = COALESCE(r.claimed_at, clock_timestamp())
+		FROM locked j
+		WHERE r.tenant_id = $1 AND r.job_id IS NOT DISTINCT FROM $2 AND r.id = $3
+			AND (j.expires_at IS NULL OR j.expires_at > clock_timestamp())
+			AND ((r.status = 'PENDING' AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED'))
+				OR (r.status = 'SENDING' AND r.claim_id = $4))`)
+	if err != nil {
+		return TenantPushAttempt{}, fmt.Errorf("prepare push claim: %w", err)
+	}
 	recipient, err := s.pushRecipient.prepare(ctx, s.db, tenantPushRecipientSelect)
 	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("prepare push recipient check: %w", err)
@@ -341,34 +358,22 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 	}
 	defer tx.Rollback()
 
-	var status model.NotificationJobStatus
-	err = tx.QueryRowContext(ctx, `
-		WITH locked AS MATERIALIZED (
-			SELECT status, expires_at FROM publish_jobs WHERE tenant_id = $1 AND id = $2 FOR SHARE
-		)
-		SELECT status FROM locked WHERE expires_at IS NULL OR expires_at > clock_timestamp()`, tenantID, jobID).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return TenantPushAttempt{}, ErrTenantPushRecipientDone
-	}
-	if err != nil {
-		return TenantPushAttempt{}, fmt.Errorf("lock tenant push job: %w", err)
-	}
-	claimable := status == model.NotificationJobStatusQueued || status == model.NotificationJobStatusInProgress ||
-		status == model.NotificationJobStatusDispatched
-	result, err := tx.ExecContext(ctx, `
-		UPDATE delivery_receipts SET status = 'SENDING', claim_id = $4, claimed_at = COALESCE(claimed_at, clock_timestamp())
-		WHERE tenant_id = $1 AND job_id IS NOT DISTINCT FROM $2 AND id = $3
-			AND ((status = 'PENDING' AND $5) OR (status = 'SENDING' AND claim_id = $4))`,
-		tenantID, jobID, receiptID, claimID, claimable)
-	if err != nil {
-		return TenantPushAttempt{}, fmt.Errorf("claim tenant push recipient: %w", err)
-	}
-	claimed, err := result.RowsAffected()
-	if err != nil {
-		return TenantPushAttempt{}, err
-	}
-	if claimed == 0 {
-		return TenantPushAttempt{}, ErrTenantPushRecipientDone
+	statement := tx.StmtContext(ctx, claim)
+	for attempt := range 2 {
+		result, err := statement.ExecContext(ctx, tenantID, jobID, receiptID, claimID)
+		if err != nil {
+			return TenantPushAttempt{}, fmt.Errorf("claim tenant push recipient: %w", err)
+		}
+		claimed, err := result.RowsAffected()
+		if err != nil {
+			return TenantPushAttempt{}, err
+		}
+		if claimed != 0 {
+			break
+		}
+		if attempt == 1 {
+			return TenantPushAttempt{}, ErrTenantPushRecipientDone
+		}
 	}
 
 	attempt, attemptErr := scanTenantPushAttempt(tx.StmtContext(ctx, recipient).QueryRowContext(ctx, tenantID, jobID, receiptID, claimID), tenantID)
@@ -382,6 +387,10 @@ func (s *PostgresStore) ClaimTenantPushRecipient(ctx context.Context, tenantID u
 }
 
 func (s *PostgresStore) CheckTenantPushRecipient(ctx context.Context, tenantID uuid.UUID, jobID, receiptID string, claimID uuid.UUID) (TenantPushAttempt, error) {
+	if err := s.pushSlots.acquire(ctx); err != nil {
+		return TenantPushAttempt{}, err
+	}
+	defer s.pushSlots.release()
 	admission, err := s.pushAdmission.prepare(ctx, s.db, tenantPushAdmissionSelect)
 	if err != nil {
 		return TenantPushAttempt{}, fmt.Errorf("prepare push admission: %w", err)
@@ -416,7 +425,7 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	var id string
 	err = tx.QueryRowContext(ctx, `
 		SELECT id FROM publish_jobs
-		WHERE tenant_id = $1 AND id = $2
+		WHERE tenant_id = $1 AND id = $2 AND remaining_batches = 0
 			AND status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
 		FOR NO KEY UPDATE`, tenantID, jobID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -425,6 +434,10 @@ func (s *PostgresStore) failTenantJobDispatch(ctx context.Context, tenantID uuid
 	if err != nil {
 		return fmt.Errorf("lock tenant push job for enqueue failure: %w", err)
 	}
+	return failPushFanout(ctx, tx, tenantID, jobID)
+}
+
+func failPushFanout(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, jobID string) error {
 	if _, err := skipPendingTenantPushRecipients(ctx, tx, tenantID, jobID, true, model.TenantPushReasonEnqueueFailed); err != nil {
 		return err
 	}
@@ -480,12 +493,22 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 			AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED')
 			AND j.payload IS NOT NULL AND j.payload <> 'null'::jsonb
 			AND COALESCE(j.scheduled_at, j.created_at) <= statement_timestamp() - make_interval(secs => $2)
-			AND j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[]))
-			AND (NOT j.scan_complete OR (
-				SELECT true FROM delivery_receipts r
-				WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
-				ORDER BY r.id LIMIT 1
-			))
+			AND (
+				(j.remaining_batches > 0 AND NOT j.scan_complete AND (
+					j.expires_at <= statement_timestamp() OR EXISTS (
+						SELECT 1 FROM push_batches b WHERE b.tenant_id = j.tenant_id AND b.job_id = j.id
+							AND NOT b.complete AND b.available_at <= statement_timestamp()
+							AND (b.lease_until IS NULL OR b.lease_until <= statement_timestamp())
+					)
+				))
+				OR (j.id <> ALL(COALESCE($3::text[], ARRAY[]::text[])) AND (
+					(NOT j.scan_complete AND j.batch_count = 0) OR (
+						SELECT true FROM delivery_receipts r
+						WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id AND r.status = 'PENDING'
+						ORDER BY r.id LIMIT 1
+					)
+				))
+			)
 			AND NOT EXISTS (
 				SELECT 1 FROM queue_handoffs q
 				WHERE q.tenant_id = j.tenant_id AND q.lane = 'push' AND q.stage = 'job'

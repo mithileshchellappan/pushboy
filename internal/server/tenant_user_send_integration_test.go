@@ -528,7 +528,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	fanout := func(job model.JobItem, recipients int) []model.SendTask {
 		t.Helper()
 		var tasks []model.SendTask
-		err := workers.FanoutTenantPush(ctx, store, 1, job, func(_ context.Context, task model.SendTask) error {
+		err := fanoutPushJob(ctx, store, job, func(_ context.Context, task model.SendTask) error {
 			tasks = append(tasks, task)
 			return nil
 		})
@@ -612,7 +612,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 
 	var pendingID string
 	queueUnavailable := errors.New("task queue unavailable")
-	err = workers.FanoutTenantPush(ctx, store, 1, bJob, func(_ context.Context, task model.SendTask) error {
+	err = fanoutPushJob(ctx, store, bJob, func(_ context.Context, task model.SendTask) error {
 		pendingID = task.Target.ReceiptID
 		return queueUnavailable
 	})
@@ -880,6 +880,12 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	if recreated.UID == uuid.Nil || recreated.UID == a.uid || recreated.Kind != "identified" || otherReplay.UID != b.uid {
 		t.Fatalf("account deletion did not release its own identity and creation request ID: new=%+v other=%+v", recreated, otherReplay)
 	}
+}
+
+func fanoutPushJob(ctx context.Context, store *storage.PostgresStore, job model.JobItem, emit func(context.Context, model.SendTask) error) error {
+	return workers.PlanTenantPush(ctx, store, job, func(ctx context.Context, batch model.PushBatch) error {
+		return workers.FanoutTenantPush(ctx, store, 1, batch, emit)
+	})
 }
 
 func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.PostgresStore {
