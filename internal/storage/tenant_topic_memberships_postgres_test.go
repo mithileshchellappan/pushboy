@@ -188,3 +188,58 @@ func TestConcurrentSubscribersSharingTopicCounter(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentUserDeletionsLockSharedTopicCountersInKeyOrder(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := createTenantResourceTestTenant(t, store)
+	users := []uuid.UUID{{1}, {2}}
+	for _, uid := range users {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO users (tenant_id, uid, kind) VALUES ($1,$2,'anonymous')`, tenant, uid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, topic := range []string{"z", "a"} {
+		if _, err := store.CreateTenantTopic(ctx, tenant, topic, topic); err != nil {
+			t.Fatal(err)
+		}
+		for _, uid := range users {
+			if err := store.SetTenantTopicMembership(ctx, tenant, uid, topic, TopicMembershipLaneNormal, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var pid int
+	if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM topic_subscriber_counts WHERE tenant_id=$1 AND topic_id='a' FOR NO KEY UPDATE`, tenant).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	deleted := make(chan error, len(users))
+	for _, uid := range users {
+		go func() { deleted <- store.DeleteTenantUser(ctx, tenant, uid) }()
+		pid = waitForPrivateLALock(t, ctx, store.db, pid)
+	}
+	_, lockErr := tx.ExecContext(ctx, `SELECT 1 FROM topic_subscriber_counts WHERE tenant_id=$1 AND topic_id='z' FOR NO KEY UPDATE NOWAIT`, tenant)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range users {
+		if err := <-deleted; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if lockErr != nil {
+		t.Fatalf("later counter locked before the first: %v", lockErr)
+	}
+	for _, topic := range []string{"a", "z"} {
+		got, err := store.GetTenantTopic(ctx, tenant, topic)
+		if err != nil || got.NormalSubscriberCount != 0 {
+			t.Fatalf("topic %s after both deletions: %+v, %v", topic, got, err)
+		}
+	}
+}
