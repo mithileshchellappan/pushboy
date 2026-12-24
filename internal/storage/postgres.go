@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -18,7 +19,37 @@ import (
 )
 
 type PostgresStore struct {
-	db *sql.DB
+	db            *sql.DB
+	pushPage      pushStatement
+	pushRecipient pushStatement
+	pushAdmission pushStatement
+}
+
+type pushStatement struct {
+	mu   sync.Mutex
+	stmt *sql.Stmt
+}
+
+func (q *pushStatement) prepare(ctx context.Context, db *sql.DB, query string) (*sql.Stmt, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stmt == nil {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		q.stmt = stmt
+	}
+	return q.stmt, nil
+}
+
+func (q *pushStatement) close() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stmt == nil {
+		return nil
+	}
+	return q.stmt.Close()
 }
 
 func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*PostgresStore, error) {
@@ -214,5 +245,5 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 }
 
 func (s *PostgresStore) Close() error {
-	return s.db.Close()
+	return errors.Join(s.pushPage.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
 }

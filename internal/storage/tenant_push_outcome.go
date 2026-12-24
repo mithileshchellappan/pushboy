@@ -143,7 +143,7 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 	}
 
 	if receipt.InvalidateRegistration && reason == model.TenantPushReasonInvalidRegistration && receipt.AdmittedRegistrationVersion > 0 {
-		current, err := readTenantPushRecipient(ctx, tx, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, true)
+		current, err := scanTenantPushAttempt(tx.QueryRowContext(ctx, tenantPushInvalidationSelect, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID), receipt.TenantID)
 		if err != nil && !errors.Is(err, ErrTenantPushRecipientStale) {
 			return err
 		}

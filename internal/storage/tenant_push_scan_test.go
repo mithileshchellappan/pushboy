@@ -200,8 +200,10 @@ func TestPostgresPushScanRollbackRequiresDrain(t *testing.T) {
 }
 
 func TestPostgresPushScanEndpointTransfer(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	store := tenantKeyManagementStore(t)
+	store.db.SetMaxOpenConns(1)
 	tenant := tenantPushJobTestTenant(t, store)
 	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "transfer-project")
 	user, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "account", ExternalID: "one"}, nil)
@@ -219,6 +221,10 @@ func TestPostgresPushScanEndpointTransfer(t *testing.T) {
 	}
 	first := enroll("10000000-0000-4000-8000-000000000001")
 	next := enroll("20000000-0000-4000-8000-000000000002")
+	other := enroll("30000000-0000-4000-8000-000000000003")
+	if _, err := store.RegisterPush(ctx, tenant, other.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "other-endpoint"}); err != nil {
+		t.Fatal(err)
+	}
 	change := TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "shared-endpoint"}
 	source, err := store.RegisterPush(ctx, tenant, first.ID, change)
 	if err != nil {
@@ -247,8 +253,12 @@ func TestPostgresPushScanEndpointTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids, done, err := store.ScanTenantPushPage(ctx, tenant, job.ID, 1); err != nil || !done || len(ids) != 0 {
-		t.Fatalf("repeated endpoint after transfer = %v, %v, %v", ids, done, err)
+	ids, done, err = store.ScanTenantPushPage(ctx, tenant, job.ID, 2)
+	if err != nil || !done || len(ids) != 1 {
+		t.Fatalf("remaining page after transfer = %v, %v, %v", ids, done, err)
+	}
+	if attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], uuid.New()); err != nil || attempt.Token != "other-endpoint" {
+		t.Fatalf("unrelated device after transfer = %+v, %v", attempt, err)
 	}
 }
 
