@@ -3,10 +3,9 @@ import Foundation
 final class InstallationStore: @unchecked Sendable {
     private let lock = NSLock()
     private let file: URL
-    private let claim: FileClaim
     private var state: InstallationState
 
-    init(publicAppKey: String, directory: URL?) throws {
+    static func file(publicAppKey: String, directory: URL?) throws -> URL {
         let manager = FileManager.default
         let root = try directory ?? manager.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
@@ -19,11 +18,14 @@ final class InstallationStore: @unchecked Sendable {
         try folder.setResourceValues(values)
         #endif
         let name = publicAppKey.utf8.map { String(format: "%02x", $0) }.joined()
-        file = folder.resolvingSymlinksInPath().appendingPathComponent(name + ".json")
-        claim = try FileClaim(file)
+        return folder.resolvingSymlinksInPath().appendingPathComponent(name + ".json")
+    }
+
+    init(_ file: URL) throws {
+        self.file = file
         do {
             state = try JSONDecoder().decode(InstallationState.self, from: Data(contentsOf: file))
-            state.confirmedThisLaunch = false
+            state.confirmedEndpoint = nil
         } catch let error where error is DecodingError || (error as? CocoaError)?.code == .fileReadNoSuchFile {
             state = InstallationState()
             try save(state)
@@ -65,7 +67,7 @@ final class InstallationStore: @unchecked Sendable {
     }
 }
 
-private final class FileClaim {
+final class FileClaim: Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var claimed: Set<URL> = []
     private let file: URL

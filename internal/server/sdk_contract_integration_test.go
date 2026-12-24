@@ -96,6 +96,7 @@ func TestIOSInstallationContract(t *testing.T) {
 				Body         json.RawMessage
 				Status       int
 				Reply        any
+				Delayed      bool
 			}
 			if err := json.Unmarshal(data, &exchanges); err != nil {
 				t.Fatal(err)
@@ -116,6 +117,9 @@ func TestIOSInstallationContract(t *testing.T) {
 			}
 			ids := sdkExchangeIDs{"$route": route.ID.String()}
 			for _, exchange := range exchanges {
+				if exchange.Delayed {
+					continue
+				}
 				req := httptest.NewRequestWithContext(ctx, exchange.Method, ids.fill(exchange.Path), strings.NewReader(ids.fill(string(exchange.Body))))
 				req.Header.Set("Authorization", "Bearer "+key)
 				res := httptest.NewRecorder()

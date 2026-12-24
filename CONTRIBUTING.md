@@ -26,7 +26,7 @@ For the user send flow, set `PUSHBOY_SMOKE_KEY` and `PUSHBOY_SMOKE_OTHER_KEY` to
 
 For the CI container setup, use Docker Compose 2.24.4 or later with `compose.yaml` and `compose.ci.yaml`. The API is exposed at `http://127.0.0.1:18080`.
 
-For the iOS SDK, use a Mac with Xcode 16 or later. The [SDK workflow](.github/workflows/ios-sdk.yml) runs the package tests on Xcode 16.0 and the simulator tests on Xcode 26.
+For the iOS SDK, use a Mac. The package tests need Xcode 16 or later and the iPhone 17 simulator needs Xcode 26. The [SDK workflow](.github/workflows/ios-sdk.yml) runs both.
 
 ```bash
 cd sdk/ios

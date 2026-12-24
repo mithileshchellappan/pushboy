@@ -4,6 +4,30 @@ import Testing
 
 private let token = Data([0, 0xab, 0xff])
 
+@Test func enrollmentWhoseReplyWasLostIsRepeated() async throws {
+    let recording = try Recording("enrollment")
+    let client = try recording.client()
+    await #expect(throws: Failure.offline) { try await client.sync() }
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.owner?.id == client.installationId)
+}
+
+@Test func installationRetiredByTheServerIsReportedAndReplaced() async throws {
+    let recording = try Recording("retired")
+    let client = try recording.client()
+    let original = client.installationId
+    await #expect(throws: Failure.offline) { try await client.sync() }
+    await #expect(throws: PushboyError.revoked) { try await client.sync() }
+    #expect(client.isRevoked)
+    #expect(client.pendingCount == 0)
+    try client.startNewInstallation()
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(!client.isRevoked)
+    #expect(client.installationId != original)
+}
+
 @Test func reinstalledAppClaimsItsToken() async throws {
     let recording = try Recording("reinstall")
     do {
@@ -45,6 +69,20 @@ private let token = Data([0, 0xab, 0xff])
     try await client.sync()
     #expect(await recording.isFinished)
     #expect(client.registration?.registrationVersion == 4)
+}
+
+@Test func tokenRejectedBeforeItsReplyArrivedIsRegisteredAgain() async throws {
+    let recording = try Recording("rejected-token")
+    do {
+        let client = try recording.client()
+        try client.didRegisterForRemoteNotifications(deviceToken: token)
+        await #expect(throws: Failure.offline) { try await client.sync() }
+    }
+    let client = try recording.client()
+    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.registration?.valid == true)
 }
 
 @Test func claimFollowsASourceThatChanged() async throws {
@@ -96,20 +134,39 @@ private let token = Data([0, 0xab, 0xff])
     #expect(client.isIdentified)
 }
 
-@Test func logoutUndoesALoginWhoseReplyWasLost() async throws {
+@Test(arguments: [true, false])
+func loginWhoseReplyWasLostIsUndone(backendRefusesTheRetry: Bool) async throws {
     let recording = try Recording("lost-login")
     do {
         let client = try recording.client()
         try client.identify(namespace: "store", externalId: "customer")
         await #expect(throws: Failure.offline) { try await client.sync() }
     }
-    let client = try recording.client()
-    try client.logout()
-    #expect(client.owner == nil)
-    try await client.sync()
+    let client = try recording.client(proof: backendRefusesTheRetry ? nil : "mock-proof")
+    if backendRefusesTheRetry {
+        let login = InstallationOperation.identify(namespace: "store", externalId: "customer")
+        await #expect(throws: PushboyError.rejected(login)) { try await client.sync() }
+    } else {
+        try client.logout()
+        #expect(client.owner == nil)
+        try await client.sync()
+    }
     #expect(await recording.isFinished)
     #expect(client.owner?.ownershipVersion == 3)
     #expect(!client.isIdentified)
+}
+
+@Test func lateLoginCannotTakeOverTheAccountTheHostReturnedTo() async throws {
+    let recording = try Recording("late-login")
+    let client = try recording.client()
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    try client.identify(namespace: "store", externalId: "other")
+    await #expect(throws: Failure.offline) { try await client.sync() }
+    try client.identify(namespace: "store", externalId: "customer")
+    try await client.sync()
+    #expect(await recording.isFinished)
+    #expect(client.isIdentified)
 }
 
 @Test func logoutFollowsAnAccountAssignedByTheBackend() async throws {
@@ -130,6 +187,7 @@ private let token = Data([0, 0xab, 0xff])
     #expect(client.isIdentified)
     for _ in 1...2 {
         try client.logout()
+        #expect(client.owner == nil)
         try await client.sync()
         #expect(!client.isIdentified)
     }
@@ -179,8 +237,8 @@ private actor Recording {
 
     var isFinished: Bool { exchanges.isEmpty }
 
-    nonisolated func client() throws -> PushboyClient {
-        try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in try await self.respond(to: request) }
+    nonisolated func client(proof: String? = "mock-proof") throws -> PushboyClient {
+        try sandbox.client(proof: { _ in proof }) { request, _ in try await self.respond(to: request) }
     }
 
     private func respond(to request: Request) throws -> Response {
@@ -207,7 +265,7 @@ private actor Recording {
         match(recorded["method"], sent.method)
         match(path.segments, sent.path.segments)
         match(recorded["body"], sent.body)
-        if recorded["lost"] != nil { throw Failure.offline }
+        if recorded["lost"] != nil || recorded["delayed"] != nil { throw Failure.offline }
         return try (#require(recorded["status"] as? Int), recorded["reply"].map(fill))
     }
 
@@ -254,6 +312,7 @@ private extension Request {
         body["expectedRegistrationVersion"] = expectedRegistrationVersion
         switch operation {
         case .enroll, .refresh:
+            #expect(expectedOwnershipVersion == nil)
             return ("PUT", installation, [:])
         case .permission(let permission):
             return ("PUT", installation, ["notificationPermission": permission.rawValue])

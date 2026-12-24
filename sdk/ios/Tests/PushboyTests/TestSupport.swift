@@ -22,6 +22,14 @@ final class Sandbox: Sendable {
         )
     }
 
+    func client(restoring name: String, transport: @escaping Transport) throws -> PushboyClient {
+        _ = try client(transport: transport)
+        let file = try #require(Bundle.module.url(forResource: "states", withExtension: "json", subdirectory: "Fixtures"))
+        let states = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+        try JSONSerialization.data(withJSONObject: #require(states?[name])).write(to: stateFile())
+        return try client(proof: { _ in "mock-proof" }, transport: transport)
+    }
+
     func stateFile() throws -> URL {
         let folder = directory.appendingPathComponent("Pushboy")
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
@@ -68,6 +76,13 @@ actor Gate {
     private var paused: [CheckedContinuation<Void, Never>] = []
     private var waiting: CheckedContinuation<Void, Never>?
 
+    nonisolated func sync(_ client: PushboyClient) -> Task<Void, Error> {
+        Task {
+            defer { Task { await release() } }
+            try await client.sync()
+        }
+    }
+
     func pause() async {
         guard !isOpen else { return }
         await withCheckedContinuation {
@@ -78,13 +93,14 @@ actor Gate {
     }
 
     func waitUntilPaused() async {
-        guard paused.isEmpty else { return }
+        guard !isOpen, paused.isEmpty else { return }
         await withCheckedContinuation { waiting = $0 }
     }
 
     func release() {
         isOpen = true
         for continuation in paused { continuation.resume() }
-        paused = []
+        waiting?.resume()
+        (paused, waiting) = ([], nil)
     }
 }

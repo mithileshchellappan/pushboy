@@ -12,28 +12,31 @@ struct Pending: Codable, Equatable {
 
 enum Outcome {
     case settled
-    case retrying(InstallationOperation, PushboyError)
+    case retrying(PushboyError)
     case failed(PushboyError)
+}
+
+enum Revocation: String, Codable {
+    case byHost, byServer
 }
 
 struct InstallationState: Codable, Equatable {
     let id: UUID
     var owner: Installation?
     var ownership: InstallationOperation?
-    var revoked = false
+    var sentLogin: UUID?
+    var revocation: Revocation?
     var permission: NotificationPermission?
     var registration: Registration?
-    var endpoint: APNsEndpoint?
-    var confirmedThisLaunch = false
+    var confirmedEndpoint: APNsEndpoint?
     var pending = [Pending(.enroll)]
-    var loginSent = false
 
-    init() {
-        id = UUID()
+    init(id: UUID = UUID()) {
+        self.id = id
     }
 
     var confirmedOwner: Installation? {
-        pending.contains { $0.operation.changesOwner && $0.operation != ownership } ? nil : owner
+        pending.contains { $0.operation == .logout || $0.operation.isIdentify && $0.operation != ownership } ? nil : owner
     }
 
     var isIdentified: Bool {
@@ -50,14 +53,12 @@ struct InstallationState: Codable, Equatable {
 
     mutating func changeOwner(_ operation: InstallationOperation) {
         guard requestedOwner != operation else { return }
+        let isLoginSent = pending.contains { $0.id == sentLogin }
         if let login = pending.firstIndex(where: \.operation.isIdentify) {
             pending[login...].removeAll { $0.operation.isIdentify || $0.operation.topic != nil }
         }
         if ownership?.isIdentify == true, operation != ownership { discardMembershipsOfCurrentOwner() }
-        if loginSent {
-            loginSent = false
-            refreshOwner()
-        }
+        if isLoginSent { abandonLogin() }
         if requestedOwner != operation { pending.append(Pending(operation)) }
     }
 
@@ -68,7 +69,7 @@ struct InstallationState: Codable, Equatable {
     }
 
     mutating func register(_ endpoint: APNsEndpoint) {
-        let isConfirmed = confirmedThisLaunch && self.endpoint == endpoint && registration?.valid == true
+        let isConfirmed = confirmedEndpoint == endpoint && registration?.valid == true
         let isRequested = requestedRegistration.map { $0.endpoint == endpoint }
         if !(isRequested ?? isConfirmed) { pending.append(Pending(.register(endpoint))) }
     }
@@ -84,19 +85,14 @@ struct InstallationState: Codable, Equatable {
     }
 
     mutating func revoke() {
-        clear()
-        pending = [Pending(.revoke)]
+        guard revocation != .byHost else { return }
+        retire(.byHost, pending: revocation == nil ? [Pending(.revoke)] : [])
     }
 
-    private mutating func clear() {
-        owner = nil
-        ownership = nil
-        permission = nil
-        registration = nil
-        endpoint = nil
-        loginSent = false
-        revoked = true
-        pending = []
+    private mutating func retire(_ revocation: Revocation, pending: [Pending]) {
+        self = InstallationState(id: id)
+        self.revocation = revocation
+        self.pending = pending
     }
 
     mutating func nextRequest(publicAppKey: String) -> Request? {
@@ -112,21 +108,27 @@ struct InstallationState: Codable, Equatable {
         )
     }
 
+    mutating func willSend(_ request: Request) {
+        if request.operation.isIdentify { sentLogin = request.operationId }
+    }
+
     mutating func apply(_ response: Response, to request: Request) throws -> Outcome {
         let operation = request.operation
-        if case .rejected = response, operation.mustComplete { return .failed(.rejected(operation)) }
+        if case .rejected = response, operation.mustComplete { throw PushboyError.rejected(operation) }
         pending.removeAll { $0.id == request.operationId }
-        if operation.isIdentify { loginSent = false }
 
         switch (operation, response) {
-        case (_, .revoked):
-            clear()
-            return operation == .revoke ? .settled : .failed(.revoked)
-        case (_, .rejected):
-            if operation.isIdentify { discardMembershipsOfCurrentOwner() }
-            return .failed(.rejected(operation))
-        case (.revoke, .accepted), (.membership, .accepted):
+        case (.revoke, .accepted), (.revoke, .revoked), (.membership, .accepted):
             return .settled
+        case (_, .revoked):
+            retire(.byServer, pending: [])
+            return .settled
+        case (_, .rejected):
+            if operation.isIdentify, operation != ownership {
+                discardMembershipsOfCurrentOwner()
+                if request.operationId == sentLogin || ownership != .logout { abandonLogin() }
+            }
+            return .failed(.rejected(operation))
         case (.invalidateRegistration, .accepted):
             registration = registration.map {
                 Registration(
@@ -144,51 +146,42 @@ struct InstallationState: Codable, Equatable {
         case (.logout, .ownershipConflict):
             pending.insert(Pending(.logout), at: 0)
             refreshOwner()
-            return .retrying(.logout, .ownershipConflict)
-        case (.claim, .ownershipConflict), (.invalidateRegistration, .ownershipConflict):
-            return retryRegistration(request)
+            return .retrying(.ownershipConflict)
         case (_, .registrationConflict(let current)) where operation.changesRegistration:
-            guard current?.isWellFormed != false else { break }
-            if current?.id != registration?.id { endpoint = nil }
             registration = current
+            confirmedEndpoint = nil
             return retryRegistration(request)
         case (.register(let endpoint), .bound(let source)):
-            guard !source.registrationId.isZero, source.registrationId != registration?.id,
-                  source.registrationVersion > 0, source.ownershipVersion > 0 else { break }
-            if requestedRegistration == nil { pending.insert(Pending(.claim(endpoint, source)), at: 0) }
+            if requestedRegistration == nil { pending.append(Pending(.claim(endpoint, source))) }
             return .settled
         case (.register(let endpoint), .registration(let result)), (.claim(let endpoint, _), .registration(let result)):
-            guard result.isWellFormed, result.providerConfigId == endpoint.providerConfigId,
-                  result.registrationVersion - 1 == request.expectedRegistrationVersion,
-                  self.endpoint == nil || (self.endpoint == endpoint) == (registration?.id == result.id) else { break }
+            guard result.provider == "apns", result.providerConfigId == endpoint.providerConfigId,
+                  result.registrationVersion - 1 == request.expectedRegistrationVersion else {
+                throw PushboyError.invalidResponse
+            }
             registration = result
-            self.endpoint = endpoint
-            confirmedThisLaunch = true
-            return .settled
+            confirmedEndpoint = endpoint
+            return result.valid ? .settled : retryRegistration(request)
         default:
-            break
+            throw PushboyError.invalidResponse
         }
-        throw PushboyError.invalidResponse
     }
 
     private mutating func adoptOwner(_ result: Installation, after operation: InstallationOperation) throws -> Outcome {
-        guard result.id == id, !result.uid.isZero, result.ownershipVersion > 0 else {
-            throw PushboyError.invalidResponse
-        }
+        guard result.id == id else { throw PushboyError.invalidResponse }
         let previous = owner
         let isNext = result.ownershipVersion - 1 == previous?.ownershipVersion
         owner = result
         switch operation {
         case .identify where isNext || ownership != .logout && result == previous:
             ownership = operation
-        case .logout where isNext && (ownership == nil || (result.uid == previous?.uid) == (ownership == .logout)):
+        case .logout where isNext && (ownership?.isIdentify != true || result.uid != previous?.uid):
             ownership = operation
         case .enroll, .refresh, .permission:
             if case .permission(let value) = operation { permission = value }
             guard ownership != nil, result != previous else { break }
             ownership = nil
-            discardMembershipsOfCurrentOwner()
-            if requestedOwner == nil { return .failed(.ownershipConflict) }
+            if discardMembershipsOfCurrentOwner() || requestedOwner == nil { return .failed(.ownershipConflict) }
         default:
             throw PushboyError.invalidResponse
         }
@@ -200,7 +193,12 @@ struct InstallationState: Codable, Equatable {
         let retry = request.operation.endpoint.map(InstallationOperation.register) ?? .invalidateRegistration
         pending.append(Pending(retry))
         if request.expectedOwnershipVersion != nil { pending.insert(Pending(.refresh), at: 0) }
-        return .retrying(retry, .registrationConflict)
+        return .retrying(.registrationConflict)
+    }
+
+    private mutating func abandonLogin() {
+        refreshOwner()
+        pending.append(Pending(.logout))
     }
 
     private mutating func refreshOwner() {
@@ -209,20 +207,13 @@ struct InstallationState: Codable, Equatable {
         pending.insert(Pending(.refresh), at: 0)
     }
 
-    private mutating func discardMembershipsOfCurrentOwner() {
+    @discardableResult
+    private mutating func discardMembershipsOfCurrentOwner() -> Bool {
+        let count = pending.count
         let end = pending.firstIndex(where: \.operation.changesOwner) ?? pending.endIndex
         pending[..<end].removeAll { $0.operation.topic != nil }
+        return pending.count < count
     }
-}
-
-extension Registration {
-    var isWellFormed: Bool {
-        !id.isZero && !providerConfigId.isZero && provider == "apns" && registrationVersion > 0
-    }
-}
-
-extension UUID {
-    var isZero: Bool { uuidString == "00000000-0000-0000-0000-000000000000" }
 }
 
 extension InstallationOperation {

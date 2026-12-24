@@ -6,6 +6,7 @@ struct Backend {
         var owner = UUID()
         var version: Int64 = 1
         var latest: UUID?
+        var isLegacy = false
         var isRetired = false
     }
 
@@ -17,19 +18,32 @@ struct Backend {
         var isValid = true
     }
 
+    private struct Change: Equatable {
+        let operation: InstallationOperation
+        let ownershipVersion: Int64?
+        let registrationId: UUID?
+        let registrationVersion: Int64?
+
+        init(_ request: Request) {
+            operation = request.operation
+            ownershipVersion = request.expectedOwnershipVersion
+            registrationId = request.expectedRegistrationId
+            registrationVersion = request.expectedRegistrationVersion
+        }
+    }
+
     private var devices: [UUID: Device] = [:]
     private var endpoints: [UUID: Endpoint] = [:]
     private var subscriptions: Set<[String]> = []
     private var accounts: [String: UUID] = [:]
-    private var reservedTokens: [String: String] = [:]
-    private var applied: [UUID: Request] = [:]
+    private var applied: [UUID: Change] = [:]
+
+    func installation(_ id: UUID) -> Installation? {
+        devices[id].map { Installation(id: id, uid: $0.owner, ownershipVersion: $0.version) }
+    }
 
     func isRetired(_ id: UUID) -> Bool {
         devices[id]?.isRetired == true
-    }
-
-    func canClaim(_ token: String, for id: UUID) -> Bool {
-        reservedTokens[token].map { $0 == account(of: id) } ?? true
     }
 
     func account(of id: UUID) -> String? {
@@ -38,6 +52,11 @@ struct Backend {
 
     func activeToken(of id: UUID) -> String? {
         endpoints[id].flatMap { $0.isValid ? $0.token : nil }
+    }
+
+    func canClaim(_ token: String, for id: UUID) -> Bool {
+        guard let holder = holder(of: token, otherThan: id), let device = devices[holder] else { return true }
+        return !device.isLegacy || device.owner == devices[id]?.owner
     }
 
     func isSubscribed(_ id: UUID, to topic: String) -> Bool {
@@ -52,7 +71,7 @@ struct Backend {
         let isCurrentOwner = request.expectedOwnershipVersion == device.version
         switch request.operation {
         case .enroll, .refresh, .permission:
-            return installation(id)
+            return .installation(installation(id)!)
         case .identify(_, let customer):
             return changeOwner(request, to: customer)
         case .logout:
@@ -60,10 +79,9 @@ struct Backend {
         case .register(let endpoint):
             return register(request, endpoint.token)
         case .claim(let endpoint, let source):
-            return isCurrentOwner ? register(request, endpoint.token, from: source) : .ownershipConflict
+            return isCurrentOwner ? register(request, endpoint.token, from: source) : registrationConflict(id)
         case .invalidateRegistration:
-            guard isCurrentOwner else { return .ownershipConflict }
-            guard endpoints[id]?.isValid == true, endpoints[id]?.id == request.expectedRegistrationId,
+            guard isCurrentOwner, endpoints[id]?.isValid == true, endpoints[id]?.id == request.expectedRegistrationId,
                   endpoints[id]?.version == request.expectedRegistrationVersion else { return registrationConflict(id) }
             rejectToken(of: id)
             return .accepted
@@ -80,11 +98,6 @@ struct Backend {
         }
     }
 
-    private func installation(_ id: UUID) -> Response {
-        let device = devices[id]!
-        return .installation(Installation(id: id, uid: device.owner, ownershipVersion: device.version))
-    }
-
     private func registration(_ id: UUID) -> Registration? {
         endpoints[id].map {
             Registration(
@@ -97,45 +110,47 @@ struct Backend {
         .registrationConflict(current: registration(id))
     }
 
+    private func holder(of token: String, otherThan id: UUID) -> UUID? {
+        endpoints.first { $0.key != id && $0.value.isValid && $0.value.token == token }?.key
+    }
+
     private mutating func changeOwner(_ request: Request, to customer: String?) -> Response {
         let id = request.installationId
         if let previous = applied[request.operationId] {
-            return previous == request && devices[id]?.latest == request.operationId ? installation(id) : .ownershipConflict
+            let isReplay = previous == Change(request) && devices[id]?.latest == request.operationId
+            return isReplay ? .installation(installation(id)!) : .ownershipConflict
         }
         guard devices[id]?.version == request.expectedOwnershipVersion else { return .ownershipConflict }
         assignOwner(of: id, to: customer)
         devices[id]?.latest = request.operationId
-        applied[request.operationId] = request
-        return installation(id)
+        applied[request.operationId] = Change(request)
+        return .installation(installation(id)!)
     }
 
     private mutating func register(_ request: Request, _ token: String, from source: ClaimSource? = nil) -> Response {
         let id = request.installationId
         let current = endpoints[id]
         if let previous = applied[request.operationId] {
-            let isReplay = previous == request && current?.latest == request.operationId
+            let isReplay = previous == Change(request) && current?.latest == request.operationId
             return isReplay ? .registration(registration(id)!) : registrationConflict(id)
         }
         guard current?.id == request.expectedRegistrationId,
-              current?.version ?? 0 == request.expectedRegistrationVersion else { return registrationConflict(id) }
-        if let customer = reservedTokens[token] {
-            guard account(of: id) == customer else { return registrationConflict(id) }
-            holdElsewhere(token, owner: devices[id]!.owner)
-        }
-        let holder = endpoints.first { $0.key != id && $0.value.isValid && $0.value.token == token }
+              current?.version ?? 0 == request.expectedRegistrationVersion,
+              canClaim(token, for: id) else { return registrationConflict(id) }
+        let holder = holder(of: token, otherThan: id)
         let held = holder.map { holder in
             ClaimSource(
-                registrationId: holder.value.id, registrationVersion: holder.value.version,
-                ownershipVersion: devices[holder.key]!.version
+                registrationId: endpoints[holder]!.id, registrationVersion: endpoints[holder]!.version,
+                ownershipVersion: devices[holder]!.version
             )
         }
         guard source == held else { return source == nil ? .bound(held!) : registrationConflict(id) }
-        if let holder { release(holder.key) }
+        if let holder { release(holder) }
         endpoints[id] = Endpoint(
             id: current?.token == token ? current!.id : UUID(), token: token,
             version: (current?.version ?? 0) + 1, latest: request.operationId
         )
-        applied[request.operationId] = request
+        applied[request.operationId] = Change(request)
         return .registration(registration(id)!)
     }
 
@@ -165,18 +180,21 @@ struct Backend {
         for id in devices.keys where devices[id]?.owner == owner { retire(id) }
     }
 
-    mutating func holdElsewhere(_ token: String, owner: UUID = UUID()) {
-        reservedTokens[token] = nil
-        guard !endpoints.values.contains(where: { $0.isValid && $0.token == token }) else { return }
-        let id = UUID()
-        devices[id] = Device(owner: owner)
-        endpoints[id] = Endpoint(token: token)
+    mutating func holdElsewhere(_ token: String) {
+        hold(token, by: Device())
     }
 
-    mutating func reserve(_ token: String, for customer: String) {
+    mutating func holdLegacy(_ token: String, for customer: String) {
+        let owner = accounts[customer] ?? UUID()
+        accounts[customer] = owner
+        hold(token, by: Device(owner: owner, isLegacy: true))
+    }
+
+    private mutating func hold(_ token: String, by device: Device) {
         guard !endpoints.values.contains(where: { $0.isValid && $0.token == token }) else { return }
-        accounts[customer] = accounts[customer] ?? UUID()
-        reservedTokens[token] = customer
+        let id = UUID()
+        devices[id] = device
+        endpoints[id] = Endpoint(token: token)
     }
 
     mutating func rejectToken(of id: UUID) {
@@ -190,10 +208,14 @@ struct Backend {
     }
 
     mutating func reconfirmOthers(than id: UUID) {
-        for other in endpoints.keys where other != id && endpoints[other]!.isValid { endpoints[other]?.version += 1 }
+        for other in others(than: id) { endpoints[other]?.version += 1 }
     }
 
     mutating func changeOtherOwners(than id: UUID) {
-        for other in endpoints.keys where other != id && endpoints[other]!.isValid { devices[other]?.version += 1 }
+        for other in others(than: id) { devices[other]?.version += 1 }
+    }
+
+    private func others(than id: UUID) -> [UUID] {
+        endpoints.keys.filter { $0 != id && endpoints[$0]!.isValid && !devices[$0]!.isLegacy }
     }
 }

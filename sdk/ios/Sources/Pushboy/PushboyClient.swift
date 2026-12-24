@@ -3,6 +3,7 @@ import Foundation
 public final class PushboyClient: Sendable {
     private let providerConfigId: UUID
     private let hasProof: Bool
+    private let claim: FileClaim
     private let store: InstallationStore
     private let synchronizer: Synchronizer
 
@@ -10,10 +11,10 @@ public final class PushboyClient: Sendable {
         publicAppKey: String, providerConfigId: UUID, storageDirectory: URL? = nil,
         proof: BackendProof? = nil, transport: @escaping Transport
     ) throws {
-        guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120, !providerConfigId.isZero else {
-            throw PushboyError.invalidInput
-        }
-        store = try InstallationStore(publicAppKey: publicAppKey, directory: storageDirectory)
+        guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120 else { throw PushboyError.invalidInput }
+        let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
+        claim = try FileClaim(file)
+        store = try InstallationStore(file)
         self.providerConfigId = providerConfigId
         hasProof = proof != nil
         synchronizer = Synchronizer(publicAppKey: publicAppKey, store: store, proof: proof, transport: transport)
@@ -22,7 +23,7 @@ public final class PushboyClient: Sendable {
     public var installationId: UUID { store.read(\.id) }
     public var owner: Installation? { store.read(\.confirmedOwner) }
     public var isIdentified: Bool { store.read(\.isIdentified) }
-    public var isRevoked: Bool { store.read(\.revoked) }
+    public var isRevoked: Bool { store.read(\.revocation) != nil }
     public var registration: Registration? { store.read(\.registration) }
     public var notificationPermission: NotificationPermission? { store.read(\.permission) }
     public var pendingCount: Int { store.read(\.pending.count) }
@@ -73,12 +74,12 @@ public final class PushboyClient: Sendable {
     }
 
     public func revoke() throws {
-        try store.update { if !$0.revoked { $0.revoke() } }
+        try store.update { $0.revoke() }
     }
 
     public func startNewInstallation() throws {
         try store.update { state in
-            guard state.revoked, state.pending.isEmpty else { throw PushboyError.installationInUse }
+            guard state.revocation != nil, state.pending.isEmpty else { throw PushboyError.installationInUse }
             state = InstallationState()
         }
     }
@@ -89,7 +90,7 @@ public final class PushboyClient: Sendable {
 
     private func change(_ body: (inout InstallationState) throws -> Void) throws {
         try store.update { state in
-            guard !state.revoked else { throw PushboyError.revoked }
+            guard state.revocation == nil else { throw PushboyError.revoked }
             try body(&state)
         }
     }

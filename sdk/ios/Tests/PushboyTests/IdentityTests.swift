@@ -103,7 +103,7 @@ import Testing
         await history.record(request)
         switch request.operation {
         case .enroll: return request.installed()
-        case .identify: return request.installed(account, version: 2)
+        case .identify, .permission: return request.installed(account, version: 2)
         case .membership: return .accepted
         default: throw Failure.unexpected
         }
@@ -113,6 +113,7 @@ import Testing
         try client.identify(namespace: "shop", externalId: "alice")
         try await client.sync()
         try client.setSubscription(.privateTopic("orders"), subscribed: true)
+        try client.updateNotificationPermission(.authorized)
     }
     let client = try sandbox.client(proof: { _ in "mock-proof" }, transport: transport)
     try client.identify(namespace: "shop", externalId: "alice")
@@ -120,7 +121,7 @@ import Testing
     #expect(client.owner?.uid == account)
     try await client.sync()
     #expect(client.isIdentified)
-    #expect(await Set(history.operations.map { "\($0)" }).count == 3)
+    #expect(await Set(history.operations.map { "\($0)" }).count == 4)
     #expect(await history.operations.contains(.membership(.privateTopic("orders"), subscribed: true)))
 }
 
@@ -138,21 +139,24 @@ import Testing
         default: throw Failure.unexpected
         }
     }
+    let news = InstallationOperation.membership(.publicTopic("news"), subscribed: true)
+    func subscribe() throws { try client.setSubscription(.publicTopic("news"), subscribed: true) }
     try client.identify(namespace: "shop", externalId: "alice")
     try await client.sync()
-    try client.setSubscription(.publicTopic("alice"), subscribed: true)
+    try subscribe()
     try client.logout()
-    try client.setSubscription(.publicTopic("guest"), subscribed: true)
+    #expect(!client.isIdentified)
+    #expect(throws: PushboyError.identificationRequired) {
+        try client.setSubscription(.privateTopic("orders"), subscribed: true)
+    }
+    try subscribe()
     try client.identify(namespace: "shop", externalId: "bob")
-    try client.setSubscription(.publicTopic("bob"), subscribed: true)
+    try subscribe()
     try client.identify(namespace: "shop", externalId: "carol")
-    try client.setSubscription(.publicTopic("carol"), subscribed: true)
+    try subscribe()
     try await client.sync()
     #expect(await Array(history.operations.dropFirst(2)) == [
-        .logout,
-        .membership(.publicTopic("guest"), subscribed: true),
-        .identify(namespace: "shop", externalId: "carol"),
-        .membership(.publicTopic("carol"), subscribed: true)
+        .logout, news, .identify(namespace: "shop", externalId: "carol"), news
     ])
 }
 
@@ -184,14 +188,18 @@ import Testing
     #expect(client.owner?.ownershipVersion == 3)
 }
 
-@Test(arguments: [true, false])
-func ownerReplacedDuringAnotherChangeNeverReceivesItsTopics(hostLogsOut: Bool) async throws {
+private enum HostChange: CaseIterable, Sendable {
+    case nothing, topic, topicThenLogin, logout
+}
+
+@Test(arguments: HostChange.allCases)
+private func ownerReplacedDuringAnotherChangeNeverReceivesItsTopics(_ change: HostChange) async throws {
     let sandbox = Sandbox()
     let gate = Gate()
     let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
         switch request.operation {
         case .enroll: return request.installed()
-        case .identify: return request.installed(account, version: 2)
+        case .identify: return request.installed(account, version: request.owner?.ownershipVersion == 1 ? 2 : 4)
         case .permission:
             await gate.pause()
             return request.installed(UUID(), version: 3)
@@ -202,62 +210,26 @@ func ownerReplacedDuringAnotherChangeNeverReceivesItsTopics(hostLogsOut: Bool) a
     try client.identify(namespace: "shop", externalId: "alice")
     try await client.sync()
     try client.updateNotificationPermission(.authorized)
-    let sync = Task { try await client.sync() }
+    let sync = gate.sync(client)
     await gate.waitUntilPaused()
-    if hostLogsOut { try client.logout() } else { try client.setSubscription(.privateTopic("orders"), subscribed: true) }
+    switch change {
+    case .nothing: break
+    case .topic: try client.setSubscription(.privateTopic("orders"), subscribed: true)
+    case .topicThenLogin:
+        try client.setSubscription(.privateTopic("orders"), subscribed: true)
+        try client.identify(namespace: "shop", externalId: "alice")
+    case .logout: try client.logout()
+    }
     await gate.release()
-    if hostLogsOut {
+    if change == .logout {
         try await sync.value
     } else {
         await #expect(throws: PushboyError.ownershipConflict) { try await sync.value }
     }
-    #expect(client.owner?.ownershipVersion == (hostLogsOut ? 4 : 3))
     #expect(client.notificationPermission == .authorized)
-    #expect(client.pendingCount == 0)
-}
-
-@Test func revokedInstallationStaysRevokedUntilAnotherIsStarted() async throws {
-    let sandbox = Sandbox()
-    let recorder = Recorder()
-    let other = try sandbox.client(key: "Shop") { request, _ in
-        #expect(request.publicAppKey == "Shop")
-        return request.installed()
-    }
-    try await other.sync()
-    let key = "shop"
-    let original: UUID
-    do {
-        let client = try sandbox.client(key: key) { request, _ in
-            #expect(request.publicAppKey == key)
-            if request.operation == .enroll { return request.installed() }
-            await recorder.record(request)
-            throw Failure.offline
-        }
-        original = client.installationId
-        #expect(original != other.installationId)
-        try await client.sync()
-        #expect(throws: PushboyError.installationInUse) { try client.startNewInstallation() }
-        try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
-        try client.revoke()
-        #expect(client.owner == nil)
-        await #expect(throws: Failure.offline) { try await client.sync() }
-        #expect(throws: PushboyError.installationInUse) { try client.startNewInstallation() }
-    }
-    let client = try sandbox.client(key: key) { request, _ in
-        if request.operation == .enroll { return request.installed() }
-        #expect(await recorder.requests == [request])
-        return .accepted
-    }
-    #expect(client.installationId == original)
-    #expect(client.isRevoked)
-    try client.revoke()
     try await client.sync()
-    #expect(throws: PushboyError.revoked) { try client.logout() }
-    try client.startNewInstallation()
-    try await client.sync()
-    #expect(client.installationId != original)
-    #expect(client.owner?.uid == anonymous)
-    #expect(other.owner?.uid == anonymous)
+    #expect(client.owner?.ownershipVersion == (change == .nothing || change == .topic ? 3 : 4))
+    #expect(client.isIdentified == (change == .topicThenLogin))
 }
 
 @Test func invalidInputAndMissingProofNeverSendAnIdentity() async throws {
@@ -266,12 +238,23 @@ func ownerReplacedDuringAnotherChangeNeverReceivesItsTopics(hostLogsOut: Bool) a
         #expect(request.operation == .enroll)
         return request.installed()
     }
-    #expect(throws: PushboyError.invalidInput) { try client.identify(namespace: "LEGACY", externalId: "subject") }
-    #expect(throws: PushboyError.proofRequired) { try client.identify(namespace: "account", externalId: "subject") }
-    #expect(throws: PushboyError.invalidInput) { try client.didRegisterForRemoteNotifications(deviceToken: Data()) }
-    #expect(throws: PushboyError.invalidInput) { try client.setSubscription(.publicTopic(".."), subscribed: true) }
-    #expect(throws: PushboyError.invalidInput) {
-        _ = try sandbox.client(key: " ") { _, _ in throw Failure.unexpected }
+    func text(_ count: Int) -> String {
+        String(repeating: "e\u{301}", count: count / 2) + String(repeating: "e", count: count % 2)
     }
+    for namespace in ["", " ", "a\0", "LEGACY", text(129)] {
+        #expect(throws: PushboyError.invalidInput) { try client.identify(namespace: namespace, externalId: "subject") }
+    }
+    for externalId in ["", " ", "a\0", text(513)] {
+        #expect(throws: PushboyError.invalidInput) { try client.identify(namespace: "account", externalId: externalId) }
+    }
+    for topic in ["", " ", "a\0", ".", "..", text(129)] {
+        #expect(throws: PushboyError.invalidInput) { try client.setSubscription(.publicTopic(topic), subscribed: true) }
+    }
+    for token in [Data(), Data(count: 2049)] {
+        #expect(throws: PushboyError.invalidInput) { try client.didRegisterForRemoteNotifications(deviceToken: token) }
+    }
+    #expect(throws: PushboyError.proofRequired) { try client.identify(namespace: text(128), externalId: text(512)) }
     try await client.sync()
+    try client.setSubscription(.publicTopic(text(128)), subscribed: true)
+    try client.didRegisterForRemoteNotifications(deviceToken: Data(count: 2048))
 }
