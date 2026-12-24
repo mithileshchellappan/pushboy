@@ -12,5 +12,29 @@
     "id": "DDDD0000-0000-4000-8000-000000000001",
     "pending": [{"id": "11110000-0000-4000-8000-000000000001", "operation": {"revoke": {}}}],
     "revocation": "byHost"
+  },
+  "signingIn": {
+    "id": "DDDD0000-0000-4000-8000-000000000001",
+    "owner": {"id": "DDDD0000-0000-4000-8000-000000000001", "ownershipVersion": 1, "uid": "BBBB0000-0000-4000-8000-000000000001"},
+    "sentLogin": "11110000-0000-4000-8000-000000000001",
+    "pending": [
+      {"id": "11110000-0000-4000-8000-000000000001", "operation": {"identify": {"externalId": "customer", "namespace": "store"}}}
+    ]
+  },
+  "signedIn": {
+    "id": "DDDD0000-0000-4000-8000-000000000001",
+    "owner": {"id": "DDDD0000-0000-4000-8000-000000000001", "ownershipVersion": 2, "uid": "CCCC0000-0000-4000-8000-000000000001"},
+    "ownership": {"identify": {"externalId": "customer", "namespace": "store"}},
+    "pending": [
+      {"id": "11110000-0000-4000-8000-000000000001", "operation": {"membership": {"_0": {"publicTopic": {"_0": "news"}}, "subscribed": true}}},
+      {"id": "11110000-0000-4000-8000-000000000002", "operation": {"membership": {"_0": {"privateTopic": {"_0": "orders"}}, "subscribed": false}}}
+    ]
+  },
+  "signingOut": {
+    "id": "DDDD0000-0000-4000-8000-000000000001",
+    "pending": [
+      {"id": "11110000-0000-4000-8000-000000000001", "operation": {"refresh": {}}},
+      {"id": "11110000-0000-4000-8000-000000000002", "operation": {"logout": {}}}
+    ]
   }
 }

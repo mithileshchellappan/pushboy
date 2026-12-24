@@ -3,6 +3,7 @@ import Pushboy
 import Testing
 
 let anonymous = UUID(uuidString: "bbbb0000-0000-4000-8000-000000000001")!
+let account = UUID(uuidString: "cccc0000-0000-4000-8000-000000000001")!
 
 enum Failure: Error {
     case offline, unexpected
@@ -11,8 +12,18 @@ enum Failure: Error {
 final class Sandbox: Sendable {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
-    func client(key: String = "app", transport: @escaping Transport) throws -> PushboyClient {
-        try PushboyClient(publicAppKey: key, storageDirectory: directory, transport: transport)
+    func client(
+        key: String = "app", proof: BackendProof? = nil, transport: @escaping Transport
+    ) throws -> PushboyClient {
+        try PushboyClient(publicAppKey: key, storageDirectory: directory, proof: proof, transport: transport)
+    }
+
+    func client(restoring name: String, transport: @escaping Transport) throws -> PushboyClient {
+        _ = try client(transport: transport)
+        let file = try #require(Bundle.module.url(forResource: "states", withExtension: "json", subdirectory: "Fixtures"))
+        let states = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+        try JSONSerialization.data(withJSONObject: #require(states?[name])).write(to: stateFile())
+        return try client(proof: { _ in "mock-proof" }, transport: transport)
     }
 
     func stateFile() throws -> URL {
@@ -27,8 +38,8 @@ final class Sandbox: Sendable {
 }
 
 extension Request {
-    func installed() -> Response {
-        .installation(Installation(id: installationId, uid: anonymous, ownershipVersion: 1))
+    func installed(_ uid: UUID = anonymous, version: Int64 = 1) -> Response {
+        .installation(Installation(id: installationId, uid: uid, ownershipVersion: version))
     }
 }
 
