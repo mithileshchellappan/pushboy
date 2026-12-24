@@ -372,10 +372,9 @@ private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) asy
     try client.logout()
     await gate.release()
     if failure == .hanging { try await client.sync() }
-    let result = await sync.result
+    try await sync.value
     #expect(client.owner?.ownershipVersion == 2)
-    #expect(client.registration?.valid == (failure == .refused ? nil : true))
-    if failure != .refused { try result.get() }
+    #expect(client.registration?.valid == true)
 }
 
 @Test(arguments: ["alice", "bob"])

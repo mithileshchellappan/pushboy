@@ -30,6 +30,11 @@
     "status": 200, "reply": {"id": "$second", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 3, "valid": true}
   },
   {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {"notificationPermission": "denied"},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
     "method": "DELETE", "path": "/v1/users/$guest/tokens/$second?ownershipVersion=1&registrationVersion=3",
     "status": 204
   },

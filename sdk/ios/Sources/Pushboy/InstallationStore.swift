@@ -25,7 +25,7 @@ final class InstallationStore: @unchecked Sendable {
         self.file = file
         do {
             state = try JSONDecoder().decode(InstallationState.self, from: Data(contentsOf: file))
-            state.confirmedEndpoint = nil
+            (state.confirmedPermission, state.confirmedEndpoint) = (nil, nil)
         } catch let error where error is DecodingError || (error as? CocoaError)?.code == .fileReadNoSuchFile {
             state = InstallationState()
             try save(state)

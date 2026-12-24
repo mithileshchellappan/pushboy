@@ -28,6 +28,8 @@ private actor Simulation {
     private var hasSentToken = false
     private var pushChangedElsewhere = false
     private var permission: NotificationPermission?
+    private var hasSentPermission = false
+    private var permissionWasOverwritten = false
     private var topics: [String: Bool] = [:]
     private var undetermined: Set<Aspect> = []
     private var ownerChangedElsewhere = false
@@ -91,7 +93,7 @@ private actor Simulation {
     }
 
     private func expectPermission() {
-        guard !isRetired else { return }
+        guard !isRetired, !permissionWasOverwritten else { return }
         #expect(backend.permission(of: client.installationId) == permission, "\(log)")
         #expect(client.notificationPermission == permission, "\(log)")
     }
@@ -118,12 +120,13 @@ private actor Simulation {
     private func launch() throws {
         history.append("launch")
         client = nil
-        hasSentToken = false
+        (hasSentToken, hasSentPermission) = (false, false)
         client = try sandbox.client(
             proof: { [unowned self] request in try await self.prove(request) },
             transport: { [unowned self] request, proof in try await self.respond(to: request, proof) }
         )
         if !undetermined.contains(.account), oneIn(2) { try changeAccount(to: account) }
+        if let permission, !client.isRevoked, oneIn(2) { try reportPermission(permission) }
     }
 
     private func callHost() throws {
@@ -171,7 +174,8 @@ private actor Simulation {
 
     private func reportPermission(_ permission: NotificationPermission) throws {
         history.append("\(permission)")
-        self.permission = permission
+        if permission != self.permission || !hasSentPermission { permissionWasOverwritten = false }
+        (self.permission, hasSentPermission) = (permission, true)
         try client.updateNotificationPermission(permission)
     }
 
@@ -254,7 +258,7 @@ private actor Simulation {
             case .registrationConflict:
                 expectAccountWasNotHeldBack()
             case .rejected(let operation) where isPushRequest(operation):
-                if account == nil { expectAccountWasNotHeldBack() }
+                expectAccountWasNotHeldBack()
                 if !client.isRevoked { try repeatRefused(operation) }
             case .rejected(.membership(.publicTopic("missing"), _)):
                 break
@@ -295,6 +299,7 @@ private actor Simulation {
         try client.startNewInstallation()
         (account, confirmedAccount, hasRequestedAccount, topics, undetermined) = (nil, nil, false, [:], [])
         (token, isPushOn, permission, ownerChangedElsewhere) = (nil, false, nil, false)
+        permissionWasOverwritten = false
     }
 
     private func prove(_ request: Request) throws -> String? {
@@ -347,13 +352,11 @@ private actor Simulation {
             return .rejected
         }
         if isUnreliable, oneIn(5) {
-            switch request.operation {
-            case .membership, .permission: break
-            default: if oneIn(2) { delayed.append(request) }
-            }
+            if case .membership = request.operation {} else if oneIn(2) { delayed.append(request) }
             throw Failure.offline
         }
         if changesRegistration, !isInvalidation { (pushChangedElsewhere, hasSentToken) = (false, true) }
+        if case .permission = request.operation { (permissionWasOverwritten, hasSentPermission) = (false, true) }
         let response = backend.respond(to: request)
         history.append("  \(response)")
         if case .membership(.publicTopic(let topic), _) = request.operation, case .accepted = response {
@@ -378,6 +381,7 @@ private actor Simulation {
         guard let request = delayed.popLast() else { return }
         history.append("late \(request.operation)")
         history.append("  \(backend.respond(to: request))")
+        if case .permission = request.operation { permissionWasOverwritten = true }
     }
 
     private func interrupt() throws {

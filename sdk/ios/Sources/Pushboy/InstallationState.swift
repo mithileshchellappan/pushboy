@@ -27,6 +27,7 @@ struct InstallationState: Codable, Equatable {
     var sentLogin: UUID?
     var revocation: Revocation?
     var permission: NotificationPermission?
+    var confirmedPermission: NotificationPermission?
     var registration: Registration?
     var confirmedEndpoint: APNsEndpoint?
     var pending = [Pending(.enroll)]
@@ -85,7 +86,7 @@ struct InstallationState: Codable, Equatable {
 
     mutating func updatePermission(_ permission: NotificationPermission) {
         let requested = pending.last(where: \.operation.isPermission)?.operation
-        let current = requested ?? self.permission.map(InstallationOperation.permission)
+        let current = requested ?? confirmedPermission.map(InstallationOperation.permission)
         if current != .permission(permission) { pending.append(Pending(.permission(permission))) }
     }
 
@@ -119,7 +120,7 @@ struct InstallationState: Codable, Equatable {
 
     mutating func apply(_ response: Response, to request: Request) throws -> Outcome {
         let operation = request.operation
-        if case .rejected = response, operation.mustComplete { throw PushboyError.rejected(operation) }
+        if case .rejected = response, operation.mustComplete || isOvertaken(request) { throw PushboyError.rejected(operation) }
         pending.removeAll { $0.id == request.operationId }
         if operation.changesRegistration { confirmedEndpoint = nil }
 
@@ -186,7 +187,7 @@ struct InstallationState: Codable, Equatable {
         case .logout where isNext && (ownership?.isIdentify != true || result.uid != previous?.uid):
             ownership = operation
         case .enroll, .refresh, .permission:
-            if case .permission(let value) = operation { permission = value }
+            if case .permission(let value) = operation { (permission, confirmedPermission) = (value, value) }
             guard ownership != nil, result != previous else { break }
             ownership = nil
             if discardMembershipsOfCurrentOwner() || requestedOwner == nil { return .failed(.ownershipConflict) }

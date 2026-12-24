@@ -61,6 +61,7 @@ private let token = Data([0, 0xab, 0xff])
     }
     let client = try recording.client()
     try client.didRegisterForRemoteNotifications(deviceToken: Data([2]))
+    try client.updateNotificationPermission(.denied)
     try client.invalidateRegistration()
     try client.invalidateRegistration()
     try await client.sync()
