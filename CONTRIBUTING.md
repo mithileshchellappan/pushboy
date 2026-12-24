@@ -26,6 +26,16 @@ For the user send flow, set `PUSHBOY_SMOKE_KEY` and `PUSHBOY_SMOKE_OTHER_KEY` to
 
 For the CI container setup, use Docker Compose 2.24.4 or later with `compose.yaml` and `compose.ci.yaml`. The API is exposed at `http://127.0.0.1:18080`.
 
+For the iOS SDK, use a Mac. The package tests need Xcode 16 or later and the iPhone 17 simulator needs Xcode 26. The [SDK workflow](.github/workflows/ios-sdk.yml) runs both.
+
+```bash
+cd sdk/ios
+swift test -Xswiftc -warnings-as-errors
+xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+The SDK tests and `TestIOSInstallationContract` replay the same [recorded exchanges](sdk/ios/Tests/PushboyTests/Fixtures/exchanges) against the SDK and the server router. Update the recording and both sides together.
+
 ## API Changes
 
 Update [OpenAPI](docs/openapi.yaml) and the affected usage examples when request or response behavior changes. Call out compatibility breaks in the pull request.
@@ -52,7 +62,7 @@ Every SQL change needs a reason and before/after evidence in the PR, including e
 3. Exercise the changed behavior with dummy data. For API changes, start Pushboy against disposable PostgreSQL, call the affected routes over HTTP and pass returned IDs into subsequent calls where the workflow uses them. Check tenant isolation where relevant and rehearse changed migrations against a populated disposable database. For docs-only PRs, check the changed instructions and links. Record the tested commit SHA, what you ran, and the result in the PR.
 4. Read the diff line by line and remove redundancy, unnecessary helpers, and unnecessary comments. If cleanup or a later push changes behavior covered by the live check, rerun the affected paths and update the result and tested SHA.
 5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the full tested SHA and results under `## Verification` and link the bot’s completed Codex Review Summary comment. Saving the description reruns the [PR evidence checks](.github/workflows/pr-evidence.yml). The reviewed head check will fail until the current commit has a completed review with no unresolved findings and the summary is linked.
-6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit and the SQL performance evidence and push delivery latency checks to pass. When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
+6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit and the SQL performance evidence and push delivery latency checks to pass. For SDK changes, wait for the [SDK workflow](.github/workflows/ios-sdk.yml) too. When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
 
 ## Push delivery performance
 

@@ -1,0 +1,52 @@
+name: iOS SDK
+
+on:
+  pull_request:
+    paths:
+      - sdk/ios/**
+      - .github/workflows/ios-sdk.yml
+  push:
+    branches:
+      - main
+    paths:
+      - sdk/ios/**
+      - .github/workflows/ios-sdk.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-sdk-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: sdk/ios
+
+jobs:
+  package:
+    name: Package on Xcode 16
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.0.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run the package tests
+        run: swift test -Xswiftc -warnings-as-errors
+
+  ios:
+    name: iOS on Xcode 26
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build a release for iOS devices
+        run: xcodebuild build -scheme Pushboy -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
+      - name: Run the tests on a simulator
+        run: xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17' -parallel-testing-enabled NO
