@@ -15,10 +15,14 @@ enum Outcome {
     case failed(PushboyError)
 }
 
+enum Revocation: String, Codable {
+    case byHost, byServer
+}
+
 struct InstallationState: Codable, Equatable {
     let id: UUID
     var owner: Installation?
-    var revoked = false
+    var revocation: Revocation?
     var pending = [Pending(.enroll)]
 
     init(id: UUID = UUID()) {
@@ -26,13 +30,14 @@ struct InstallationState: Codable, Equatable {
     }
 
     mutating func revoke() {
-        retire(pending: [Pending(.revoke)])
+        guard revocation != .byHost else { return }
+        retire(.byHost, pending: revocation == nil ? [Pending(.revoke)] : [])
     }
 
-    private mutating func retire(pending remaining: [Pending] = []) {
+    private mutating func retire(_ revocation: Revocation, pending: [Pending]) {
         self = InstallationState(id: id)
-        revoked = true
-        pending = remaining
+        self.revocation = revocation
+        self.pending = pending
     }
 
     func nextRequest(publicAppKey: String) -> Request? {
@@ -47,10 +52,10 @@ struct InstallationState: Codable, Equatable {
         pending.removeAll { $0.id == request.operationId }
 
         switch (operation, response) {
+        case (.revoke, .accepted), (.revoke, .revoked):
+            return .settled
         case (_, .revoked):
-            retire()
-            return operation == .revoke ? .settled : .failed(.revoked)
-        case (.revoke, .accepted):
+            retire(.byServer, pending: [])
             return .settled
         case (.enroll, .installation(let result)) where result.id == id:
             owner = result

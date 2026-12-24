@@ -15,16 +15,16 @@ public final class PushboyClient: Sendable {
 
     public var installationId: UUID { store.read(\.id) }
     public var owner: Installation? { store.read(\.owner) }
-    public var isRevoked: Bool { store.read(\.revoked) }
+    public var isRevoked: Bool { store.read(\.revocation) != nil }
     public var pendingCount: Int { store.read(\.pending.count) }
 
     public func revoke() throws {
-        try store.update { if !$0.revoked { $0.revoke() } }
+        try store.update { $0.revoke() }
     }
 
     public func startNewInstallation() throws {
         try store.update { state in
-            guard state.revoked, state.pending.isEmpty else { throw PushboyError.installationInUse }
+            guard state.revocation != nil, state.pending.isEmpty else { throw PushboyError.installationInUse }
             state = InstallationState()
         }
     }

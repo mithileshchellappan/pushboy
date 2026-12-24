@@ -37,6 +37,8 @@ jobs:
           persist-credentials: false
       - name: Run the package tests
         run: swift test -Xswiftc -warnings-as-errors
+      - name: Build for iOS 15 devices
+        run: swift build -Xswiftc -warnings-as-errors --triple arm64-apple-ios15.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)"
 
   ios:
     name: iOS on Xcode 26

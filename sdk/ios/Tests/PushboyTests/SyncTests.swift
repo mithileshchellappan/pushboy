@@ -36,11 +36,28 @@ import Testing
         return request.installed()
     }
     try await withThrowingTaskGroup(of: Void.self) { group in
-        for _ in 1...20 { group.addTask { try await client.sync() } }
+        for _ in 1...20 {
+            group.addTask {
+                try await client.sync()
+                #expect(client.pendingCount == 0)
+            }
+        }
         try await group.waitForAll()
     }
     #expect(await history.requests.count == 1)
-    #expect(client.pendingCount == 0)
+}
+
+@Test func overlappingSyncsAllReportAFailure() async throws {
+    let sandbox = Sandbox()
+    let client = try sandbox.client { _ in
+        try await Task.sleep(nanoseconds: 20_000_000)
+        throw Failure.offline
+    }
+    await withTaskGroup(of: Void.self) { group in
+        for _ in 1...20 {
+            group.addTask { await #expect(throws: Failure.offline) { try await client.sync() } }
+        }
+    }
 }
 
 @Test func repliesThatDoNotFitLeaveTheRequestPending() async throws {
@@ -136,6 +153,25 @@ func revocationReplacesAnEnrollmentInFlight(enrollmentSucceeds: Bool) async thro
     try await client.sync()
     #expect(client.installationId != original)
     #expect(client.owner?.uid == anonymous)
+}
+
+@Test func revocationByTheServerIsReportedUntilTheAppResponds() async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let transport: Transport = { request in
+        await history.record(request)
+        return .revoked
+    }
+    for _ in 1...2 {
+        let client = try sandbox.client(transport: transport)
+        await #expect(throws: PushboyError.revoked) { try await client.sync() }
+        #expect(client.isRevoked)
+    }
+    let client = try sandbox.client(transport: transport)
+    try client.revoke()
+    try await client.sync()
+    #expect(client.isRevoked)
+    #expect(await history.requests.count == 1)
 }
 
 @Test func everyAppAndPhoneHasItsOwnInstallation() async throws {

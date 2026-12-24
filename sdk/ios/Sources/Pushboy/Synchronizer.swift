@@ -34,5 +34,6 @@ actor Synchronizer {
             case .settled, nil: break
             }
         }
+        if store.read(\.revocation) == .byServer { throw PushboyError.revoked }
     }
 }
