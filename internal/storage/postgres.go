@@ -26,7 +26,6 @@ type PostgresStore struct {
 	pushRange     preparedStatement
 	pushPage      preparedStatement
 	pushClaim     preparedStatement
-	pushRecipient preparedStatement
 	pushAdmission preparedStatement
 }
 
@@ -274,5 +273,5 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 }
 
 func (s *PostgresStore) Close() error {
-	return errors.Join(s.subscribe.close(), s.pushRange.close(), s.pushPage.close(), s.pushClaim.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
+	return errors.Join(s.subscribe.close(), s.pushRange.close(), s.pushPage.close(), s.pushClaim.close(), s.pushAdmission.close(), s.db.Close())
 }
