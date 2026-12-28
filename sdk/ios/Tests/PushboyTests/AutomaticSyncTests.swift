@@ -128,6 +128,42 @@ private func changesInResponseToAnErrorWaitForThePause(_ reaction: Reaction) asy
     #expect(await history.operations == [.enroll, stuck, topic, stuck, stuck])
 }
 
+@Test(arguments: [true, false])
+func eventOrSyncDuringARetryRepeatsAStuckRequest(isEvent: Bool) async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let (stuckGate, topicGate) = (Gate(), Gate())
+    let history = Recorder()
+    let failures = Log<any Error>()
+    let stuck = InstallationOperation.permission(.denied)
+    let topic = InstallationOperation.membership(.publicTopic("news"), subscribed: true)
+    let client = try sandbox.client(clock: clock) { request, _ in
+        await history.record(request)
+        if request.operation == topic {
+            await topicGate.pause()
+            return .accepted
+        }
+        if await history.requests.count == 2 { await stuckGate.pause() }
+        return request.installed()
+    }
+    try client.updateNotificationPermission(.denied)
+    client.syncAutomatically(onError: failures.add)
+    await stuckGate.waitUntilPaused()
+    try await clock.tick(30)
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    try await eventually { failures.all.count == 1 }
+    try await clock.skip(1)
+    await topicGate.waitUntilPaused()
+    let sync = isEvent ? nil : topicGate.sync(client)
+    if isEvent { clock.wakeUp() }
+    try await Task.sleep(nanoseconds: 20_000_000)
+    await topicGate.release()
+    try await sync?.value
+    try await eventually { client.pendingCount == 0 }
+    #expect(await history.operations == [.enroll, stuck, topic, stuck])
+    await stuckGate.release()
+}
+
 @Test func requestInterruptedByALogoutDuringARetryIsRepeatedAtOnce() async throws {
     let sandbox = Sandbox()
     let clock = ManualClock()

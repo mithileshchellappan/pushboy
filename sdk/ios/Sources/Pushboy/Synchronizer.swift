@@ -18,6 +18,7 @@ actor Synchronizer {
     private var observer: (any Sendable)?
     private var pause: Task<Void, Error>?
     private var pauseLength = 0.0
+    private var isRetry = false
 
     init(
         publicAppKey: String, store: InstallationStore, sleep: @escaping Sleep, wakeUps: @escaping WakeUps,
@@ -43,7 +44,7 @@ actor Synchronizer {
 
     func wake() {
         pause?.cancel()
-        (pause, pauseLength) = (nil, 0)
+        (pause, pauseLength, isRetry) = (nil, 0, false)
         sendChanges()
     }
 
@@ -56,18 +57,19 @@ actor Synchronizer {
     }
 
     func sync() async throws {
+        isRetry = false
         try await run().value
     }
 
     @discardableResult
-    private func run(afterPause: Bool = false) -> Task<Void, Error> {
+    private func run() -> Task<Void, Error> {
         if let sending, isOvertaken(sending.request) { sending.response.cancel() }
         if let running { return running }
         pause?.cancel()
         pause = nil
         let task = Task {
             defer { (running, errors) = (nil, []) }
-            do { try await drain(afterPause: afterPause) } catch { errors.append(error) }
+            do { try await drain() } catch { errors.append(error) }
             guard let first = errors.first else {
                 pauseLength = 0
                 return
@@ -92,16 +94,14 @@ actor Synchronizer {
 
     private func endPause() throws {
         try Task.checkCancellation()
-        pause = nil
-        if !store.read(\.pending.isEmpty) { run(afterPause: true) }
+        (pause, isRetry) = (nil, true)
+        if !store.read(\.pending.isEmpty) { run() }
     }
 
-    private func drain(
-        afterPause: Bool = false, while isWanted: (InstallationOperation) -> Bool = { _ in true }
-    ) async throws {
+    private func drain(while isWanted: (InstallationOperation) -> Bool = { _ in true }) async throws {
         var hasRetried = false
         while let request = try store.update({ $0.nextRequest(publicAppKey: publicAppKey) }), isWanted(request.operation) {
-            if afterPause, calls.values.contains(request.operationId) { throw PushboyError.timedOut }
+            if isRetry, calls.values.contains(request.operationId) { throw PushboyError.timedOut }
             let sent = Task { try await send(request) }
             sending = (request, sent)
             let outcome: Outcome?
