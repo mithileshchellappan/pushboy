@@ -30,7 +30,7 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
-func newAPNsCredentials(t *testing.T, kid string) (*ecdsa.PrivateKey, json.RawMessage, string) {
+func testAPNsKey(t *testing.T) (*ecdsa.PrivateKey, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -41,6 +41,12 @@ func newAPNsCredentials(t *testing.T, kid string) (*ecdsa.PrivateKey, json.RawMe
 		t.Fatal(err)
 	}
 	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
+	return key, privateKey
+}
+
+func newAPNsCredentials(t *testing.T, kid string) (*ecdsa.PrivateKey, json.RawMessage, string) {
+	t.Helper()
+	key, privateKey := testAPNsKey(t)
 	credentials, err := json.Marshal(storage.APNsCredentials{KeyID: kid, TeamID: "Z1Y2X3W4V5", PrivateKey: privateKey})
 	if err != nil {
 		t.Fatal(err)
