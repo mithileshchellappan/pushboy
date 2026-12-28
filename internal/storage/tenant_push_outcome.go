@@ -198,11 +198,11 @@ func stopPushRange(ctx context.Context, tx *sql.Tx, b model.PushBatch, scanned b
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-        UPDATE push_batches SET stopped=NOT $4 OR total_count>success_count+failure_count+unknown_count+skipped_count,scanned=$4,
+        WITH failed AS (UPDATE push_batches SET stopped=NOT $4 OR total_count>success_count+failure_count+unknown_count+skipped_count,scanned=$4,
             skipped_count=total_count-success_count-failure_count-unknown_count-bit_count(reserved # settled),
             unknown_count=unknown_count+bit_count(reserved # settled),
             window_id=NULL,window_signature=NULL,reservation_id=NULL,reserved=B'',settled=B''
-        WHERE tenant_id=$1 AND job_id=$2 AND ordinal=$3`, tenant, job, b.Ordinal, scanned); err != nil {
+        WHERE tenant_id=$1 AND job_id=$2 AND ordinal=$3 RETURNING stopped AS stop),`+stopFailedPushJob, tenant, job, b.Ordinal, scanned); err != nil {
 		return err
 	}
 	return finishPushRange(ctx, tx, b)

@@ -158,18 +158,20 @@ func (s *PostgresStore) leasePushBatch(ctx context.Context, batch model.PushBatc
 	return current, nil
 }
 
+const stopFailedPushJob = `
+        stopped AS (
+            UPDATE publish_jobs SET status='FAILED' WHERE tenant_id=$1 AND id=$2 AND completed_at IS NULL
+                AND status<>'FAILED' AND payload<>'null'::jsonb AND (SELECT stop FROM failed) RETURNING id
+        )
+        UPDATE push_batches SET available_at=statement_timestamp() WHERE tenant_id=$1 AND job_id IN (SELECT id FROM stopped)
+            AND ordinal<>$3 AND NOT complete AND lease_until IS NULL`
+
 func (s *PostgresStore) RecordTenantPushBatchFailure(ctx context.Context, batch model.PushBatch, generation int64) error {
 	_, err := s.db.ExecContext(ctx, `
         WITH failed AS (UPDATE push_batches SET page_failures = page_failures + 1, lease_until = NULL,
             available_at = clock_timestamp() + CASE WHEN page_failures>=2 THEN 0 ELSE page_failures+1 END * interval '10 seconds'
         WHERE tenant_id=$1 AND job_id=$2 AND ordinal=$3 AND generation=$4 AND NOT complete AND lease_until>clock_timestamp()
-        RETURNING page_failures
-        ), stopped AS (
-            UPDATE publish_jobs SET status='FAILED' WHERE tenant_id=$1 AND id=$2 AND completed_at IS NULL
-                AND (SELECT page_failures FROM failed)>=3 RETURNING id
-        )
-        UPDATE push_batches SET available_at=statement_timestamp() WHERE tenant_id=$1 AND job_id IN (SELECT id FROM stopped)
-            AND ordinal<>$3 AND NOT complete AND lease_until IS NULL`,
+        RETURNING page_failures>=3 AS stop),`+stopFailedPushJob,
 		batch.Job.TenantID, batch.Job.ID, batch.Ordinal, generation)
 	return err
 }

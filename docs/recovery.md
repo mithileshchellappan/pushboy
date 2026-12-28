@@ -16,7 +16,7 @@ Senders acquire provider capacity and recheck the active generation, lease, dead
 
 ## Checkpoints and interruptions
 
-The range collects one group of responses and commits settled bits, counters, guarded invalidations, exceptions and any cursor advance together. Repeating a checkpoint ignores settled slots. After a lost reservation reply the owner reuses the same reservation ID. A new generation records every reserved slot without a durable result as `UNKNOWN`, even if the previous owner crashed before HTTP. Only untouched slots and known retries can send again. Missing or inconsistent window state stops the range with incomplete coverage.
+The range collects one group of responses and commits settled bits, counters, guarded invalidations, exceptions and any cursor advance together. Repeating a checkpoint ignores settled slots. After a lost reservation reply the owner reuses the same reservation ID. A new generation records every reserved slot without a durable result as `UNKNOWN`, even if the previous owner crashed before HTTP. Only untouched slots and known retries can send again. Missing or inconsistent active window state stops new attempts across the job and leaves coverage incomplete.
 
 Proven pre-submission failures and temporary refusals can retry within `MAX_RETRY_NOTIFICATION` and the optional deadline. Retry exceptions retain their original identities, budgets and due times. Backoff includes jitter and respects provider hints. An ambiguous response never triggers automatic replay. A collapse key is a presentation option. Provider acceptance does not prove delivery to the phone.
 

@@ -452,92 +452,113 @@ func TestPostgresPushPlatformTargets(t *testing.T) {
 }
 
 func TestPostgresPushSkippedSelectionAcrossRanges(t *testing.T) {
-	ctx := t.Context()
-	store := tenantKeyManagementStore(t)
-	tenant := tenantPushJobTestTenant(t, store)
-	if _, err := store.CreateTenantTopic(ctx, tenant, "transfer", "Transfer"); err != nil {
-		t.Fatal(err)
-	}
-	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "range-transfer")
-	early, late := uuid.UUID{1}, uuid.UUID{0xf0}
-	for _, uid := range []uuid.UUID{early, late} {
-		if _, err := store.db.ExecContext(ctx, `INSERT INTO users (tenant_id,uid,kind) VALUES ($1,$2,'identified')`, tenant, uid); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.db.ExecContext(ctx, `INSERT INTO user_topic_subscriptions (tenant_id,user_uid,topic_id,normal_subscribed_at,normal_membership_id) VALUES ($1,$2,'transfer',now(),gen_random_uuid())`, tenant, uid); err != nil {
-			t.Fatal(err)
-		}
-	}
-	os := "android"
-	enroll := func(uid uuid.UUID) TenantInstallation {
-		t.Helper()
-		d, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), InstallationObservations{OS: &os}, &uid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d
-	}
-	first, second, receiver := enroll(early), enroll(early), enroll(late)
-	register := func(d TenantInstallation, token string) TenantPushRegistration {
-		t.Helper()
-		reg, err := store.RegisterPush(ctx, tenant, d.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: token})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return reg
-	}
-	source := register(first, "moving")
-	old := register(second, "old")
-	if _, err := store.db.ExecContext(ctx, `UPDATE topic_subscriber_counts SET subscribers=129 WHERE tenant_id=$1`, tenant); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.db.ExecContext(ctx, `UPDATE provider_configs SET enabled=false WHERE tenant_id=$1`, tenant); err != nil {
-		t.Fatal(err)
-	}
-	job, err := store.CreateTenantTopicJob(ctx, tenant, "transfer", &model.NotificationPayload{Title: "Once"}, PushSchedule{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := store.PlanTenantPush(ctx, tenant, job.ID)
-	if err != nil || len(plan.Ordinals) < 2 {
-		t.Fatalf("missing ranges %v %v", plan, err)
-	}
-	for _, ordinal := range plan.Ordinals {
-		b := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: job.ID}, Ordinal: ordinal, RouteVersions: plan.RouteVersions}
-		b.Generation, err = store.ClaimTenantPushBatch(ctx, b, time.Minute)
-		if err != nil || b.Generation != 1 {
-			t.Fatalf("claim %d %v", b.Generation, err)
-		}
-		reserveTargets(t, store, b, 500, 50, 0)
-		finishBatch(t, store, b)
-		if ordinal != 0 {
-			continue
-		}
-		if _, err := store.db.ExecContext(ctx, `UPDATE provider_configs SET enabled=true WHERE tenant_id=$1`, tenant); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.ClaimPush(ctx, tenant, receiver.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "moving"}, TenantPushClaim{
-			Source:                   TenantPushClaimSource{RegistrationID: source.ID, RegistrationVersion: source.RegistrationVersion, OwnershipVersion: first.OwnershipVersion},
-			ExpectedOwnershipVersion: receiver.OwnershipVersion}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.db.ExecContext(ctx, `UPDATE devices SET user_uid=$3,ownership_version=ownership_version+1 WHERE tenant_id=$1 AND id=$2`, tenant, second.ID, late); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.RegisterPush(ctx, tenant, second.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "replacement", ExpectedRegistrationID: &old.ID, ExpectedRegistrationVersion: old.RegistrationVersion}); err != nil {
-			t.Fatal(err)
-		}
-		other, err := store.CreateTenantUserJob(ctx, tenant, late, &model.NotificationPayload{Title: "Independent"}, PushSchedule{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		active, _ := claimScanBatch(t, store, tenant, other.ID)
-		targets := reserveTargets(t, store, active, 500, 50, 2)
-		acceptTargets(t, store, active, targets)
-		finishBatch(t, store, active)
-	}
-	if final, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || final.SkippedCount != 2 || final.TotalCount != 2 || final.Coverage != "complete" {
-		t.Fatalf("duplicate selection %+v %v", final, err)
+	for _, name := range []string{"skipped", "lost window"} {
+		t.Run(name, func(t *testing.T) {
+			lost := name == "lost window"
+			ctx := t.Context()
+			store := tenantKeyManagementStore(t)
+			tenant := tenantPushJobTestTenant(t, store)
+			if _, err := store.CreateTenantTopic(ctx, tenant, "transfer", "Transfer"); err != nil {
+				t.Fatal(err)
+			}
+			route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "range-transfer")
+			early, late := uuid.UUID{1}, uuid.UUID{0xf0}
+			for _, uid := range []uuid.UUID{early, late} {
+				if _, err := store.db.ExecContext(ctx, `INSERT INTO users (tenant_id,uid,kind) VALUES ($1,$2,'identified')`, tenant, uid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.db.ExecContext(ctx, `INSERT INTO user_topic_subscriptions (tenant_id,user_uid,topic_id,normal_subscribed_at,normal_membership_id) VALUES ($1,$2,'transfer',now(),gen_random_uuid())`, tenant, uid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			os := "android"
+			enroll := func(uid uuid.UUID) TenantInstallation {
+				t.Helper()
+				d, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), InstallationObservations{OS: &os}, &uid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return d
+			}
+			first, second, receiver := enroll(early), enroll(early), enroll(late)
+			register := func(d TenantInstallation, token string) TenantPushRegistration {
+				t.Helper()
+				reg, err := store.RegisterPush(ctx, tenant, d.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: token})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reg
+			}
+			source := register(first, "moving")
+			old := register(second, "old")
+			if _, err := store.db.ExecContext(ctx, `UPDATE topic_subscriber_counts SET subscribers=129 WHERE tenant_id=$1`, tenant); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.ExecContext(ctx, `UPDATE provider_configs SET enabled=$2 WHERE tenant_id=$1`, tenant, lost); err != nil {
+				t.Fatal(err)
+			}
+			job, err := store.CreateTenantTopicJob(ctx, tenant, "transfer", &model.NotificationPayload{Title: "Once"}, PushSchedule{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := store.PlanTenantPush(ctx, tenant, job.ID)
+			if err != nil || len(plan.Ordinals) < 2 {
+				t.Fatalf("missing ranges %v %v", plan, err)
+			}
+			for _, ordinal := range plan.Ordinals {
+				b := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: job.ID}, Ordinal: ordinal, RouteVersions: plan.RouteVersions}
+				b.Generation, err = store.ClaimTenantPushBatch(ctx, b, time.Minute)
+				if err != nil || b.Generation != 1 {
+					t.Fatalf("claim %d %v", b.Generation, err)
+				}
+				if lost && ordinal == 0 {
+					r := reserveTargets(t, store, b, 500, 1, 1)
+					acceptTargets(t, store, b, r)
+					if _, err := store.db.ExecContext(ctx, `DELETE FROM push_windows WHERE tenant_id=$1 AND job_id=$2`, tenant, job.ID); err != nil {
+						t.Fatal(err)
+					}
+				} else if !lost {
+					reserveTargets(t, store, b, 500, 50, 0)
+				}
+				finishBatch(t, store, b)
+				if ordinal != 0 {
+					continue
+				}
+				if _, err := store.db.ExecContext(ctx, `UPDATE provider_configs SET enabled=true WHERE tenant_id=$1`, tenant); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.ClaimPush(ctx, tenant, receiver.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "moving"}, TenantPushClaim{
+					Source:                   TenantPushClaimSource{RegistrationID: source.ID, RegistrationVersion: source.RegistrationVersion, OwnershipVersion: first.OwnershipVersion},
+					ExpectedOwnershipVersion: receiver.OwnershipVersion}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.db.ExecContext(ctx, `UPDATE devices SET user_uid=$3,ownership_version=ownership_version+1 WHERE tenant_id=$1 AND id=$2`, tenant, second.ID, late); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.RegisterPush(ctx, tenant, second.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "replacement", ExpectedRegistrationID: &old.ID, ExpectedRegistrationVersion: old.RegistrationVersion}); err != nil {
+					t.Fatal(err)
+				}
+				other, err := store.CreateTenantUserJob(ctx, tenant, late, &model.NotificationPayload{Title: "Independent"}, PushSchedule{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				active, _ := claimScanBatch(t, store, tenant, other.ID)
+				targets := reserveTargets(t, store, active, 500, 50, 2)
+				acceptTargets(t, store, active, targets)
+				finishBatch(t, store, active)
+			}
+			final, err := store.GetTenantJob(ctx, tenant, job.ID)
+			if err != nil || final.TotalCount != 2 {
+				t.Fatalf("duplicate selection %+v %v", final, err)
+			}
+			if lost {
+				if final.Status != model.NotificationJobStatusFailed || final.SuccessCount != 1 || final.SkippedCount != 1 || final.Coverage != "partial" {
+					t.Fatalf("lost window %+v", final)
+				}
+			} else if final.SkippedCount != 2 || final.Coverage != "complete" {
+				t.Fatalf("skipped selection %+v", final)
+			}
+		})
 	}
 }
 
