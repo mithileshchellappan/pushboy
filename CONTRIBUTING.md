@@ -37,7 +37,7 @@ cd sdk/ios && xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulat
 
 When you change the SDK's logic, also run `bash scripts/test-ios-mutants.sh`. It needs `jq` and [Muter 17](https://github.com/muter-mutation-testing/muter/releases/tag/17). It makes about a hundred small changes to a copy of the SDK, such as `==` to `!=` or a removed call, and expects the tests to fail for each one. Add a test for every mutant that survives.
 
-The [SDK workflow](.github/workflows/ios-sdk.yml) runs all three for every pull request that changes the SDK. Its `iOS SDK` check passes without them when the SDK did not change.
+The [SDK workflow](.github/workflows/ios-sdk.yml) runs all three for every pull request that changes the SDK. Its `iOS SDK` check passes without them when the SDK did not change. When GitHub has no free Mac, the check fails and lists the job as `abandoned`. Rerun the failed jobs then.
 
 The SDK tests and `TestIOSInstallationContract` replay the same [recorded exchanges](sdk/ios/Tests/PushboyTests/Fixtures/exchanges) against the SDK and the server router. Update the recording and both sides together.
 
