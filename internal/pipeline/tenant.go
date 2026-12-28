@@ -32,6 +32,11 @@ type tenantTurn struct {
 	active    int
 }
 
+type timedMessage[T any] struct {
+	msg      memoryMessage[T]
+	queuedAt time.Time
+}
+
 type queueWaiter[T any] struct {
 	ctx  context.Context
 	msg  memoryMessage[T]
@@ -139,8 +144,11 @@ func (q *TenantPipeline[T]) canStart(t *tenantTurn) bool {
 }
 
 func (q *TenantPipeline[T]) enqueue(key uuid.UUID, msg memoryMessage[T]) {
-	if q.ObserveWait != nil {
-		msg.queuedAt = time.Now()
+	var value any
+	if q.ObserveWait == nil {
+		value = msg
+	} else {
+		value = timedMessage[T]{msg: msg, queuedAt: time.Now()}
 	}
 	t := q.tenants[key]
 	if t == nil {
@@ -151,11 +159,11 @@ func (q *TenantPipeline[T]) enqueue(key uuid.UUID, msg memoryMessage[T]) {
 		q.turns.PushBack(t)
 	}
 	if msg.attempt == 1 {
-		t.messages.PushBack(msg)
+		t.messages.PushBack(value)
 	} else if t.lastRetry == nil {
-		t.lastRetry = t.messages.PushFront(msg)
+		t.lastRetry = t.messages.PushFront(value)
 	} else {
-		t.lastRetry = t.messages.InsertAfter(msg, t.lastRetry)
+		t.lastRetry = t.messages.InsertAfter(value, t.lastRetry)
 	}
 	q.pending++
 }
@@ -175,7 +183,7 @@ func (q *TenantPipeline[T]) take() memoryMessage[T] {
 		if t.messages.Front() == t.lastRetry {
 			t.lastRetry = nil
 		}
-		msg := t.messages.Remove(t.messages.Front()).(memoryMessage[T])
+		value := t.messages.Remove(t.messages.Front())
 		if t.messages.Len() == 0 {
 			q.turns.Remove(e)
 		} else {
@@ -185,10 +193,11 @@ func (q *TenantPipeline[T]) take() memoryMessage[T] {
 		t.active++
 		q.active++
 		q.pending--
-		if q.ObserveWait != nil {
-			q.ObserveWait(time.Since(msg.queuedAt))
+		if timed, ok := value.(timedMessage[T]); ok {
+			q.ObserveWait(time.Since(timed.queuedAt))
+			return timed.msg
 		}
-		return msg
+		return value.(memoryMessage[T])
 	}
 	return memoryMessage[T]{}
 }
