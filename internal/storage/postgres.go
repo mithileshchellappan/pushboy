@@ -272,6 +272,10 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 
 }
 
+func (s *PostgresStore) PoolStats() sql.DBStats {
+	return s.db.Stats()
+}
+
 func (s *PostgresStore) Close() error {
 	return errors.Join(s.subscribe.close(), s.pushPage.close(), s.pushClaim.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
 }
