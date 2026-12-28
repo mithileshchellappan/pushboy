@@ -56,18 +56,21 @@ func TestProcessScheduledJobsFetchErrorDoesNotEnqueue(t *testing.T) {
 	}
 }
 
-func TestScheduledBurstLeavesOverflowForRelay(t *testing.T) {
+func newTenantJobQueue() *pipeline.TenantPipeline[model.JobItem] {
+	return pipeline.NewTenantPipeline(1, 1, func(job model.JobItem) uuid.UUID {
+		return job.TenantID
+	}, pipeline.MemoryOptions[model.JobItem]{})
+}
+
+func TestScheduledBurstLeavesOverflowForRelayAndAdmitsAnotherTenant(t *testing.T) {
 	jobs := make([]storage.PublishJob, storage.ScheduledJobsBatchLimit)
 	tenant := uuid.New()
 	for i := range jobs {
 		jobs[i] = storage.PublishJob{ID: uuid.NewString(), TenantID: tenant}
 	}
-	store := &fakeSchedulerStore{onFetch: func() ([]storage.PublishJob, error) {
-		batch := jobs
-		jobs = nil
-		return batch, nil
-	}}
-	queue := pipeline.NewMemoryPipeline[model.JobItem](1)
+	jobs[len(jobs)-1].TenantID = uuid.New()
+	store := &fakeSchedulerStore{jobs: jobs}
+	queue := newTenantJobQueue()
 	s := New(store, queue, 10)
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
@@ -75,12 +78,17 @@ func TestScheduledBurstLeavesOverflowForRelay(t *testing.T) {
 	if promoted, err := s.processScheduledJobs(ctx); err != nil || !promoted || ctx.Err() != nil {
 		t.Fatalf("promotion waited on a full queue: %t, %v, %v", promoted, err, ctx.Err())
 	}
-	if tracked := s.excludedJobIDs(); len(tracked) != 1 || tracked[0] != first.ID {
+	if tracked := s.excludedJobIDs(); len(tracked) != 2 {
 		t.Fatalf("scheduled overflow left tracked jobs %v", tracked)
 	}
-	delivery, err := queue.Receive(ctx)
-	if err != nil || delivery.ID() != first.ID {
-		t.Fatalf("first delivery = %v, %v", delivery, err)
+	for _, id := range []string{first.ID, jobs[len(jobs)-1].ID} {
+		delivery, err := queue.Receive(ctx)
+		if err != nil || delivery.ID() != id {
+			t.Fatalf("scheduled delivery = %v, %v, want %s", delivery, err, id)
+		}
+		if err := delivery.Ack(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := s.JobPipeline().SubmitWithID(ctx, second.ID, model.JobItem{ID: second.ID, TenantID: tenant}); err != nil {
 		t.Fatalf("resubmitting overflow: %v", err)
@@ -526,6 +534,49 @@ func TestRecoverTenantPushJobsRespectsSubmitTimeout(t *testing.T) {
 	if excluded := s.excludedJobIDs(); len(excluded) != 0 {
 		t.Fatalf("timed-out recovery left job tracked: %v", excluded)
 	}
+}
+
+func TestRecoveryAdmitsAnotherTenantBeforeWaitingOnBacklog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	tenant := uuid.New()
+	store := &fakeSchedulerStore{
+		onRecover: func(_ time.Duration, _ int, _ ...string) ([]storage.PublishJob, error) {
+			return []storage.PublishJob{{ID: "blocked", TenantID: tenant}, {ID: "other", TenantID: uuid.New()}}, nil
+		},
+	}
+	queue := newTenantJobQueue()
+	s := New(store, queue, 10)
+	if err := queue.Submit(ctx, model.JobItem{ID: "active", TenantID: tenant}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := queue.Receive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.SubmitWithID(ctx, "pending", model.JobItem{ID: "pending", TenantID: tenant}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.recoverTenantPushJobs(ctx, 0)
+	}()
+	for _, id := range []string{"other", "pending", "blocked"} {
+		delivery, err := queue.Receive(ctx)
+		if err != nil || delivery.ID() != id {
+			t.Fatalf("recovery delivery = %v, %v, want %s", delivery, err, id)
+		}
+		if err := delivery.Ack(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if id == "other" {
+			if err := active.Ack(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	<-done
 }
 
 type fakeSchedulerStore struct {

@@ -137,16 +137,33 @@ func (r *HandoffRelay) relayPushOnce(ctx context.Context) {
 		return
 	}
 
+	blocked := make(map[uuid.UUID]bool)
+	release := handoffs[:0]
 	for i, handoff := range handoffs {
-		if ctx.Err() == nil && time.Until(leaseDeadline) >= handoffAttemptTimeout+handoffUpdateTimeout && r.relayPushJob(ctx, handoff, owner) {
-			continue
+		if ctx.Err() != nil || time.Until(leaseDeadline) < handoffAttemptTimeout+handoffUpdateTimeout {
+			release = append(release, handoffs[i:]...)
+			break
 		}
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handoffUpdateTimeout)
-		defer cancel()
-		if err := r.store.ReleasePushJobHandoffs(releaseCtx, owner, handoffs[i:]); err != nil {
-			log.Printf("Handoff relay release error: %v", err)
+		if !blocked[handoff.TenantID] {
+			err := r.relayPushJob(ctx, handoff, owner)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, pipeline.ErrFull) {
+				release = append(release, handoffs[i:]...)
+				break
+			}
+			blocked[handoff.TenantID] = true
 		}
+		release = append(release, handoff)
+	}
+	if len(release) == 0 {
 		return
+	}
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handoffUpdateTimeout)
+	defer cancel()
+	if err := r.store.ReleasePushJobHandoffs(releaseCtx, owner, release); err != nil {
+		log.Printf("Handoff relay release error: %v", err)
 	}
 }
 
@@ -202,52 +219,46 @@ func (r *HandoffRelay) relayLiveActivityOnce(ctx context.Context) {
 	}
 }
 
-func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHandoff, owner string) bool {
+func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHandoff, owner string) error {
 	workCtx, cancel := context.WithTimeout(ctx, handoffAttemptTimeout)
 	defer cancel()
 	job, err := r.store.GetTenantPublishJobByID(workCtx, handoff.TenantID, handoff.DedupeKey)
 	if ctx.Err() != nil {
-		return false
+		return ctx.Err()
 	}
 	if errors.Is(err, storage.Errors.NotFound) {
 		r.markPublished(ctx, handoff.ID, owner)
-		return true
+		return nil
 	}
 	if err != nil {
 		r.recordFailure(ctx, handoff, owner, err)
-		return true
+		return nil
 	}
 
 	switch job.Status {
 	case model.NotificationJobStatusQueued, model.NotificationJobStatusInProgress, model.NotificationJobStatusDispatched:
 	default:
 		r.markPublished(ctx, handoff.ID, owner)
-		return true
-	}
-
-	jobItem := model.JobItem{
-		ID:       job.ID,
-		TenantID: job.TenantID,
-		TopicID:  job.TopicID,
-		UserID:   job.UserID,
-		Payload:  job.Payload,
-		JobType:  model.JobTypePush,
+		return nil
 	}
 
 	if err := workCtx.Err(); err != nil {
 		r.recordFailure(ctx, handoff, owner, err)
-		return true
+		return nil
 	}
-	err = r.jobPipeline.TrySubmitWithID(workCtx, job.ID, jobItem)
+	err = r.jobPipeline.TrySubmitWithID(workCtx, job.ID, pushJobItem(*job))
 	if err != nil {
-		if errors.Is(err, pipeline.ErrClosed) || errors.Is(err, pipeline.ErrFull) || workCtx.Err() != nil {
-			return false
+		if workCtx.Err() != nil {
+			return workCtx.Err()
+		}
+		if errors.Is(err, pipeline.ErrClosed) || errors.Is(err, pipeline.ErrFull) {
+			return err
 		}
 		r.recordFailure(ctx, handoff, owner, err)
-		return true
+		return nil
 	}
 	r.markPublished(ctx, handoff.ID, owner)
-	return true
+	return nil
 }
 
 func (r *HandoffRelay) markPublished(ctx context.Context, id uuid.UUID, owner string) {
