@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -83,10 +84,10 @@ func measured(value string) bool {
 	return plan && rows && buffers || link || ddl
 }
 
-func review(body, base, head string) {
+func review(body, base, head string, sqlChanged bool, markdown []string) {
 	body = regexp.MustCompile(`(?s)<!--.*?(-->|$)`).ReplaceAllString(body, "")
 	fields := map[string]string{}
-	inSection := false
+	section := ""
 	fence := ""
 	marker := regexp.MustCompile("^([`]{3,}|~{3,})")
 	for line := range strings.SplitSeq(body, "\n") {
@@ -99,20 +100,87 @@ func review(body, base, head string) {
 		} else if opening := marker.FindString(trimmed); opening != "" {
 			fence = opening
 		} else if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "# ") {
-			inSection = line == "## SQL performance"
-		} else if inSection && strings.HasPrefix(line, "- ") {
+			section = line
+		} else if strings.HasPrefix(line, "- ") {
 			name, value, _ := strings.Cut(line[2:], ":")
-			fields[name] = strings.TrimSpace(value)
+			fields[section+"/"+name] = strings.TrimSpace(value)
 		}
 	}
 	placeholder := regexp.MustCompile(`(?i)^<|\b(tbd|todo|n/?a)\b|(^|[:=]\s*)(to do|none|pending|unknown|placeholder)\b`)
-	if placeholder.MatchString(fields["Why"]) || !regexp.MustCompile(`[[:alpha:]]+ .*[[:alpha:]]+`).MatchString(fields["Why"]) {
-		log.Fatal("::error::Explain '- Why:' under '## SQL performance'.")
+	require := func(section, field string) string {
+		value := strings.TrimSpace(fields["## "+section+"/"+field])
+		if placeholder.MatchString(strings.Trim(value, " *_`")) || !regexp.MustCompile(`[[:alpha:]]+ .*[[:alpha:]]+`).MatchString(value) {
+			log.Fatalf("::error::Explain '- %s:' under '## %s'.", field, section)
+		}
+		return value
 	}
+	for _, field := range []string{"Independent review", "Callers", "Failure and concurrency"} {
+		require("Scope", field)
+	}
+	for _, path := range markdown {
+		if !strings.Contains(require("Scope", "Markdown"), path) {
+			log.Fatalf("::error::Justify adding %q under '- Markdown:' in '## Scope'.", path)
+		}
+	}
+	switch strings.ToLower(fields["## Verification/Bug fix"]) {
+	case "yes":
+		value := require("Verification", "Reproduction")
+		detail, found := strings.CutPrefix(value, base+" `")
+		command, failure, ok := strings.Cut(detail, "` failed with ")
+		if !found || !ok || strings.TrimSpace(command) == "" || placeholder.MatchString(strings.TrimSpace(command)) || placeholder.MatchString(failure) || len(strings.Fields(failure)) < 2 {
+			log.Fatalf("::error::Record '- Reproduction: %s `command` failed with <observed failure>' under '## Verification'.", base)
+		}
+	case "no":
+	default:
+		log.Fatal("::error::Declare '- Bug fix: yes' or '- Bug fix: no' under '## Verification'.")
+	}
+	if !sqlChanged {
+		return
+	}
+	require("SQL performance", "Why")
 	for field, sha := range map[string]string{"Before": base, "After": head} {
-		value := strings.Trim(fields[field], " *_`")
+		value := strings.Trim(fields["## SQL performance/"+field], " *_`")
 		if placeholder.MatchString(value) || !strings.Contains(value, sha) || !measured(value) {
 			log.Fatalf("::error::Complete '- %s:' under '## SQL performance'. Include %s, latency and a plan with rows and buffers, a plan link or DDL lock details.", field, sha)
+		}
+	}
+}
+
+var sourceURL = regexp.MustCompile(`^(?:#|--|/\*)\s*https?://[^\s/?#]+(?:[/?#]\S*)?(?:\s*\*/)?$`)
+var quoted = regexp.MustCompile(`"([^"\\]|\\.)*"|'[^']*'`)
+var hashComment = regexp.MustCompile(`(^|[ \t])#`)
+var sqlComment = regexp.MustCompile(`--|/\*`)
+
+func checkComments(revisions, path string) {
+	marker := hashComment
+	switch filepath.Ext(path) {
+	case ".sh", ".jq", ".yaml", ".yml", ".toml", ".mk":
+	case ".sql":
+		marker = sqlComment
+	default:
+		if path != "Makefile" && path != "Dockerfile" && path != ".env.example" && !strings.HasPrefix(path, ".githooks/") {
+			return
+		}
+	}
+	diff := git("diff", "--no-color", "--no-renames", "-U0", revisions, "--", path)
+	first := false
+	for line := range strings.SplitSeq(string(diff), "\n") {
+		if strings.HasPrefix(line, "@@ ") {
+			first = strings.Contains(line, " +1,") || strings.Contains(line, " +1 @@")
+			continue
+		}
+		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		added := strings.TrimSpace(line[1:])
+		directive := first && (added == "#!/bin/sh" || added == "#!/usr/bin/env sh" || added == "#!/usr/bin/env bash" || added == "#!/bin/bash" ||
+			path == "Dockerfile" && strings.HasPrefix(added, "# syntax=docker/dockerfile:"))
+		first = false
+		if directive || !marker.MatchString(quoted.ReplaceAllString(added, "x")) {
+			continue
+		}
+		if !sourceURL.MatchString(added) {
+			log.Fatalf("::error::Remove the new code comment or lint suppression in %q.", path)
 		}
 	}
 }
@@ -126,17 +194,32 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	diff := git("diff", "--raw", "--no-renames", "--no-abbrev", "-z", os.Args[1]+"..."+os.Args[2], "--",
-		"*.sql", "*.go", "*.sh", ":!scripts/test-sql-review.sh", ".github/workflows/*.yml", ".github/workflows/*.yaml")
+	base := strings.TrimSpace(string(git("rev-parse", "--verify", os.Args[1]+"^{commit}")))
+	head := strings.TrimSpace(string(git("rev-parse", "--verify", os.Args[2]+"^{commit}")))
+	revisions := base + "..." + head
+	diff := git("diff", "--raw", "--no-renames", "--no-abbrev", "-z", revisions)
 	changes := strings.Split(string(diff), "\x00")
+	var markdown []string
+	var sqlChanged bool
 	for i := 0; i+1 < len(changes); i += 2 {
 		parts, path := strings.Fields(changes[i]), changes[i+1]
-		if strings.HasSuffix(path, ".sql") || !slices.Equal(queries(parts[2], path), queries(parts[3], path)) {
-			fmt.Printf("SQL change in %q\n", path)
-			base := strings.TrimSpace(string(git("rev-parse", "--verify", os.Args[1]+"^{commit}")))
-			head := strings.TrimSpace(string(git("rev-parse", "--verify", os.Args[2]+"^{commit}")))
-			review(string(body), base, head)
-			return
+		checkComments(revisions, path)
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".md", ".markdown":
+			if parts[4] == "A" {
+				markdown = append(markdown, path)
+			}
+			continue
+		case ".sql":
+		case ".go", ".sh", ".yaml", ".yml":
+			if path == "scripts/test-sql-review.sh" || slices.Equal(queries(parts[2], path), queries(parts[3], path)) {
+				continue
+			}
+		default:
+			continue
 		}
+		fmt.Printf("SQL change in %q\n", path)
+		sqlChanged = true
 	}
+	review(string(body), base, head, sqlChanged, markdown)
 }

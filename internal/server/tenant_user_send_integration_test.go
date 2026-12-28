@@ -30,6 +30,20 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
+func testAPNsKey(t *testing.T) (*ecdsa.PrivateKey, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
+	return key, privateKey
+}
+
 func TestTenantUserSendIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -111,15 +125,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	newAPNsCredentials := func(kid string) (*ecdsa.PrivateKey, json.RawMessage) {
 		t.Helper()
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		keyBytes, err := x509.MarshalECPrivateKey(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
+		key, privateKey := testAPNsKey(t)
 		secrets = append(secrets, kid, strings.SplitN(privateKey, "\n", 3)[1])
 		credentials, err := json.Marshal(storage.APNsCredentials{KeyID: kid, TeamID: "Z1Y2X3W4V5", PrivateKey: privateKey})
 		if err != nil {

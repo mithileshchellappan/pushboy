@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
 
 type TenantPipeline[T any] struct {
+	ObserveWait        func(time.Duration)
 	mu                 sync.Mutex
 	tenant             func(T) uuid.UUID
 	policy             memoryPolicy[T]
@@ -137,6 +139,9 @@ func (q *TenantPipeline[T]) canStart(t *tenantTurn) bool {
 }
 
 func (q *TenantPipeline[T]) enqueue(key uuid.UUID, msg memoryMessage[T]) {
+	if q.ObserveWait != nil {
+		msg.queuedAt = time.Now()
+	}
 	t := q.tenants[key]
 	if t == nil {
 		t = &tenantTurn{key: key}
@@ -180,6 +185,9 @@ func (q *TenantPipeline[T]) take() memoryMessage[T] {
 		t.active++
 		q.active++
 		q.pending--
+		if q.ObserveWait != nil {
+			q.ObserveWait(time.Since(msg.queuedAt))
+		}
 		return msg
 	}
 	return memoryMessage[T]{}

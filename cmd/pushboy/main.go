@@ -19,6 +19,7 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/providerhttp"
 	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/server"
 	"github.com/mithileshchellappan/pushboy/internal/service"
@@ -105,6 +106,15 @@ func main() {
 	batchPipeline := newPushBatchPipeline(cfg.JobQueueSize, cfg.WorkerCount)
 	taskPipeline := newPushTaskPipeline(cfg.TaskQueueSize, cfg.SenderCount)
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
+
+	if os.Getenv("PUSHBOY_PERF") == "1" {
+		var planner, scanner, sender, provider timing
+		jobPipeline.ObserveWait = planner.observe
+		batchPipeline.ObserveWait = scanner.observe
+		taskPipeline.ObserveWait = sender.observe
+		providerhttp.ObserveResponse = provider.observe
+		defer func() { reportPerformance(store.PoolStats(), &planner, &scanner, &sender, &provider) }()
+	}
 
 	pushScheduler := scheduler.New(store, jobPipeline, 10)
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))

@@ -11,7 +11,7 @@ on:
       scenario:
         description: Workload
         type: choice
-        options: [mixed, solo, full]
+        options: [mixed, fixed, solo, full]
         default: mixed
       cpuset:
         description: Optional logical CPU for the app and PostgreSQL, such as 0
@@ -62,8 +62,19 @@ jobs:
         run: |
           {
             echo '### Push delivery latency (ms)'
-            echo '| Metric | Base | Candidate | Paired changes | Median change | Result |'
-            echo '| --- | ---: | ---: | ---: | ---: | --- |'
+            echo '| Arrival | Metric | Base | Candidate | Paired changes | Median change | Result |'
+            echo '| --- | --- | ---: | ---: | ---: | ---: | --- |'
             jq -Rr 'fromjson? | objects | select(.metric) |
-              "| \(.metric) | \(.base_ms) | \(.candidate_ms) | \(.paired_ms | join(", ")) | \(.median_change_ms) | \(.result) |"' "$RUNNER_TEMP/perf.log"
+              "| \(.arrival) | \(.metric) | \(.base_ms) | \(.candidate_ms) | \(.paired_ms | join(", ")) | \(.median_change_ms) | \(.result) |"' "$RUNNER_TEMP/perf.log"
+            echo
+            echo '### Trial diagnostics'
+            echo 'Offset is the actual late submission relative to wave due time. Throughput counts wave acceptances from due time through last acceptance. Queue and HTTP times are means. Pool wait is cumulative.'
+            echo '| Arrival | Pair | Build | Offset ms | Late ack ms | Accepted/s | Planner ms | Scanner ms | Sender ms | HTTP ms | Pool ms | Peak RSS KiB | Allocations | Allocated bytes |'
+            echo '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+            jq -Rr 'fromjson? | objects | select(.metrics) |
+              [.arrival,.round,.side,.offset_ms,.late_ack_ms,.accepted_per_second,.diagnostics.planner_wait_ms,
+               .diagnostics.scanner_wait_ms,.diagnostics.sender_wait_ms,.diagnostics.provider_http_ms,
+               .diagnostics.pool_wait_ms,.peak_rss_kib,.diagnostics.allocations,.diagnostics.allocated_bytes] |
+              map(if . == null then "unavailable" elif type == "number" then (. * 1000 | round) / 1000 else . end) |
+              "| " + join(" | ") + " |"' "$RUNNER_TEMP/perf.log"
           } >> "$GITHUB_STEP_SUMMARY"

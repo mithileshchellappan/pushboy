@@ -8,7 +8,7 @@ scenario=${SCENARIO:-mixed}
 cpus=${CPUS:-1}
 [[ $rounds =~ ^[1-9][0-9]*$ && $cpus =~ ^[1-9][0-9]*$ ]] || { echo "Use whole positive ROUNDS and CPUS" >&2; exit 1; }
 [[ -z ${CPUSET:-} || $CPUSET =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || { echo "Invalid CPUSET" >&2; exit 1; }
-case "$scenario" in pr|mixed|solo|full) ;; *) echo "Use pr, mixed, solo or full" >&2; exit 1;; esac
+case "$scenario" in pr|mixed|fixed|solo|full) ;; *) echo "Use pr, mixed, fixed, solo or full" >&2; exit 1;; esac
 command -v jq >/dev/null
 base=$(git rev-parse --verify --end-of-options "${1:?pass base and candidate revisions}^{commit}")
 head=$(git rev-parse --verify --end-of-options "${2:?pass a candidate revision}^{commit}")
@@ -43,6 +43,13 @@ build() {
   mkdir -p "$dir"
   git archive "$revision" | tar -xf - -C "$dir"
   (cd "$dir" && go build -trimpath -buildvcs=false -o pushboy ./cmd/pushboy)
+  if [[ -f "$dir/scripts/perf/capabilities.json" ]]; then
+    jq -cse 'if length == 1 and (.[0].receipts == "required" or .[0].receipts == "independent")
+               and .[0].diagnostics == true then .[0] else error("Invalid performance capabilities") end' \
+      "$dir/scripts/perf/capabilities.json" > "$private/$revision.json"
+  else
+    echo '{"receipts":"required","diagnostics":false}' > "$private/$revision.json"
+  fi
   chmod -R a+rX "$dir"
 }
 
@@ -83,7 +90,7 @@ app() {
 start() {
   docker exec -d -u postgres -w "/lab/$revision" \
     -e "DATABASE_URL=postgres://postgres@127.0.0.1/$db?sslmode=disable" \
-    -e GOMAXPROCS="$cpus" -e WORKER_COUNT=10 -e SENDER_COUNT=24 -e DATABASE_MAX_OPEN_CONNS=8 \
+    -e PUSHBOY_PERF=1 -e GOMAXPROCS="$cpus" -e WORKER_COUNT=10 -e SENDER_COUNT=24 -e DATABASE_MAX_OPEN_CONNS=8 \
     -e BATCH_SIZE=256 -e TASK_QUEUE_SIZE=256 -e OUTCOME_BATCH_SIZE=250 -e OUTCOME_FLUSH_SECONDS=1 \
     "$name" sh -ec 'echo $$ >/tmp/push.pid; exec ./pushboy >/tmp/push.log 2>&1'
   for i in {1..40}; do
@@ -135,20 +142,29 @@ done
 sql -d fixture -c 'VACUUM (ANALYZE)'
 
 measure() {
+  local receipts diagnostics rss
   revision=$1
+  receipts=$(jq -er .receipts "$private/$revision.json")
+  diagnostics=$(jq -r .diagnostics "$private/$revision.json")
   db=bench
-  echo "revision=$revision scenario=$scenario cpus=$cpus memory=${MEMORY:-1g} cpuset=${CPUSET:-unrestricted}"
+  echo "revision=$revision scenario=$arrival round=$round receipts=$receipts cpus=$cpus memory=${MEMORY:-1g} cpuset=${CPUSET:-unrestricted}"
   docker update ${CPUSET:+--cpuset-cpus="$CPUSET"} --cpus="$setup_cpus" --memory=3g --memory-swap=3g "$name" >/dev/null
   sql -d postgres -c 'DROP DATABASE IF EXISTS bench' -c 'CREATE DATABASE bench TEMPLATE fixture'
   app migrate
   sql -d bench -c 'CHECKPOINT' -c 'SELECT pg_stat_statements_reset()'
   docker update --cpus="$cpus" --memory="${MEMORY:-1g}" --memory-swap="${MEMORY:-1g}" "$name" >/dev/null
   start
-  drive "${scenario/pr/mixed}" | tee "$work/pass"
+  drive "$arrival" "$receipts" | tee "$work/pass"
+  rss=$(docker exec "$name" sh -ec 'grep "^VmHWM:" "/proc/$(cat /tmp/push.pid)/status"' | awk '{print $2}')
   stop
-  sed -n 's/^metrics //p' "$work/pass" | jq -cse '
-    if length == 1 and (.[0] | keys) == ["completed","drain","enrollment_p95","enrollment_p99","first","late_completed","late_first","late_last","publish_ack","wave"]
-    then .[0] else error("Expected one complete performance sample per run") end' >> "$private/$2.jsonl"
+  docker exec "$name" sed -n 's/^diagnostics //p' /tmp/push.log > "$private/diagnostics"
+  sed -n 's/^metrics //p' "$work/pass" | jq -cse --arg side "$2" --arg arrival "$arrival" --argjson round "$round" \
+    --argjson rss "$rss" --argjson expected "$diagnostics" --slurpfile stats "$private/diagnostics" '
+      if length != 1 or .[0].arrival != $arrival or ($stats | length) != (if $expected then 1 else 0 end)
+        or ($expected and ($stats[0] | type) != "object")
+      then error("Expected one complete performance sample per run")
+      else .[0] + {side:$side, round:$round, peak_rss_kib:$rss, diagnostics:$stats[0]} end' |
+    tee -a "$private/$2.jsonl"
   sql -d bench -c "SELECT 'eligibility', sum(calls), sum(plans), round(sum(total_plan_time)::numeric,1),
     round(sum(total_exec_time)::numeric,1) FROM pg_stat_statements
     WHERE (query LIKE '%WITH receipt AS MATERIALIZED%' OR query LIKE '%WITH locked_job AS MATERIALIZED%UPDATE delivery_receipts%')
@@ -156,14 +172,18 @@ measure() {
   sql -d bench -c "SELECT 'provider_version', coalesce(sum(calls),0) FROM pg_stat_statements
     WHERE query LIKE '%SELECT pc.credential_version%FROM provider_configs%' AND query NOT LIKE '%pg_stat_statements%'"
 }
-for ((round=1; round<=rounds; round++)); do
-  if ((round%2)); then
-    measure "$base" base
-    measure "$head" head
-  else
-    measure "$head" head
-    measure "$base" base
-  fi
+arrivals=("$scenario")
+if [[ $scenario == pr ]]; then arrivals=(mixed fixed); fi
+for arrival in "${arrivals[@]}"; do
+  for ((round=1; round<=rounds; round++)); do
+    if ((round%2)); then
+      measure "$base" base
+      measure "$head" head
+    else
+      measure "$head" head
+      measure "$base" base
+    fi
+  done
 done
 jq -cne --slurpfile base "$private/base.jsonl" --slurpfile head "$private/head.jsonl" \
   --arg base_sha "$base" --arg head_sha "$head" --argjson rounds "$rounds" --arg scenario "$scenario" -f scripts/perf/compare.jq

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const memoryMaxAttempts = 3
@@ -17,9 +18,10 @@ type DeadLetter[T any] struct {
 }
 
 type memoryMessage[T any] struct {
-	id      string
-	item    T
-	attempt int
+	queuedAt time.Time
+	id       string
+	item     T
+	attempt  int
 }
 
 type MemoryPipeline[T any] struct {
