@@ -80,7 +80,7 @@ jobs:
         run: xcodebuild build -scheme Pushboy -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
       - name: Run the tests on a simulator
         working-directory: sdk/ios
-        run: xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17' -parallel-testing-enabled NO
+        run: xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17' -destination-timeout 300 -parallel-testing-enabled NO
       - name: Install Muter
         working-directory: ${{ runner.temp }}
         run: |

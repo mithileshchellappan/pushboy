@@ -18,13 +18,11 @@ jq -er '
   [ .fileReports[] | .fileName as $file | .appliedOperators[] |
     { outcome: .testSuiteOutcome, change: "\($file):\(.mutationPoint.position.line) \(.mutationSnapshot.description)" }
   ] as $mutants |
-  [ $mutants[] | select(.outcome | IN("failed", "runtimeError", "timeout", "buildError") | not) | "\(.change) (\(.outcome))" ] as $missed |
+  [ $mutants[] | select(.outcome | IN("failed", "runtimeError", "timeout") | not) | "\(.change) (\(.outcome))" ] as $missed |
   [ $mutants[] | select(.outcome == "timeout") ] as $stopped |
-  [ $mutants[] | select(.outcome == "buildError") | "No result: \(.change)" ] as $unknown |
-  "\($mutants | length) mutants, \($stopped | length) stopped after 30 seconds", $unknown[],
+  "\($mutants | length) mutants, \($stopped | length) stopped after 30 seconds",
   if $mutants == [] then error("Muter found nothing to change")
   elif $missed != [] then $missed[], error("\($missed | length) mutants pass the tests")
   elif ($stopped | length) * 4 > ($mutants | length) then error("Too many were stopped to trust the result")
-  elif ($unknown | length) > 3 then error("Too many have no result")
-  else "Every mutant with a result fails the tests." end
+  else "Every mutant fails the tests." end
 ' "$work/report.json"
