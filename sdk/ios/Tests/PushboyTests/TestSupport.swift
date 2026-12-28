@@ -25,7 +25,7 @@ final class Sandbox: Sendable {
     func client(clock: ManualClock, proof: BackendProof? = nil, transport: @escaping Transport) throws -> PushboyClient {
         try PushboyClient(
             publicAppKey: "app", providerConfigId: route, storageDirectory: directory,
-            sleep: clock.sleep, proof: proof, transport: transport
+            sleep: clock.sleep, wakeUps: clock.observe, proof: proof, transport: transport
         )
     }
 
@@ -84,13 +84,7 @@ actor Gate {
 
     func pause() async {
         guard !isOpen else { return }
-        let limit = Task {
-            try await Task.sleep(nanoseconds: 10_000_000_000)
-            Issue.record("Nobody opened the gate within 10 seconds")
-            release()
-        }
-        defer { limit.cancel() }
-        await withCheckedContinuation {
+        await wait {
             paused.append($0)
             waiting?.resume()
             waiting = nil
@@ -99,7 +93,17 @@ actor Gate {
 
     func waitUntilPaused() async {
         guard !isOpen, paused.isEmpty else { return }
-        await withCheckedContinuation { waiting = $0 }
+        await wait { waiting = $0 }
+    }
+
+    private func wait(_ start: (CheckedContinuation<Void, Never>) -> Void) async {
+        let limit = Task {
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            Issue.record("Nobody came to the gate or opened it within 10 seconds")
+            release()
+        }
+        defer { limit.cancel() }
+        await withCheckedContinuation(start)
     }
 
     func release() {
@@ -113,6 +117,7 @@ actor Gate {
 final class ManualClock: @unchecked Sendable {
     private let lock = NSLock()
     private var sleepers: [UUID: (seconds: Double, wake: CheckedContinuation<Void, Error>)] = [:]
+    private var wake: (@Sendable () -> Void)?
 
     var alarms: [Double] { lock.withLock { sleepers.values.map(\.seconds) } }
 
@@ -134,20 +139,30 @@ final class ManualClock: @unchecked Sendable {
         }
     }
 
-    func tick(_ seconds: Int) async throws {
-        for _ in 1...seconds { try await skip(1) }
-        try await eventually("Somebody waits for more than \(seconds) seconds") { alarms.isEmpty }
+    @Sendable func observe(_ wake: @escaping @Sendable () -> Void) -> any Sendable {
+        lock.withLock { self.wake = wake }
+        return self
+    }
+
+    func wakeUp() {
+        lock.withLock { wake }?()
+    }
+
+    @discardableResult
+    func wakeSleepers(where isDue: (_ seconds: Double) -> Bool) -> Bool {
+        let due = lock.withLock {
+            sleepers.filter { isDue($0.value.seconds) }.keys.compactMap { sleepers.removeValue(forKey: $0)?.wake }
+        }
+        for sleeper in due { sleeper.resume() }
+        return !due.isEmpty
     }
 
     func skip(_ seconds: Double) async throws {
-        var due: [CheckedContinuation<Void, Error>] = []
-        try await eventually("Nobody sleeps for \(seconds) seconds") {
-            due = lock.withLock {
-                sleepers.filter { $0.value.seconds == seconds }.keys.compactMap { sleepers.removeValue(forKey: $0)?.wake }
-            }
-            return !due.isEmpty
-        }
-        for wake in due { wake.resume() }
+        try await eventually("Nobody sleeps for \(seconds) seconds") { wakeSleepers { $0 == seconds } }
+    }
+
+    func tick(_ seconds: Int) async throws {
+        for _ in 1...seconds { try await skip(1) }
     }
 }
 
@@ -160,4 +175,19 @@ func eventually(
         try await Task.sleep(nanoseconds: 1_000_000)
     }
     try #require(await condition(), expectation, sourceLocation: location)
+}
+
+final class Log<Entry: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    var all: [Entry] { lock.withLock { entries } }
+
+    @Sendable func add(_ entry: Entry) {
+        lock.withLock { entries.append(entry) }
+    }
+}
+
+struct Weak<Object: AnyObject> {
+    weak var object: Object?
 }

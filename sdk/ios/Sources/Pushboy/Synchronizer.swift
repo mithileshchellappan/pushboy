@@ -1,34 +1,81 @@
 typealias Sleep = @Sendable (_ seconds: Double) async throws -> Void
+typealias WakeUps = @Sendable (_ wake: @escaping @Sendable () -> Void) -> any Sendable
 
 actor Synchronizer {
     private let publicAppKey: String
     private let store: InstallationStore
     private let sleep: Sleep
+    private let wakeUps: WakeUps
     private let proof: BackendProof?
     private let transport: Transport
     private var running: Task<Void, Error>?
     private var sending: (request: Request, response: Task<Response, Error>)?
+    private var onError: (@Sendable (any Error) -> Void)?
+    private var observer: (any Sendable)?
+    private var retry: Task<Void, Error>?
+    private var pause = 0.0
+    private var calls = 0
 
     init(
-        publicAppKey: String, store: InstallationStore, sleep: @escaping Sleep,
+        publicAppKey: String, store: InstallationStore, sleep: @escaping Sleep, wakeUps: @escaping WakeUps,
         proof: BackendProof?, transport: @escaping Transport
     ) {
         self.publicAppKey = publicAppKey
         self.store = store
         self.sleep = sleep
+        self.wakeUps = wakeUps
         self.proof = proof
         self.transport = transport
+    }
+
+    deinit {
+        retry?.cancel()
+    }
+
+    func syncAutomatically(onError: @escaping @Sendable (any Error) -> Void) {
+        self.onError = onError
+        observer = wakeUps { [weak self] in Task { await self?.wake() } }
+        wake()
+    }
+
+    func wake() {
+        guard onError != nil else { return }
+        pause = 0
+        Task { try? await sync() }
     }
 
     func sync() async throws {
         if let sending, isOvertaken(sending.request) { sending.response.cancel() }
         if let running { return try await running.value }
+        retry?.cancel()
+        let count = store.read(\.pending.count)
         let task = Task {
             defer { running = nil }
-            try await drain()
+            do { try await drain() } catch {
+                if let onError {
+                    retryLater(hasProgressed: store.read(\.pending.count) < count)
+                    onError(error)
+                }
+                throw error
+            }
         }
         running = task
         try await task.value
+    }
+
+    private func retryLater(hasProgressed: Bool = false) {
+        guard !store.read(\.pending.isEmpty) else { return }
+        pause = hasProgressed ? 0 : min(max(pause * 2, 1), 300)
+        retry = Task { [weak self, sleep, pause] in
+            try await sleep(pause)
+            try await self?.retryNow()
+        }
+    }
+
+    private func retryNow() async throws {
+        try Task.checkCancellation()
+        guard calls == 0 else { return retryLater() }
+        try await sync()
     }
 
     private func drain(while isWanted: (InstallationOperation) -> Bool = { _ in true }) async throws {
@@ -77,8 +124,12 @@ actor Synchronizer {
     ) async throws -> Answer {
         try Task.checkCancellation()
         let (answers, stream) = AsyncThrowingStream<Answer, Error>.makeStream()
-        let call = Task {
-            do { stream.yield(try await callback()) } catch { stream.finish(throwing: error) }
+        calls += 1
+        let call = Task { [weak self] in
+            let answer: Result<Answer, Error>
+            do { answer = .success(try await callback()) } catch { answer = .failure(error) }
+            await self?.callEnded()
+            stream.yield(with: answer)
         }
         let timer = Task { [sleep] in
             for _ in 1...30 { try await sleep(1) }
@@ -90,5 +141,9 @@ actor Synchronizer {
         }
         for try await answer in answers { return answer }
         throw CancellationError()
+    }
+
+    private func callEnded() {
+        calls -= 1
     }
 }

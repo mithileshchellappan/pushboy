@@ -144,15 +144,19 @@ let pushboy = try PushboyClient(
     proof: { request in try await backend.proof(for: request) },
     transport: { request, proof in try await mock.respond(to: request, proof: proof) }
 )
+pushboy.syncAutomatically { error in handle(error) }
 try pushboy.identify(namespace: "store", externalId: customerId)
-try await pushboy.sync()
 ```
 
 `providerConfigId` is the ID of your app's APNs [provider route](docs/setup.md#tenant-provider-credentials) in Pushboy. Never put a Pushboy server key in an app. `proof` asks your own backend to approve the exact account or private topic change in `request`. Return `nil` if the backend refuses. Throw if it cannot be reached.
 
-Create one client per app key at launch and keep it. Each change is saved on the device before its method returns. `sync()` sends the saved changes, so call it at launch, after a change and when the network returns. It stops at the first error and keeps the remaining changes for the next call, unless the table below says they are dropped. An interrupted request is retried with the same operation ID, even after a restart. Overlapping calls share one run and its result. Cancelling a caller does not stop the run.
+Create one client per app key at launch and keep it. Each change is saved on the device before its method returns, but nothing is sent before the app calls `syncAutomatically` or `sync()`.
 
-`proof` and `transport` each have 30 seconds to answer. Time in which iOS suspends the app does not count. If a new login or logout replaces their request, the next `sync()` stops waiting for them at once. In both cases the SDK cancels the callback's task and ignores a late answer. Stop the request when that happens, as the async methods of `URLSession` do. Otherwise it can still be running when the next call starts, and an old topic or permission change can arrive after a newer one. Do not block the thread inside a callback, for example with a semaphore. Do not call `sync()` there either, because it would wait for itself until the time is up.
+`syncAutomatically` sends the saved changes at once, after every further change, when the app returns to the foreground and when the network returns. Call it once at launch, or after the user has agreed if your app asks for consent. After an error it tries again as long as changes are waiting. The first pause is 1 second, and each one is twice as long as the last, up to 5 minutes. Any of the events above ends a pause early, and there is no pause after a run that sent or dropped at least one change. A retry does not start while a callback that took too long is still running. The closure receives every error on a background thread, including those that `sync()` throws.
+
+`sync()` sends the saved changes now and throws the error it ends with. Use it alone if your app decides itself when to send, for example in its tests. It stops at the first error and keeps the remaining changes for the next call, unless the table below says they are dropped. An interrupted request is retried with the same operation ID, even after a restart. Overlapping calls share one run and its result. Cancelling a caller does not stop the run.
+
+`proof` and `transport` each have 30 seconds to answer. Time in which iOS suspends the app does not count. If a new login or logout replaces their request, the next attempt stops waiting for them at once. In both cases the SDK cancels the callback's task and ignores a late answer. Stop the request when that happens, as the async methods of `URLSession` do. Otherwise it can still be running when the next call starts, and an old topic or permission change can arrive after a newer one. Do not block the thread inside a callback, for example with a semaphore. Do not call `sync()` there either, because it would wait for itself until the time is up.
 
 - **Token:** call `registerForRemoteNotifications()` on every launch and pass the result to `didRegisterForRemoteNotifications(deviceToken:)`. The token does not depend on notification permission. Report permission with `updateNotificationPermission(_:)` on every launch and when it changes. `invalidateRegistration()` turns push off until a token is passed again, so an app that keeps push off must not pass the token at the next launch.
 - **Account:** an installation starts anonymous unless your backend already gave it an account. The latest `identify` or `logout` wins, even while an earlier login is being sent. A refused login signs the installation out and drops the topic changes queued behind it, unless it repeats the current account. `sync()` finishes the sign-out before it reports the refusal, or in the next call if the connection fails. Leaving an account discards its unsent topic changes. A change of account goes ahead of token and permission changes, even while one of them is being sent.
@@ -161,7 +165,9 @@ Create one client per app key at launch and keep it. Each change is saved on the
 - **Revoke:** `revoke()` retires the installation. After it syncs, `startNewInstallation()` enrolls again.
 - **Launch:** the initializer throws `.installationInUse` while another client uses the same app key. It throws a file error while the phone has not been unlocked since a restart, so try again after the unlock. Do not share the storage directory with an app extension.
 
-| Error from `sync()` | Cause | Next step |
+With `syncAutomatically`, the next `sync()` that this table mentions happens by itself.
+
+| Error | Cause | Next step |
 | --- | --- | --- |
 | `.rejected(operation)` | Pushboy or your backend refused this change. A refused enrollment, refresh, logout or revocation stays queued. Any other refused change is dropped. | Correct the input or ask the user to sign in again. Call `sync()` again to send the changes behind it. |
 | `.ownershipConflict` | The account was changed outside this app. Its unsent topic changes were dropped. | Call `identify` or `logout`, then set the topics again. |
