@@ -147,8 +147,8 @@ func scanPushBatch(ctx context.Context, store tenantPushFanoutStore, batch model
 		cancel(nil)
 		<-stopped
 	}()
-	limit := min(batchSize, 256)
-	if batch.EstimatedMembers > 64 {
+	limit := min(batchSize, 128)
+	if batch.EstimatedMembers > 1024 {
 		limit = min(limit, 64)
 	}
 	for ; ; limit = 2048 {
