@@ -21,15 +21,26 @@ final class AppWakeUps: Sendable {
         self.network = network
         self.notifications = notifications
         observer = notifications.addObserver(forName: returnedToApp, object: nil, queue: nil) { _ in wake() }
+        nonisolated(unsafe) var connection = Connection()
         network.pathUpdateHandler = { path in
-            if path.status == .satisfied { wake() }
+            let interface = path.status == .satisfied ? path.availableInterfaces.first?.name : nil
+            if connection.isNew(on: interface) { wake() }
         }
-        network.start(queue: .global())
+        network.start(queue: DispatchQueue(label: "pushboy.network"))
     }
 
     deinit {
         notifications.removeObserver(observer)
         network.cancel()
+    }
+}
+
+struct Connection {
+    private var interface: String?
+
+    mutating func isNew(on interface: String?) -> Bool {
+        defer { self.interface = interface }
+        return interface != nil && interface != self.interface
     }
 }
 #else

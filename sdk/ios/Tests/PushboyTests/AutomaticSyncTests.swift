@@ -145,8 +145,10 @@ import Network
     let topics = ["a", "b", "news"]
     for topic in topics { try client.setSubscription(.publicTopic(topic), subscribed: true) }
     client.syncAutomatically(onError: failures.add)
-    for _ in 1...2 { try await clock.skip(0) }
-    try await eventually { client.pendingCount == 0 }
+    try await eventually {
+        clock.wakeSleepers { $0 == 0 }
+        return client.pendingCount == 0
+    }
     let refused = topics.dropLast().map { PushboyError.rejected(.membership(.publicTopic($0), subscribed: true)) }
     #expect(failures.all as? [PushboyError] == refused)
 }
@@ -265,10 +267,18 @@ private actor UnreliableServer {
     let held = Weak(object: wakes)
     var wakeUps: AppWakeUps? = AppWakeUps(network: loopback, notifications: notifications) { [wakes] in wakes?.add(()) }
     try await eventually { held.object?.all.count == 1 }
+    loopback.pathUpdateHandler?(loopback.currentPath)
+    #expect(held.object?.all.count == 1)
     notifications.post(name: returnedToApp, object: nil)
     #expect(held.object?.all.count == 2)
     withExtendedLifetime(wakeUps) { wakes = nil }
     wakeUps = nil
     try await eventually { held.object == nil }
+}
+
+@Test func onlyANewConnectionWakesTheClient() {
+    var connection = Connection()
+    let wakes = ["en0", "en0", nil, nil, "en0", "pdp_ip0", "pdp_ip0"].map { connection.isNew(on: $0) }
+    #expect(wakes == [true, false, false, false, true, true, false])
 }
 #endif
