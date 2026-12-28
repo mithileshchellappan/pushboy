@@ -25,6 +25,10 @@ type PushResult struct {
 }
 
 func (s *PostgresStore) CheckpointTenantPush(ctx context.Context, b model.PushBatch, id uuid.UUID, results []PushResult) error {
+	if err := s.pushSlots.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.pushSlots.release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
