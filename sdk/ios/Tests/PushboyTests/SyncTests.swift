@@ -354,7 +354,7 @@ private func callbackThatNeverAnswersIsGivenUpAfter30Seconds(_ stuck: StuckCallb
     let history = Recorder()
     let client = try sandbox.client(proof: { _ in
         await gate.pause()
-        try? await Task.sleep(nanoseconds: 20_000_000_000)
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
         #expect(Task.isCancelled)
         await stopped.release()
         return "late-proof"
@@ -461,7 +461,7 @@ func onlyAnotherAccountInterruptsARegistration(customer: String) async throws {
         case .identify: return request.installed(UUID(), version: 3)
         case .register where request.owner?.uid == account:
             await gate.pause()
-            try await Task.sleep(nanoseconds: customer == "alice" ? 20_000_000 : 20_000_000_000)
+            try await Task.sleep(nanoseconds: customer == "alice" ? 20_000_000 : 5_000_000_000)
             return request.registered()
         default: return request.registered()
         }

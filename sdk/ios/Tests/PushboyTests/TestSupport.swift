@@ -98,8 +98,8 @@ actor Gate {
 
     private func wait(_ start: (CheckedContinuation<Void, Never>) -> Void) async {
         let limit = Task {
-            try await Task.sleep(nanoseconds: 10_000_000_000)
-            Issue.record("Nobody came to the gate or opened it within 10 seconds")
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            Issue.record("Nobody came to the gate or opened it within 5 seconds")
             release()
         }
         defer { limit.cancel() }
