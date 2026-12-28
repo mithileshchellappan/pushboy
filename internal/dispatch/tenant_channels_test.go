@@ -16,33 +16,39 @@ import (
 )
 
 func TestTenantPushRouteRetriesDatabaseReads(t *testing.T) {
-	for _, unavailable := range []bool{false, true} {
-		name := "recovers"
-		if unavailable {
-			name = "route changed during retry"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		version      int64
+		versionCalls int
+		unavailable  bool
+	}{
+		{"claimed route", 1, 0, false},
+		{"claimed route changed during retry", 1, 0, true},
+		{"version lookup", 0, 3, false},
+		{"version lookup changed during retry", 0, 3, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			providers := &fakeTenantDispatchProviderStore{unavailable: unavailable}
-			router := NewTenantChannelRouter(nil, &config.Config{APNSClientPool: 1})
+			providers := &fakeTenantDispatchProviderStore{unavailable: test.unavailable}
+			router := NewTenantChannelRouter(nil, &config.Config{APNSClientPool: 1, LAAPNSClientPool: 1})
 			router.providers = providers
 			ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
-			client, err := router.resolveDelivery(ctx, ref, model.APNS, false, 0)
-			if unavailable {
+			client, err := router.resolveDelivery(ctx, ref, model.APNS, test.version == 0, test.version)
+			if test.unavailable {
 				if !errors.Is(err, model.ErrProviderRouteUnavailable) || client.dispatcher != nil {
 					t.Fatalf("resolved unavailable route: %v", err)
 				}
 			} else if err != nil || client.dispatcher == nil || client.version != 1 {
 				t.Fatalf("did not resolve route after retry: %v", err)
 			}
-			if !unavailable {
+			if !test.unavailable && test.version > 0 {
 				cached, err := router.resolveDelivery(ctx, ref, model.APNS, false, 1)
 				if err != nil || cached.dispatcher != client.dispatcher {
 					t.Fatalf("planned route cache hit: %v", err)
 				}
 			}
-			if providers.versionCalls != 3 || providers.credentialCalls != 2 {
+			if providers.versionCalls != test.versionCalls || providers.credentialCalls != 2 {
 				t.Fatalf("database reads: %d version, %d credentials", providers.versionCalls, providers.credentialCalls)
 			}
 		})
