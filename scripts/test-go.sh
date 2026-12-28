@@ -45,6 +45,7 @@ run_go_tests() {
         ["storage", "TestPostgresGetScheduledJobsLimitsBatchSize"],
         ["storage", "TestPostgresTenantPushAdmissionWaitsForConcurrentChanges/sibling_failed"],
         ["fcm", "TestFCMExpiryWaitingForCapacity"],
+        ["fcm", "TestFCMExpiryWaitingForRefresh"],
         ["workers", "TestShutdownDrainsKnownPushResultAfterLostReply"],
         ["workers", "TestDurablePushRetryBudget"],
         ["workers", "TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite/driver_disconnect"],

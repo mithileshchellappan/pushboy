@@ -179,16 +179,20 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 
 func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessage, admit model.ProviderAdmission, payload *model.NotificationPayload) error {
 	waiting := ctx
-	if payload != nil && payload.ExpiresAt != nil {
+	var expiresAt *time.Time
+	if payload != nil {
+		expiresAt = payload.ExpiresAt
+	}
+	if expiresAt != nil {
 		var cancel context.CancelFunc
-		waiting, cancel = context.WithDeadlineCause(ctx, *payload.ExpiresAt, model.ErrProviderAdmission)
+		waiting, cancel = context.WithDeadlineCause(ctx, *expiresAt, model.ErrProviderAdmission)
 		defer cancel()
 	}
 	var bearer *oauth2.Token
 	for {
 		if c.loadToken != nil {
 			var err error
-			bearer, err = c.accessToken(waiting)
+			bearer, err = c.accessToken(waiting, expiresAt)
 			if err != nil {
 				if waiting.Err() != nil {
 					return context.Cause(waiting)
@@ -213,13 +217,13 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 		}
 		token := message.Token
 		message.Token = ""
-		if payload.ExpiresAt != nil {
+		if expiresAt != nil {
 			if err := admit.Check(ctx); err != nil {
 				return err
 			}
 			admit = nil
 			now := time.Now()
-			expires := *payload.ExpiresAt
+			expires := *expiresAt
 			if !expires.After(now) {
 				return model.ErrProviderAdmission
 			}
@@ -287,7 +291,7 @@ func (t oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req.WithContext(t.ctx))
 }
 
-func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
+func (c *Client) accessToken(ctx context.Context, expiresAt *time.Time) (*oauth2.Token, error) {
 	if cached := c.oauthToken.Load(); cached.Valid() {
 		return cached, nil
 	}
@@ -302,6 +306,9 @@ func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
 	}
 	if cached := c.oauthToken.Load(); cached.Valid() {
 		return cached, nil
+	}
+	if expiresAt != nil && !time.Now().Before(*expiresAt) {
+		return nil, model.ErrProviderAdmission
 	}
 	ctx, cancel := context.WithTimeout(ctx, oauthTimeout)
 	defer cancel()

@@ -813,3 +813,31 @@ func TestFCMExpiryWaitingForCapacity(t *testing.T) {
 		t.Fatalf("expiry before admission = %v", err)
 	}
 }
+
+func TestFCMExpiryWaitingForRefresh(t *testing.T) {
+	client := newClient("project", 1, 1)
+	client.oauthGate = make(chan struct{}, 1)
+	var exchanges atomic.Int32
+	client.loadToken = func(ctx context.Context) (*oauth2.Token, error) {
+		exchanges.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	results := make(chan error, 50)
+	expires := time.Now().Add(100 * time.Millisecond)
+	for range cap(results) {
+		go func() {
+			results <- client.SendWithAdmission(ctx, "device", &model.NotificationPayload{ExpiresAt: &expires}, nil)
+		}()
+	}
+	for range cap(results) {
+		if err := <-results; !errors.Is(err, model.ErrProviderAdmission) {
+			t.Fatalf("expiry during refresh = %v", err)
+		}
+	}
+	if got := exchanges.Load(); got != 1 {
+		t.Fatalf("expected one exchange before expiry, got %d", got)
+	}
+}
