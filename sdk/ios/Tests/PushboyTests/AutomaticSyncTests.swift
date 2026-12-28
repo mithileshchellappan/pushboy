@@ -92,9 +92,12 @@ private func changesInResponseToAnErrorWaitForThePause(_ reaction: Reaction) asy
     let gate = Gate()
     let history = Recorder()
     let failures = Log<any Error>()
+    let stuck = InstallationOperation.permission(.denied)
+    let topic = InstallationOperation.membership(.publicTopic("news"), subscribed: true)
     let client = try sandbox.client(clock: clock) { request, _ in
         await history.record(request)
-        switch await history.requests.count {
+        guard request.operation == stuck else { return request.operation == topic ? .accepted : request.installed() }
+        switch await history.operations.filter({ $0 == stuck }).count {
         case 1: await gate.pause()
         case 2: throw Failure.offline
         default: break
@@ -104,21 +107,52 @@ private func changesInResponseToAnErrorWaitForThePause(_ reaction: Reaction) asy
     func skipARetry(afterFailure count: Int) async throws {
         try await eventually { failures.all.count == count }
         try await clock.skip(1)
-        try await eventually { clock.alarms == [2] }
-        #expect(await history.requests.count == count)
+        try await eventually { failures.all.count == count + 1 && clock.alarms == [2] }
     }
+    try client.updateNotificationPermission(.denied)
     client.syncAutomatically(onError: failures.add)
+    await gate.waitUntilPaused()
     try await clock.tick(30)
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
     try await skipARetry(afterFailure: 1)
+    #expect(await history.operations == [.enroll, stuck, topic])
     clock.wakeUp()
-    try await skipARetry(afterFailure: 2)
-    #expect(failures.all.first as? PushboyError == .timedOut)
+    try await skipARetry(afterFailure: 3)
+    #expect(await history.operations == [.enroll, stuck, topic, stuck])
+    #expect(failures.all.map { $0 as? PushboyError } == [.timedOut, .timedOut, nil, .timedOut])
     await gate.release()
     try await eventually {
         clock.wakeSleepers { _ in true }
         return client.pendingCount == 0
     }
-    #expect(await history.requests.count == 3)
+    #expect(await history.operations == [.enroll, stuck, topic, stuck, stuck])
+}
+
+@Test func requestInterruptedByALogoutDuringARetryIsRepeatedAtOnce() async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let gate = Gate()
+    let history = Recorder()
+    let failures = Log<any Error>()
+    let client = try sandbox.client(clock: clock) { request, _ in
+        await history.record(request)
+        switch await history.requests.count {
+        case 1: throw Failure.offline
+        case 3: await gate.pause()
+        default: break
+        }
+        return request.installed(version: await history.operations.contains(.logout) ? 2 : 1)
+    }
+    try client.updateNotificationPermission(.denied)
+    client.syncAutomatically(onError: failures.add)
+    try await eventually { failures.all.count == 1 && clock.alarms == [1] }
+    try await clock.skip(1)
+    await gate.waitUntilPaused()
+    try client.logout()
+    try await eventually { client.pendingCount == 0 }
+    #expect(await history.operations == [.enroll, .enroll, .permission(.denied), .logout, .permission(.denied)])
+    #expect(failures.all.count == 1)
+    await gate.release()
 }
 
 @Test(arguments: [true, false])
@@ -159,22 +193,24 @@ func logoutDoesNotWaitForAStuckLogin(isTimeUp: Bool) async throws {
     let failures = Log<any Error>()
     let client = try sandbox.client(clock: clock) { request, _ in
         await history.record(request)
-        guard await history.requests.count > 1 else { throw Failure.offline }
-        await gate.pause()
-        return request.installed()
+        if await history.requests.count == 3 { await gate.pause() }
+        throw Failure.offline
     }
     client.syncAutomatically(onError: failures.add)
     try await eventually { failures.all.count == 1 && clock.alarms == [1] }
+    try await clock.skip(1)
+    try await eventually { failures.all.count == 2 && clock.alarms == [2] }
     clock.ignoresCancellation = true
     clock.wakeUp()
     await gate.waitUntilPaused()
     clock.ignoresCancellation = false
-    try await clock.skip(1)
-    try await Task.sleep(nanoseconds: 20_000_000)
     await gate.release()
-    try await eventually { client.pendingCount == 0 && clock.alarms.isEmpty }
-    #expect(await history.requests.count == 2)
-    #expect(failures.all.count == 1)
+    try await eventually { failures.all.count == 3 && clock.alarms.sorted() == [1, 2] }
+    try await clock.skip(2)
+    try await Task.sleep(nanoseconds: 20_000_000)
+    #expect(clock.alarms == [1])
+    #expect(await history.requests.count == 3)
+    #expect(client.pendingCount == 1)
 }
 
 @Test func automaticSyncTakesOverARunningSync() async throws {
@@ -268,6 +304,60 @@ func logoutDoesNotWaitForAStuckLogin(isTimeUp: Bool) async throws {
     #expect(failures.all as? [PushboyError] == refused)
 }
 
+@Test func refusedLoginIsReportedTogetherWithTheErrorThatEndsTheRun() async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let gate = Gate()
+    let history = Recorder()
+    let failures = Log<any Error>()
+    let client = try sandbox.client(clock: clock, proof: { _ in nil }) { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .enroll: await gate.pause()
+        case .permission: throw Failure.offline
+        default: break
+        }
+        return request.installed(version: request.operation == .logout ? 2 : 1)
+    }
+    try client.identify(namespace: "shop", externalId: "customer")
+    try client.updateNotificationPermission(.denied)
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    client.syncAutomatically(onError: failures.add)
+    try await eventually { clock.isObserved }
+    await gate.release()
+    let refusal = PushboyError.rejected(.identify(namespace: "shop", externalId: "customer"))
+    await #expect(throws: refusal) { try await sync.value }
+    #expect(failures.all.map { $0 as? PushboyError } == [refusal, nil])
+    #expect(await history.operations == [.enroll, .refresh, .logout, .permission(.denied)])
+}
+
+@Test func conflictsWaitForThePauseAndDoNotStopTheOtherChanges() async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let history = Recorder()
+    let failures = Log<any Error>()
+    let client = try sandbox.client(clock: clock) { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .membership, .logout: return .ownershipConflict
+        default: return request.installed()
+        }
+    }
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    try client.updateNotificationPermission(.denied)
+    client.syncAutomatically(onError: failures.add)
+    try await eventually { failures.all.count == 1 && client.pendingCount == 0 }
+    #expect(await history.requests.count == 4)
+    try client.logout()
+    for (count, pause) in [1, 2, 4].enumerated() {
+        try await clock.skip(Double(pause))
+        try await eventually { failures.all.count == count + 2 && clock.alarms == [Double(pause * 2)] }
+        #expect(await history.requests.count == 7 + count * 4)
+    }
+    #expect(failures.all.allSatisfy { $0 as? PushboyError == .ownershipConflict })
+}
+
 @Test func aReleasedClientCancelsItsNextAttempt() async throws {
     let sandbox = Sandbox()
     let clock = ManualClock()
@@ -277,6 +367,25 @@ func logoutDoesNotWaitForAStuckLogin(isTimeUp: Bool) async throws {
     try await eventually { failures.all.count == 1 && clock.alarms == [1] }
     client = nil
     try await eventually { clock.alarms.isEmpty }
+}
+
+@Test func aClientReleasedByItsClosureReportsNothingMore() async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let failures = Log<any Error>()
+    nonisolated(unsafe) var client: PushboyClient?
+    client = try sandbox.client(clock: clock) { request, _ in
+        request.operation == .enroll ? request.installed() : .rejected
+    }
+    for topic in ["a", "b"] { try client?.setSubscription(.publicTopic(topic), subscribed: true) }
+    client?.syncAutomatically { error in
+        failures.add(error)
+        client = nil
+    }
+    try await eventually { !failures.all.isEmpty }
+    try await Task.sleep(nanoseconds: 20_000_000)
+    #expect(failures.all.count == 1)
+    #expect(clock.alarms.isEmpty)
 }
 
 @Test func aReleasedClientCancelsItsRequestAndLeavesItsStateToTheNextOne() async throws {
@@ -379,7 +488,7 @@ private actor UnreliableServer {
 
 @Test func theNetworkAndReturningToTheAppWakeTheClientUntilItIsReleased() async throws {
     let notifications = NotificationCenter()
-    let loopback = NWPathMonitor(requiredInterfaceType: .loopback)
+    var loopback: NWPathMonitor! = NWPathMonitor(requiredInterfaceType: .loopback)
     var wakes: Log<Void>? = Log()
     let held = Weak(object: wakes)
     var wakeUps: AppWakeUps? = AppWakeUps(network: loopback, notifications: notifications) { [wakes] in wakes?.add(()) }
@@ -390,7 +499,7 @@ private actor UnreliableServer {
     notifications.post(name: returnedToApp, object: nil)
     #expect(held.object?.all.count == 2)
     withExtendedLifetime(wakeUps) { wakes = nil }
-    wakeUps = nil
+    (wakeUps, loopback) = (nil, nil)
     try await eventually { held.object == nil }
 }
 

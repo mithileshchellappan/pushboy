@@ -12,7 +12,7 @@ actor Synchronizer {
     private let transport: Transport
     private var running: Task<Void, Error>?
     private var sending: (request: Request, response: Task<Response, Error>)?
-    private var calls: [UUID: Request] = [:]
+    private var calls: [UUID: UUID] = [:]
     private var errors: [any Error] = []
     private var onError: (@Sendable (any Error) -> Void)?
     private var observer: (any Sendable)?
@@ -60,14 +60,14 @@ actor Synchronizer {
     }
 
     @discardableResult
-    private func run() -> Task<Void, Error> {
+    private func run(afterPause: Bool = false) -> Task<Void, Error> {
         if let sending, isOvertaken(sending.request) { sending.response.cancel() }
         if let running { return running }
         pause?.cancel()
         pause = nil
         let task = Task {
             defer { (running, errors) = (nil, []) }
-            do { try await drain() } catch { errors.append(error) }
+            do { try await drain(afterPause: afterPause) } catch { errors.append(error) }
             guard let first = errors.first else {
                 pauseLength = 0
                 return
@@ -93,20 +93,15 @@ actor Synchronizer {
     private func endPause() throws {
         try Task.checkCancellation()
         pause = nil
-        guard !store.read(\.pending.isEmpty) else { return }
-        guard !isNextRequestStuck else { return startPause() }
-        run()
+        if !store.read(\.pending.isEmpty) { run(afterPause: true) }
     }
 
-    private var isNextRequestStuck: Bool {
-        var state = store.read(\.self)
-        let next = state.nextRequest(publicAppKey: publicAppKey)
-        return calls.values.contains { $0.operationId == next?.operationId }
-    }
-
-    private func drain(while isWanted: (InstallationOperation) -> Bool = { _ in true }) async throws {
+    private func drain(
+        afterPause: Bool = false, while isWanted: (InstallationOperation) -> Bool = { _ in true }
+    ) async throws {
         var hasRetried = false
         while let request = try store.update({ $0.nextRequest(publicAppKey: publicAppKey) }), isWanted(request.operation) {
+            if afterPause, calls.values.contains(request.operationId) { throw PushboyError.timedOut }
             let sent = Task { try await send(request) }
             sending = (request, sent)
             let outcome: Outcome?
@@ -155,7 +150,7 @@ actor Synchronizer {
         try Task.checkCancellation()
         let (answers, stream) = AsyncThrowingStream<Answer, Error>.makeStream()
         let id = UUID()
-        calls[id] = request
+        calls[id] = request.operationId
         let call = Task { [weak self] in
             let answer: Result<Answer, Error>
             do { answer = .success(try await callback()) } catch { answer = .failure(error) }
@@ -171,6 +166,7 @@ actor Synchronizer {
             timer.cancel()
         }
         for try await answer in answers { return answer }
+        endCall(id)
         throw CancellationError()
     }
 

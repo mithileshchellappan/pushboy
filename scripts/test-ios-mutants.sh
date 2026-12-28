@@ -24,6 +24,7 @@ jq -er '
   "\($mutants | length) mutants, \($stopped | length) stopped after 30 seconds", $unknown[],
   if $mutants == [] then error("Muter found nothing to change")
   elif $missed != [] then $missed[], error("\($missed | length) mutants pass the tests")
-  elif ($stopped + $unknown | length) * 4 > ($mutants | length) then error("Too many without a result to trust the rest")
-  else "No mutant passes the tests." end
+  elif ($stopped | length) * 4 > ($mutants | length) then error("Too many were stopped to trust the result")
+  elif ($unknown | length) > 3 then error("Too many have no result")
+  else "Every mutant with a result fails the tests." end
 ' "$work/report.json"
