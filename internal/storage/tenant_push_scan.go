@@ -113,12 +113,13 @@ const insertPushPage = `
     ), wanted AS MATERIALIZED (
         SELECT unnest(ARRAY[device_key,endpoint_key]) AS key FROM candidates_with_keys
     ), possible AS MATERIALIZED (
-        SELECT job_id,tenant_id,keys FROM push_windows
-        WHERE (SELECT bool_or(key IN (SELECT key FROM wanted)) FROM unnest(keys) k(key))
+        SELECT keys FROM push_windows
+        WHERE (SELECT bool_or(key IN (SELECT key FROM wanted)) FROM unnest(keys) k(key)
+                WHERE tenant_id=$1 AND job_id=$2)
             AND push_window_keys(job_id,keys) && ARRAY(SELECT uuid_send($2::text::uuid)||key FROM wanted)
     ), seen AS MATERIALIZED (
         SELECT key FROM possible CROSS JOIN LATERAL unnest(keys) k(key)
-        WHERE tenant_id=$1 AND job_id=$2 AND key IN (SELECT key FROM wanted)
+        WHERE key IN (SELECT key FROM wanted)
     ), selected AS MATERIALIZED (
         SELECT * FROM candidates_with_keys WHERE device_key NOT IN (SELECT key FROM seen)
             AND endpoint_key NOT IN (SELECT key FROM seen)
