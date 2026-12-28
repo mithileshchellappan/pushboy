@@ -38,10 +38,10 @@ cd sdk/ios && xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulat
 When you change the SDK's logic, also run the deeper checks:
 
 - `bash scripts/test-ios-mutants.sh` makes about a hundred small changes to a copy of the SDK, such as `==` to `!=` or a removed call, and expects the tests to fail for each one. Add a test for every mutant that survives. It needs `jq` and [Muter 17](https://github.com/muter-mutation-testing/muter/releases/tag/17).
-- `PUSHBOY_HOST_CALLS=3 swift test -c release -Xswiftc -enable-testing --filter everyOrderOfEvents` in `sdk/ios` tries every order of three calls by the app with lost, late and repeated requests, a restart and changes by another phone. The package tests do the same for two calls.
+- `PUSHBOY_HOST_CALLS=3 swift test -c release -Xswiftc -enable-testing` in `sdk/ios` tries every order of three calls by the app with lost, late and repeated requests, a restart and changes by another phone. The package tests do the same for two calls.
 - `bash scripts/test-ios-contract.sh` records 400 random histories from the mock server of the SDK tests and expects the same answers from the server router. It needs `PUSHBOY_TEST_DATABASE_URL`.
 
-The [SDK workflow](.github/workflows/ios-sdk.yml) runs all of them for every pull request that changes the SDK. Other pull requests run only the last one. The `iOS SDK` check reports the result.
+The [SDK workflow](.github/workflows/ios-sdk.yml) runs all of them for every pull request that changes the SDK, and the package tests with Swift 6.0 on Linux. Other pull requests run only the last one. The `iOS SDK` check reports the result. When GitHub has no free Mac, it fails and lists the job as `abandoned`. Rerun the failed jobs then.
 
 The SDK tests and `TestIOSInstallationContract` replay the same [recorded exchanges](sdk/ios/Tests/PushboyTests/Fixtures/exchanges) against the SDK and the server router. Update the recording, the mock server and both sides together.
 
