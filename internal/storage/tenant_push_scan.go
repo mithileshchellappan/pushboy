@@ -127,7 +127,7 @@ const insertPushPage = `
 	WITH routes AS MATERIALIZED (
 		SELECT p.id, p.credential_version,
 			CASE WHEN NOT p.enabled THEN $9::text WHEN p.authorization_failed THEN $10::text
-				WHEN a.disabled_at IS NOT NULL OR p.credential_version IS DISTINCT FROM ($15::jsonb ->> p.id::text)::bigint THEN $18::text
+				WHEN a.disabled_at IS NOT NULL OR p.credential_version < ($15::jsonb ->> p.id::text)::bigint THEN $18::text
 			END AS skip_reason
 		FROM provider_configs p JOIN tenants a ON a.id = p.tenant_id
 		WHERE p.tenant_id = $1 AND ($17::text IS NULL OR p.provider = $17)
@@ -154,13 +154,13 @@ const insertPushPage = `
 			WHERE tenant_id = $1 AND user_uid = m.uid AND retired_at IS NULL
 				AND id >= COALESCE(CASE WHEN m.uid = $6 THEN $7 END, '00000000-0000-0000-0000-000000000000')
 				AND (m.uid IS DISTINCT FROM $6 OR id <> $7)
-			ORDER BY id LIMIT greatest(500, $8) + 1
+			ORDER BY id LIMIT greatest(128, $8) + 1
 		) d
-		ORDER BY m.uid, d.id LIMIT greatest(500, $8) + 1
+		ORDER BY m.uid, d.id LIMIT greatest(128, $8) + 1
 	), candidates AS (
 		SELECT d.uid, d.membership, d.device_id, d.ownership_version, t.*,
 			count(*) FILTER (WHERE t.provider_config_id = ANY(ARRAY(SELECT id FROM routes WHERE skip_reason IS NULL)))
-				OVER (ORDER BY d.uid, d.device_id) AS ready
+				OVER (ORDER BY d.uid, d.device_id ROWS UNBOUNDED PRECEDING) AS ready
 		FROM devices_scanned d
 		LEFT JOIN LATERAL (
 			SELECT id, registration_id, registration_version, provider_config_id, token_fingerprint
@@ -170,7 +170,7 @@ const insertPushPage = `
 			LIMIT 1
 		) t ON true
 	), page AS MATERIALIZED (
-		SELECT * FROM candidates WHERE ready <= $8 ORDER BY uid, device_id LIMIT greatest(500, $8)
+		SELECT * FROM candidates WHERE ready <= $8 ORDER BY uid, device_id LIMIT greatest(128, $8)
 	), recipients AS (
 		INSERT INTO delivery_receipts (id, job_id, token_id, status, status_reason, dispatched_at, tenant_id, device_id,
 			ownership_version, registration_id, registration_version, provider_config_id, credential_version,

@@ -94,7 +94,7 @@ func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*Pos
 	}
 	return &PostgresStore{
 		db:        db,
-		scanSlots: make(dbSlots, min(8, max(4, maxOpenConns/4))),
+		scanSlots: make(dbSlots, min(8, max(2, maxOpenConns/4))),
 		pushSlots: make(dbSlots, max(1, maxOpenConns*3/4)),
 	}, nil
 }

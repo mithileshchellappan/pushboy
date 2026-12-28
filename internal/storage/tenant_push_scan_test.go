@@ -424,6 +424,7 @@ func TestPostgresPushPlannedRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := make(map[uuid.UUID]int64)
 	register := func() uuid.UUID {
 		t.Helper()
 		id := uuid.New()
@@ -435,6 +436,7 @@ func TestPostgresPushPlannedRoutes(t *testing.T) {
 		if _, err := store.RegisterPush(ctx, tenant, id, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: id.String()}); err != nil {
 			t.Fatal(err)
 		}
+		want[route] = 1
 		return route
 	}
 	rotated := register()
@@ -450,17 +452,19 @@ func TestPostgresPushPlannedRoutes(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, "UPDATE provider_configs SET credential_version=2 WHERE tenant_id=$1 AND id=$2", tenant, rotated); err != nil {
 		t.Fatal(err)
 	}
-	ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 65)
-	if err != nil || !done || len(ids) != 65 || len(batch.RouteVersions) != 66 {
+	want[rotated] = 2
+	ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 67)
+	if err != nil || !done || len(ids) != len(want) || len(batch.RouteVersions) != 66 || batch.RouteVersions[rotated] != 1 {
 		t.Fatalf("planned %d routes, returned %d tasks, done %t: %v", len(batch.RouteVersions), len(ids), done, err)
 	}
 	for _, id := range ids {
 		attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, uuid.New())
-		if err != nil || attempt.ProviderRef.RouteID == rotated || batch.RouteVersions[attempt.ProviderRef.RouteID] != attempt.CredentialVersion {
-			t.Fatalf("unexpected route %v: %v", attempt.ProviderRef, err)
+		if err != nil || want[attempt.ProviderRef.RouteID] != attempt.CredentialVersion {
+			t.Fatalf("unexpected route %v at revision %d: %v", attempt.ProviderRef, attempt.CredentialVersion, err)
 		}
+		delete(want, attempt.ProviderRef.RouteID)
 	}
-	if current, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || current.SkippedCount != 2 || current.TotalCount != 67 {
+	if current, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || current.SkippedCount != 0 || current.TotalCount != 67 {
 		t.Fatalf("route totals %+v, %v", current, err)
 	}
 }

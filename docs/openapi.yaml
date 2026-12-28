@@ -2236,7 +2236,7 @@ components:
         os:
           type: string
           enum: [ios, android]
-          description: Match the current installation OS case-insensitively. Missing OS observations cannot match an OS filter.
+          description: Match the current installation OS case-insensitively. Report ios for iPhones and iPads and android for Android devices. Missing OS observations cannot match an OS filter.
         provider:
           type: string
           enum: [apns, fcm]
