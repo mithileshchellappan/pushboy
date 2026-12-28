@@ -29,10 +29,6 @@ func pushRangeCount(members int64) int {
 }
 
 func (s *PostgresStore) PlanTenantPush(ctx context.Context, tenantID uuid.UUID, jobID string) (model.PushPlan, error) {
-	if err := s.pushSlots.acquire(ctx); err != nil {
-		return model.PushPlan{}, err
-	}
-	defer s.pushSlots.release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.PushPlan{}, err
@@ -118,10 +114,6 @@ func (s *PostgresStore) PlanTenantPush(ctx context.Context, tenantID uuid.UUID, 
 }
 
 func (s *PostgresStore) ClaimTenantPushBatch(ctx context.Context, batch model.PushBatch, ttl time.Duration) (int64, error) {
-	if err := s.pushSlots.acquire(ctx); err != nil {
-		return 0, err
-	}
-	defer s.pushSlots.release()
 	return s.leasePushBatch(ctx, batch, 0, ttl)
 }
 
