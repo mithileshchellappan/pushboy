@@ -79,3 +79,31 @@ func (s *fakeTenantDispatchProviderStore) DispatchCredentials(context.Context, m
 func (s *fakeTenantDispatchProviderStore) MarkAuthorizationFailed(context.Context, model.ProviderRef, int64) error {
 	panic("unexpected authorization failure")
 }
+
+type rejectedCredentials struct{ admittedDispatcher }
+
+func (rejectedCredentials) SendWithAdmission(context.Context, string, *model.NotificationPayload, model.ProviderAdmission) error {
+	return model.ErrProviderAuthorization
+}
+
+func TestPushCredentialFailureAfterRotation(t *testing.T) {
+	providers := &fakeTenantDispatchProviderStore{}
+	router := NewTenantChannelRouter(nil, &config.Config{})
+	router.providers = providers
+	ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
+	router.pushClients[ref] = tenantDeliveryClient{dispatcher: rejectedCredentials{}, version: 3}
+	for range 20 {
+		err := router.SendPush(t.Context(), ref, model.FCM, 3, "token", &model.NotificationPayload{}, func(_ context.Context, route model.ProviderRef, version int64) error {
+			if route != ref || version != 3 {
+				t.Fatal("wrong route checked after pre-admission failure")
+			}
+			return model.ErrProviderAdmission
+		})
+		if !errors.Is(err, model.ErrProviderAdmission) {
+			t.Fatalf("stale authorization failure: %v", err)
+		}
+	}
+	if providers.versionCalls != 0 || providers.credentialCalls != 0 {
+		t.Fatal("cached clients fetched configuration per token")
+	}
+}

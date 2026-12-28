@@ -260,13 +260,18 @@ const tenantPushMembershipFilter = `WHERE d.tenant_topic_id IS NULL OR EXISTS (
 
 var (
 	tenantPushRecipientSelect    = tenantPushRecipientQuery("", fmt.Sprintf(tenantPushMembershipFilter, ""), "", "", "")
-	tenantPushAdmissionSelect    = tenantPushRecipientQuery("FOR SHARE OF d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
+	tenantPushAdmissionSelect    = tenantPushRecipientQuery("FOR SHARE OF u, d", fmt.Sprintf(tenantPushMembershipFilter, "FOR SHARE OF m"), "FOR SHARE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
 	tenantPushInvalidationSelect = tenantPushRecipientQuery("FOR SHARE OF d", "", "FOR NO KEY UPDATE OF t", "FOR SHARE OF p", "FOR SHARE OF a")
 )
 
 func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLock, routeLock, tenantLock string) string {
 	eligible, expired := "", "false"
+	var targetOS, owner string
 	if membershipFilter != "" {
+		targetOS = ", j.payload->>'os' AS target_os"
+		owner = `AND (r.target_os IS NULL OR lower(d.os) = r.target_os)
+			JOIN users u ON u.tenant_id = r.tenant_id AND u.uid = r.user_uid AND u.deleted_at IS NULL
+			`
 		eligible = "WHERE status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')"
 		expired = "expires_at IS NOT NULL AND expires_at <= clock_timestamp()"
 	}
@@ -279,7 +284,7 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 		), recipient AS MATERIALIZED (
 			SELECT r.tenant_id, r.device_id, r.ownership_version, r.token_id, r.registration_id,
 				r.registration_version, r.provider_config_id, r.credential_version, j.tenant_topic_id, r.normal_membership_id, j.status, j.expires_at,
-				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid
+				CASE WHEN j.tenant_topic_id IS NULL THEN j.user_uid ELSE r.user_uid END AS user_uid%s
 			FROM receipt r
 			JOIN publish_jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id
 			WHERE r.claim_id = $4 AND r.status = 'SENDING'
@@ -287,7 +292,7 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 			SELECT r.* FROM recipient r
 			JOIN devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id AND d.user_uid = r.user_uid
 				AND d.ownership_version = r.ownership_version AND d.retired_at IS NULL
-			%s
+			%s%s
 		), registration AS MATERIALIZED (
 			SELECT d.tenant_id, d.provider_config_id, d.credential_version, t.token, t.platform, t.registration_version, d.status, d.expires_at
 			FROM installation d
@@ -308,7 +313,7 @@ func tenantPushRecipientQuery(installationLock, membershipFilter, registrationLo
 			%s
 		)
 		SELECT token, platform, id, credential_version, registration_version, %s FROM admitted
-		%s`, installationLock, membershipFilter, registrationLock, routeLock, tenantLock, expired, eligible)
+		%s`, targetOS, owner, installationLock, membershipFilter, registrationLock, routeLock, tenantLock, expired, eligible)
 }
 
 func scanTenantPushAttempt(row *sql.Row, tenantID uuid.UUID) (TenantPushAttempt, error) {

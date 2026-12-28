@@ -42,7 +42,7 @@ type FcmRequest struct {
 }
 
 type FcmMessage struct {
-	Token        string            `json:"token"`
+	Token        string            `json:"token,omitempty"`
 	Notification *Notification     `json:"notification,omitempty"`
 	Data         map[string]string `json:"data,omitempty"`
 	Android      *AndroidConfig    `json:"android,omitempty"`
@@ -138,9 +138,7 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	if admit != nil && c.loadToken == nil {
 		return model.ErrProviderAdmissionCheck
 	}
-	message := FcmMessage{
-		Token: token,
-	}
+	var message FcmMessage
 
 	if !payload.Silent {
 		notification := &Notification{
@@ -180,7 +178,12 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	}
 	message.Android = android
 
-	err := c.sendMessageWithAdmission(ctx, message, admit, false)
+	content, err := json.Marshal(message)
+	if err != nil || len(content) > 4096 {
+		return model.ErrProviderFailed
+	}
+	message.Token = token
+	err = c.sendMessageWithAdmission(ctx, message, admit, false)
 	if admit != nil {
 		return model.SafeProviderError(err)
 	}

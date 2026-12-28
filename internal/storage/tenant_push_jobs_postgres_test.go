@@ -29,7 +29,7 @@ func claimScanBatch(t *testing.T, store *PostgresStore, tenant uuid.UUID, jobID 
 	if err != nil || len(plan.Ordinals) != 1 || plan.Ordinals[0] != 0 {
 		t.Fatalf("plan for %s = %v, %v", jobID, plan, err)
 	}
-	batch := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: jobID}, Ordinal: plan.Ordinals[0]}
+	batch := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: jobID}, Ordinal: plan.Ordinals[0], RouteVersions: plan.RouteVersions}
 	epoch, err := store.ClaimTenantPushBatch(t.Context(), batch, time.Minute)
 	if err != nil || epoch < 1 {
 		t.Fatalf("claim for %s = %d, %v", jobID, epoch, err)

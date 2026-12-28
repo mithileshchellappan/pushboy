@@ -123,9 +123,16 @@ func (r *TenantChannelRouter) SendPush(ctx context.Context, ref model.ProviderRe
 	if err != nil {
 		return err
 	}
+	checked := false
 	err = client.dispatcher.SendWithAdmission(ctx, token, payload, func(ctx context.Context) error {
+		checked = true
 		return admit(ctx, ref, client.version)
 	})
+	if !checked && errors.Is(err, model.ErrProviderAuthorization) {
+		if checkErr := admit(ctx, ref, client.version); checkErr != nil {
+			return checkErr
+		}
+	}
 	return r.ObserveResult(ctx, ref, client.version, err)
 }
 

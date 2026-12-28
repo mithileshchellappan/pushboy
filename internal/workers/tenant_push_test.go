@@ -280,10 +280,10 @@ func TestPushPlanReplaysPendingReceiptsAndScansOnlyClaimedRanges(t *testing.T) {
 		if batch.Job != job || batch.EstimatedMembers != 500 {
 			t.Fatalf("plan changed the job: %+v", batch)
 		}
+		if batch.RouteVersions[uuid.Nil] != 3 {
+			t.Fatal("lost provider version on fanout")
+		}
 		return FanoutTenantPush(ctx, store, 2, batch, func(_ context.Context, task model.SendTask) error {
-			if task.RouteVersions[uuid.Nil] != 3 {
-				t.Fatal("lost provider version on fanout")
-			}
 			emitted = append(emitted, task.Target.ReceiptID)
 			return nil
 		})

@@ -23,6 +23,7 @@ type PostgresStore struct {
 	subscribe     preparedStatement
 	scanSlots     dbSlots
 	pushSlots     dbSlots
+	pushRange     preparedStatement
 	pushPage      preparedStatement
 	pushClaim     preparedStatement
 	pushRecipient preparedStatement
@@ -94,7 +95,7 @@ func OpenPostgresStore(databaseURL string, upgrade bool, maxOpenConns int) (*Pos
 	}
 	return &PostgresStore{
 		db:        db,
-		scanSlots: make(dbSlots, max(2, maxOpenConns/4)),
+		scanSlots: make(dbSlots, min(8, max(4, maxOpenConns/4))),
 		pushSlots: make(dbSlots, max(1, maxOpenConns*3/4)),
 	}, nil
 }
@@ -273,5 +274,5 @@ func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, err
 }
 
 func (s *PostgresStore) Close() error {
-	return errors.Join(s.subscribe.close(), s.pushPage.close(), s.pushClaim.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
+	return errors.Join(s.subscribe.close(), s.pushRange.close(), s.pushPage.close(), s.pushClaim.close(), s.pushRecipient.close(), s.pushAdmission.close(), s.db.Close())
 }

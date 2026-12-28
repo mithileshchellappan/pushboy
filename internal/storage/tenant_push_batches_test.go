@@ -64,7 +64,7 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := model.JobItem{ID: job.ID, TenantID: tenant}
-	batch := model.PushBatch{Job: item, Ordinal: 3}
+	batch := model.PushBatch{Job: item, Ordinal: 3, RouteVersions: map[uuid.UUID]int64{route: 1}}
 	foreign := batch
 	foreign.Job.TenantID = uuid.New()
 	if got, err := store.ClaimTenantPushBatch(ctx, foreign, time.Minute); err != nil || got != 0 {
@@ -91,7 +91,7 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 		t.Fatalf("missed offer alongside an active range = %v, %v", jobs, err)
 	}
 	runConcurrently(3, func(i int) {
-		b := model.PushBatch{Job: item, Ordinal: i}
+		b := model.PushBatch{Job: item, Ordinal: i, RouteVersions: batch.RouteVersions}
 		if epoch, err := store.ClaimTenantPushBatch(ctx, b, time.Minute); err != nil || epoch != 1 {
 			t.Errorf("claim %d = %d, %v", i, epoch, err)
 		}
@@ -125,7 +125,7 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 		if i == 3 {
 			epoch = 2
 		}
-		b := model.PushBatch{Job: item, Ordinal: i}
+		b := model.PushBatch{Job: item, Ordinal: i, RouteVersions: batch.RouteVersions}
 		ids, done, err := store.ScanTenantPushPage(ctx, b, epoch, 2)
 		if err != nil || !done || len(ids) != 1 {
 			t.Errorf("range %d = %v, %v, %v", i, ids, done, err)

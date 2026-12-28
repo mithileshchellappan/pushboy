@@ -30,6 +30,24 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
 
+func newAPNsCredentials(t *testing.T, kid string) (*ecdsa.PrivateKey, json.RawMessage, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
+	credentials, err := json.Marshal(storage.APNsCredentials{KeyID: kid, TeamID: "Z1Y2X3W4V5", PrivateKey: privateKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, credentials, strings.SplitN(privateKey, "\n", 3)[1]
+}
+
 func TestTenantUserSendIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -109,22 +127,10 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	createProviderBody := func(appID string, credentials json.RawMessage) string {
 		return fmt.Sprintf(`{"provider":"apns","environment":"production","applicationId":%q,"credentials":%s}`, appID, credentials)
 	}
-	newAPNsCredentials := func(kid string) (*ecdsa.PrivateKey, json.RawMessage) {
+	credentialsFor := func(kid string) (*ecdsa.PrivateKey, json.RawMessage) {
 		t.Helper()
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		keyBytes, err := x509.MarshalECPrivateKey(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
-		secrets = append(secrets, kid, strings.SplitN(privateKey, "\n", 3)[1])
-		credentials, err := json.Marshal(storage.APNsCredentials{KeyID: kid, TeamID: "Z1Y2X3W4V5", PrivateKey: privateKey})
-		if err != nil {
-			t.Fatal(err)
-		}
+		key, credentials, secret := newAPNsCredentials(t, kid)
+		secrets = append(secrets, kid, secret)
 		return key, credentials
 	}
 	createTenant := func(name, kid string) tenantFixture {
@@ -154,7 +160,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			t.Fatalf("fetched user %+v differs from created user %+v", fetched, user)
 		}
 		f.uid = user.UID
-		key, credentials := newAPNsCredentials(kid)
+		key, credentials := credentialsFor(kid)
 		f.signingKey = key
 		var route storage.TenantProvider
 		response := request(http.MethodPost, providersPath, f.bearer, createProviderBody(bundle, credentials), http.StatusCreated, &route)
@@ -248,7 +254,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPut, aProviderPath, readKey, `{"credentialVersion":1,"enabled":false}`, http.StatusForbidden, nil)
 	request(http.MethodGet, aProviderPath, b.bearer, "", http.StatusNotFound, nil)
 	request(http.MethodPut, aProviderPath, b.bearer, `{"credentialVersion":1,"enabled":false}`, http.StatusNotFound, nil)
-	nextKey, nextCredentials := newAPNsCredentials("AAAA000003")
+	nextKey, nextCredentials := credentialsFor("AAAA000003")
 	request(http.MethodPost, providersPath, manageKey, createProviderBody(bundle, nextCredentials), http.StatusConflict, nil)
 	request(http.MethodPost, providersPath, manageKey, createProviderBody("com.example.invalid",
 		json.RawMessage(fmt.Sprintf(`{"keyId":"AAAA000003","teamId":"Z1Y2X3W4V5","privateKey":%q}`, invalidCredential))), http.StatusBadRequest, nil)
@@ -537,6 +543,11 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		for _, task := range tasks {
+			if task.Job.Payload.Data["notification_id"] != job.ID {
+				t.Fatalf("missing notification_id on queued task for %s", job.ID)
+			}
 		}
 		if len(tasks) != recipients {
 			t.Fatalf("fanout emitted %d tasks, want %d", len(tasks), recipients)
@@ -924,4 +935,161 @@ func tenantUserSendTestDSN(t *testing.T, ctx context.Context) string {
 	params.Set("search_path", schema)
 	dsn.RawQuery = params.Encode()
 	return dsn.String()
+}
+
+func TestPushRetryAdmission(t *testing.T) {
+	dsn := tenantUserSendTestDSN(t, t.Context())
+	t.Chdir("../..")
+	store, err := storage.OpenPostgresStore(dsn, false, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	providers, err := storage.NewTenantProviderStore(store, "test", `{"test":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, credentials, _ := newAPNsCredentials(t, "AAAA000001")
+	_, replacement, _ := newAPNsCredentials(t, "AAAA000002")
+	for _, change := range []string{"direct", "topic", "logout", "transfer", "unsubscribe", "delete", "OS", "registration", "rotate", "disable", "authorization", "suspend"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var tenant uuid.UUID
+			var key string
+			if err := store.BootstrapTenant(ctx, change, func(a storage.Tenant, k string) error {
+				tenant, key = a.ID, k
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			route, err := providers.Create(ctx, tenant, storage.TenantProviderNamespace{Provider: "apns", Environment: "production", ApplicationID: "com.example.app"}, true, credentials)
+			if err != nil {
+				t.Fatal(err)
+			}
+			createUser := func() uuid.UUID {
+				t.Helper()
+				user, err := store.CreateTenantUser(ctx, tenant, &storage.TenantUserIdentity{Namespace: "account", ExternalID: uuid.NewString()}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return user.UID
+			}
+			uid, other := createUser(), createUser()
+			os := "iOS"
+			device, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), storage.InstallationObservations{OS: &os}, &uid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := strings.Repeat("a", 64)
+			registration, err := store.RegisterPush(ctx, tenant, device.ID, storage.TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route.ID, Token: token})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := "/v1/users/" + uid.String() + "/send"
+			if change != "direct" {
+				if _, err := store.CreateTenantTopic(ctx, tenant, "news", "News"); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.SetTenantTopicMembership(ctx, tenant, uid, "news", storage.TopicMembershipLaneNormal, true); err != nil {
+					t.Fatal(err)
+				}
+				path = "/v1/topics/news/publish"
+			}
+			jobs := newTenantJobQueue(1)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(`{"silent":true,"os":"ios","provider":"apns","collapse_id":"thread","data":{"key":"value"}}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			response := httptest.NewRecorder()
+			New(store, jobs, nil, providers).setupRouter().ServeHTTP(response, req)
+			var accepted map[string]string
+			if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &accepted) != nil {
+				t.Fatalf("send failed: %d %s", response.Code, response.Body)
+			}
+			delivery, err := jobs.Receive(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := delivery.Get()
+			if err := delivery.Ack(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var data map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data["notification_id"] != accepted["notification_id"] || data["notification_id"] != job.ID || data["key"] != "value" || r.Header.Get("apns-collapse-id") != "thread" || r.URL.Path != "/3/device/"+token {
+					t.Error("unexpected APNs target, ID, collapse key or data")
+				}
+				if calls.Add(1) != 1 {
+					return
+				}
+				var err error
+				ownership := storage.InstallationOwnershipChange{OperationID: uuid.New(), ExpectedOwnershipVersion: device.OwnershipVersion}
+				switch change {
+				case "logout":
+					_, err = store.LogoutInstallation(ctx, tenant, device.ID, ownership)
+				case "transfer":
+					_, err = store.IdentifyInstallation(ctx, tenant, device.ID, ownership, storage.InstallationIdentification{UID: &other})
+				case "unsubscribe":
+					err = store.SetTenantTopicMembership(ctx, tenant, uid, "news", storage.TopicMembershipLaneNormal, false)
+				case "delete":
+					err = store.DeleteTenantUser(ctx, tenant, uid)
+				case "OS":
+					android := "Android"
+					_, _, err = store.EnrollInstallation(ctx, tenant, device.ID, storage.InstallationObservations{OS: &android}, &uid)
+				case "registration":
+					_, err = store.RegisterPush(ctx, tenant, device.ID, storage.TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route.ID, Token: strings.Repeat("b", 64), ExpectedRegistrationID: &registration.ID, ExpectedRegistrationVersion: registration.RegistrationVersion})
+				case "rotate":
+					_, err = providers.Update(ctx, tenant, route.ID, 1, nil, replacement)
+				case "disable":
+					disabled := false
+					_, err = providers.Update(ctx, tenant, route.ID, 1, &disabled, nil)
+				case "authorization":
+					err = providers.MarkAuthorizationFailed(ctx, model.ProviderRef{TenantID: tenant, RouteID: route.ID}, 1)
+				case "suspend":
+					var db *sql.DB
+					db, err = sql.Open("postgres", dsn)
+					if err == nil {
+						defer func() {
+							if err := db.Close(); err != nil {
+								t.Error(err)
+							}
+						}()
+						_, err = db.ExecContext(ctx, "UPDATE tenants SET disabled_at=clock_timestamp() WHERE id=$1", tenant)
+					}
+				}
+				if err != nil {
+					t.Errorf("mutation while sending: %v", err)
+				}
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			defer mock.Close()
+			routes := dispatch.NewTenantChannelRouter(providers, &config.Config{APNSEndpoint: mock.URL, APNSClientPool: 1, APNSMaxConcurrent: 1, MaxRetryNotification: 1})
+			outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+			if err := fanoutPushJob(ctx, store, job, func(ctx context.Context, task model.SendTask) error {
+				return workers.DispatchTenantPush(ctx, store, routes, task, outcomes)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			outcome, err := outcomes.Receive(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := outcome.Get().Receipt
+			if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{result}); err != nil {
+				t.Fatal(err)
+			}
+			if change == "direct" || change == "topic" {
+				if result.Status != model.DeliveryStatusSuccess || calls.Load() != 2 {
+					t.Fatalf("retry = %+v after %d calls", result, calls.Load())
+				}
+			} else if result.Status != model.DeliveryStatusSkipped || result.StatusReason != model.TenantPushReasonRecipientStale || calls.Load() != 1 {
+				t.Fatalf("stale retry = %+v after %d calls", result, calls.Load())
+			}
+		})
+	}
 }

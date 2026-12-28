@@ -724,3 +724,29 @@ func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
 		}
 	})
 }
+
+func TestAPNsNotificationPayloadLimit(t *testing.T) {
+	client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 0)
+	client.cachedJWT = "synthetic"
+	client.jwtExpiry = time.Now().Add(time.Hour)
+	calls := 0
+	client.httpClients[0].Transport = apnsTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.ContentLength != 4096 {
+			t.Fatalf("APNs payload length = %d", req.ContentLength)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	id := uuid.NewString()
+	const empty = `{"aps":{"content-available":1},"notification_id":"","text":""}`
+	data := map[string]string{"notification_id": id, "text": strings.Repeat("x", 4096-len(empty)-len(id))}
+	payload := &model.NotificationPayload{Silent: true, Data: data}
+	admit := func(context.Context) error { return nil }
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); err != nil {
+		t.Fatal(err)
+	}
+	data["text"] += "x"
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); !errors.Is(err, model.ErrProviderFailed) || calls != 1 {
+		t.Fatalf("oversize APNs payload = %v, %d attempts", err, calls)
+	}
+}

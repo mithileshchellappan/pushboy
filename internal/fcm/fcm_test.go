@@ -741,3 +741,40 @@ func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 		})
 	}
 }
+
+func TestFCMNotificationPayloadLimitAndRetry(t *testing.T) {
+	id := uuid.NewString()
+	client := newClient("target-project", 1, 1, 1)
+	client.oauthGate = make(chan struct{}, 1)
+	client.loadToken = func(context.Context) (*oauth2.Token, error) {
+		return &oauth2.Token{AccessToken: "synthetic"}, nil
+	}
+	attempts, checks := 0, 0
+	client.httpClients[0].Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempts++
+		var wire FcmRequest
+		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire.Message.Token != "device" || wire.Message.Data["notification_id"] != id || wire.Message.Android.CollapseKey != "thread" {
+			t.Fatalf("wrong target, identity or collapse key on attempt %d", attempts)
+		}
+		response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}
+		if attempts == 1 {
+			response.Header = http.Header{"Retry-After": {"0"}}
+			response.StatusCode = http.StatusTooManyRequests
+		}
+		return response, nil
+	})
+	payload := &model.NotificationPayload{Silent: true, CollapseID: "thread", Data: map[string]string{"notification_id": id}}
+	const empty = `{"data":{"notification_id":"","text":""},"android":{"collapse_key":"thread","priority":"NORMAL"}}`
+	payload.Data["text"] = strings.Repeat("x", 4096-len(empty)-len(id))
+	admit := func(context.Context) error { checks++; return nil }
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); err != nil {
+		t.Fatal(err)
+	}
+	payload.Data["text"] += "x"
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); !errors.Is(err, model.ErrProviderFailed) || attempts != 2 || checks != 2 {
+		t.Fatalf("oversize FCM payload = %v, %d attempts, %d admissions", err, attempts, checks)
+	}
+}

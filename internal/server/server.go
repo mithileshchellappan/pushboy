@@ -232,6 +232,8 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 	var payload model.NotificationPayload
 	var scheduleJSON, expiryJSON json.RawMessage
 	if !decodeTenantObjectRequest(w, r, maxTenantObjectRequestBytes, map[string]any{
+		"os":           &payload.OS,
+		"provider":     &payload.Provider,
 		"title":        &payload.Title,
 		"body":         &payload.Body,
 		"image_url":    &payload.ImageURL,
@@ -256,6 +258,17 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	os, provider := payload.OS, payload.Provider
+	if os != nil && *os != "ios" && *os != "android" ||
+		provider != nil && *provider != model.APNS && *provider != model.FCM ||
+		os != nil && *os == "android" && provider != nil && *provider == model.APNS {
+		http.Error(w, "Invalid push target", http.StatusBadRequest)
+		return
+	}
+	if len(payload.CollapseID) > 64 {
+		http.Error(w, "collapse_id exceeds 64 bytes", http.StatusBadRequest)
+		return
+	}
 	if _, reserved := payload.Data["notification_id"]; reserved {
 		http.Error(w, "data.notification_id is reserved", http.StatusBadRequest)
 		return
