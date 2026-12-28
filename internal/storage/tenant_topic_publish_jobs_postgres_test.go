@@ -102,9 +102,12 @@ func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 	}
 
 	jobs, err := store.GetScheduledJobs(ctx)
-	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID || jobs[0].TopicID != topicID ||
-		jobs[0].UserID != "" || jobs[0].Status != model.NotificationJobStatusQueued {
+	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID || jobs[0].TenantID != tenant {
 		t.Fatalf("queued topic jobs = %+v, %v", jobs, err)
+	}
+	if queued, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || queued.TopicID != topicID ||
+		queued.UserID != "" || queued.Status != model.NotificationJobStatusQueued {
+		t.Fatalf("promoted topic job = %+v, %v", queued, err)
 	}
 	b, _ := claimScanBatch(t, store, tenant, job.ID)
 	r := reserveTargets(t, store, b, 500, 50, 4)

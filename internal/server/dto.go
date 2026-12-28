@@ -43,7 +43,8 @@ type publishJobResponse struct {
 
 func toPublishJobResponse(job storage.PublishJob) publishJobResponse {
 	return publishJobResponse{
-		Coverage: job.Coverage, PendingCount: job.TotalCount - job.SuccessCount - job.FailureCount - job.SkippedCount - job.UnknownCount,
+		Coverage:       job.Coverage,
+		PendingCount:   job.TotalCount - job.SuccessCount - job.FailureCount - job.SkippedCount - job.UnknownCount,
 		ID:             job.ID,
 		NotificationID: job.ID,
 		TopicID:        job.TopicID,

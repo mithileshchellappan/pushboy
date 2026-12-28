@@ -247,39 +247,14 @@ func (s *PostgresStore) NextScheduledPush(ctx context.Context) (time.Duration, b
 }
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
-	query := `
-		WITH promoted AS (
-			UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
-				SELECT id FROM publish_jobs
-				WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW()
-				ORDER BY scheduled_at ASC, id ASC
-				LIMIT $1
-				FOR UPDATE SKIP LOCKED
-			) RETURNING id, COALESCE(tenant_topic_id, '') AS tenant_topic_id, COALESCE(user_uid::text, '') AS user_uid_text, payload,
-				status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at, coverage
-        )
-        SELECT id, tenant_topic_id, user_uid_text, payload,
-			status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at, coverage
-		FROM promoted`
-
-	rows, err := s.db.QueryContext(ctx, query, ScheduledJobsBatchLimit)
-
-	if err != nil {
-		return nil, fmt.Errorf("error fetching pending jobs: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var jobs []PublishJob
-	for rows.Next() {
-		job, err := scanPublishJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("error scanning job: %w", err)
-		}
-		jobs = append(jobs, *job)
-	}
-
-	return jobs, rows.Err()
-
+	return readPushOffers(s.db.QueryContext(ctx, `
+		UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
+			SELECT id FROM publish_jobs
+			WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW()
+			ORDER BY scheduled_at, id
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		) RETURNING id, payload, tenant_id`, ScheduledJobsBatchLimit))
 }
 
 func (s *PostgresStore) PoolStats() sql.DBStats {

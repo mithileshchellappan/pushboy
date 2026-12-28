@@ -292,8 +292,7 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 	if job.ScheduledAt == nil {
 		status = "queued"
 		s.enqueueImmediateJob(r, model.JobItem{
-			ID: job.ID,
-
+			ID:       job.ID,
 			Payload:  &payload,
 			TenantID: tenantID,
 		})

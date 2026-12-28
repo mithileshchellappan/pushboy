@@ -246,7 +246,7 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
 	if limit < 1 {
 		return nil, ErrInvalidTenantResource
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	return readPushOffers(s.db.QueryContext(ctx, `
         WITH due AS (
             (SELECT id,tenant_id,coalesce(scheduled_at,created_at) due_at FROM publish_jobs
              WHERE tenant_id IS NOT NULL AND completed_at IS NULL AND status <> 'SCHEDULED' AND remaining_batches=0
@@ -261,7 +261,10 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
         SELECT j.id,j.payload,j.tenant_id
         FROM (SELECT tenant_id,id,min(due_at) due_at FROM due GROUP BY tenant_id,id) d
         JOIN publish_jobs j USING (tenant_id,id) WHERE j.completed_at IS NULL
-        ORDER BY d.due_at,j.id LIMIT $1`, limit, max(0, minAge.Seconds()), pq.Array(excluded))
+        ORDER BY d.due_at,j.id LIMIT $1`, limit, max(0, minAge.Seconds()), pq.Array(excluded)))
+}
+
+func readPushOffers(rows *sql.Rows, err error) ([]PublishJob, error) {
 	if err != nil {
 		return nil, err
 	}
