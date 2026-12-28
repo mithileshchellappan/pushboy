@@ -151,37 +151,96 @@ var quoted = regexp.MustCompile(`"([^"\\]|\\.)*"|'[^']*'`)
 var hashComment = regexp.MustCompile(`(^|[ \t])#`)
 var sqlComment = regexp.MustCompile(`--|/\*`)
 
-func checkComments(revisions, path string) {
+var hunk = regexp.MustCompile(`(?m)^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@`)
+var runBlock = regexp.MustCompile(`^(- +)?run:\s*[|>]`)
+var shellToken = regexp.MustCompile(`<<<|<<-?[ \t]*['"]?([A-Za-z_]\w*)['"]?|\\.|['"#]`)
+
+type shellLiteral struct {
+	quote, heredoc string
+}
+
+func (s *shellLiteral) hasComment(line string) bool {
+	if s.heredoc != "" {
+		if line == s.heredoc {
+			s.heredoc = ""
+		}
+		return false
+	}
+	for _, match := range shellToken.FindAllStringSubmatchIndex(line, -1) {
+		word := line[match[0]:match[1]]
+		switch {
+		case s.quote != "":
+			if word == s.quote {
+				s.quote = ""
+			}
+		case match[2] >= 0:
+			s.heredoc = line[match[2]:match[3]]
+		case word == "'" || word == "\"":
+			s.quote = word
+		case word == "#" && (match[0] == 0 || line[match[0]-1] == ' ' || line[match[0]-1] == '\t'):
+			return true
+		}
+	}
+	return false
+}
+
+func checkComments(revisions, path, blob string) {
+	if strings.Trim(blob, "0") == "" {
+		return
+	}
+	shell := strings.HasSuffix(path, ".sh") || strings.HasPrefix(path, ".githooks/")
+	workflow := strings.HasPrefix(path, ".github/workflows/")
 	marker := hashComment
 	switch filepath.Ext(path) {
 	case ".sh", ".jq", ".yaml", ".yml", ".toml", ".mk":
 	case ".sql":
 		marker = sqlComment
 	default:
-		if path != "Makefile" && path != "Dockerfile" && path != ".env.example" && !strings.HasPrefix(path, ".githooks/") {
+		if path != "Makefile" && path != "Dockerfile" && path != ".env.example" && !shell {
 			return
 		}
 	}
 	diff := git("diff", "--no-color", "--no-renames", "-U0", revisions, "--", path)
-	first := false
-	for line := range strings.SplitSeq(string(diff), "\n") {
-		if strings.HasPrefix(line, "@@ ") {
-			first = strings.Contains(line, " +1,") || strings.Contains(line, " +1 @@")
+	added := map[int]bool{}
+	for _, m := range hunk.FindAllStringSubmatch(string(diff), -1) {
+		start, _ := strconv.Atoi(m[1])
+		count := 1
+		if m[2] != "" {
+			count, _ = strconv.Atoi(m[2])
+		}
+		for i := range count {
+			added[start+i] = true
+		}
+	}
+	var literal shellLiteral
+	runIndent := -1
+	for i, raw := range strings.Split(string(git("cat-file", "blob", blob)), "\n") {
+		line := strings.TrimSpace(raw)
+		if workflow && line != "" {
+			indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
+			if indent <= runIndent {
+				runIndent = -1
+			}
+			if runIndent < 0 && runBlock.MatchString(line) {
+				literal = shellLiteral{}
+				runIndent = indent + strings.Index(line, "run:")
+			}
+		}
+		if shell || runIndent >= 0 {
+			if !literal.hasComment(line) {
+				continue
+			}
+		} else if !marker.MatchString(quoted.ReplaceAllString(line, "x")) {
 			continue
 		}
-		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
+		if !added[i+1] || sourceURL.MatchString(line) {
 			continue
 		}
-		added := strings.TrimSpace(line[1:])
-		directive := first && (added == "#!/bin/sh" || added == "#!/usr/bin/env sh" || added == "#!/usr/bin/env bash" || added == "#!/bin/bash" ||
-			path == "Dockerfile" && strings.HasPrefix(added, "# syntax=docker/dockerfile:"))
-		first = false
-		if directive || !marker.MatchString(quoted.ReplaceAllString(added, "x")) {
+		if i == 0 && (line == "#!/bin/sh" || line == "#!/usr/bin/env sh" || line == "#!/usr/bin/env bash" || line == "#!/bin/bash" ||
+			path == "Dockerfile" && strings.HasPrefix(line, "# syntax=docker/dockerfile:")) {
 			continue
 		}
-		if !sourceURL.MatchString(added) {
-			log.Fatalf("::error::Remove the new code comment or lint suppression in %q.", path)
-		}
+		log.Fatalf("::error::Remove the new code comment or lint suppression in %q at line %d.", path, i+1)
 	}
 }
 
@@ -203,7 +262,7 @@ func main() {
 	var sqlChanged bool
 	for i := 0; i+1 < len(changes); i += 2 {
 		parts, path := strings.Fields(changes[i]), changes[i+1]
-		checkComments(revisions, path)
+		checkComments(revisions, path, parts[3])
 		switch strings.ToLower(filepath.Ext(path)) {
 		case ".md", ".markdown":
 			if parts[4] == "A" {
@@ -211,7 +270,12 @@ func main() {
 			}
 			continue
 		case ".sql":
-		case ".go", ".sh", ".yaml", ".yml":
+		case ".yaml", ".yml":
+			if !strings.HasPrefix(path, ".github/workflows/") {
+				continue
+			}
+			fallthrough
+		case ".go", ".sh":
 			if path == "scripts/test-sql-review.sh" || slices.Equal(queries(parts[2], path), queries(parts[3], path)) {
 				continue
 			}

@@ -170,6 +170,26 @@ check_pr <<< "## Scope
 printf '%s\n' '#!/bin/sh' '# https://example.com/guide' 'echo "# quoted text"' > helper.sh
 git commit -qam references
 check_pr </dev/null
+mkdir -p docs
+echo 'description: Lists receipts in order by creation time, returning the newest first.' > docs/openapi.yaml
+printf '%s\n' 'cat <<SUMMARY' 'Text' 'SUMMARY' 'printf "text' 'more"' >> helper.sh
+printf '%s\n' "name: Don't publish" 'run: |' "  cat <<-'EOF'" '  Text' '  EOF' > .github/workflows/report.yml
+git add docs/openapi.yaml
+git commit -qam literals
+check_pr </dev/null
+sed 's/^Text$/## Results/;s/^more"/# output"/' helper.sh > updated
+mv updated helper.sh
+sed 's/  Text/  ## Summary/' .github/workflows/report.yml > updated
+mv updated .github/workflows/report.yml
+git commit -qam headings
+check_pr </dev/null
+printf '  # shellcheck disable=SC2086\n' >> .github/workflows/report.yml
+git commit -qam suppression
+if output=$(check_pr </dev/null 2>&1); then exit 1; fi
+grep -q 'code comment' <<< "$output"
+printf '%s\n' 'run: psql -c "SELECT id FROM users"' > .github/workflows/report.yml
+git commit -qam query
+reject '' Why
 for bad in '# new comment' 'echo running # inline' '# shellcheck disable=SC2086' '# https://example.com/guide more'; do
   echo "$bad" >> helper.sh
   git commit -qam comment

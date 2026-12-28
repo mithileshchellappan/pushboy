@@ -107,7 +107,7 @@ func main() {
 	taskPipeline := newPushTaskPipeline(cfg.TaskQueueSize, cfg.SenderCount)
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
-	if os.Getenv("PUSHBOY_PERF") == "1" {
+	if cfg.PerfDiagnostics {
 		var planner, scanner, sender, provider timing
 		jobPipeline.ObserveWait = planner.observe
 		batchPipeline.ObserveWait = scanner.observe
