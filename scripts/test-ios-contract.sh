@@ -2,8 +2,14 @@
 set -euo pipefail
 
 : "${PUSHBOY_TEST_DATABASE_URL:?set PUSHBOY_TEST_DATABASE_URL to a disposable PostgreSQL database}"
-PUSHBOY_RECORDINGS=$(mktemp -d)
-export PUSHBOY_RECORDINGS
-trap 'rm -rf "$PUSHBOY_RECORDINGS"' EXIT
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export PUSHBOY_RECORDINGS="$work/recordings"
+mkdir "$PUSHBOY_RECORDINGS"
 (cd sdk/ios && swift test --filter randomHistories)
-go test -count=1 -run '^TestIOSInstallationContract$' ./internal/server
+if ! go test -v -count=1 -run '^TestIOSInstallationContract$' ./internal/server > "$work/log"; then
+  grep -vE '^=== |^[0-9/]+ [0-9:]+ |--- PASS' "$work/log"
+  exit 1
+fi
+printf 'Histories with the same answers from the server: '
+grep -c -- '--- PASS: TestIOSInstallationContract/seed_' "$work/log"

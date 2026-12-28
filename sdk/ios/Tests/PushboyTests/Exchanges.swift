@@ -18,10 +18,14 @@ struct Exchanges {
         case (_, .registration(let registration)): try add(sent, 200, registration)
         case (_, .bound(let source)): try add(sent, 409, ["source": source])
         case (let operation, .registrationConflict(let current)):
-            if operation != .invalidateRegistration { try add(sent, 409) }
+            let isFound = current?.valid == true && current?.id == request.expectedRegistrationId && owner?.uid == request.owner?.uid
+            try add(sent, operation != .invalidateRegistration || isFound ? 409 : 404)
             try add(("GET", request.registrationPath, nil), current == nil ? 404 : 200, current)
+        case (.invalidateRegistration, .revoked):
+            try add(sent, 404)
+            try add(refresh, 410)
         case (.membership, .ownershipConflict): try add(refresh, 200, owner)
-        case (.membership, .revoked), (.invalidateRegistration, .revoked): try add(refresh, 410)
+        case (.membership, .revoked): try add(refresh, 410)
         case (_, .ownershipConflict): try add(sent, 409)
         case (_, .accepted): try add(sent, 204)
         case (_, .rejected): try add(sent, 404)

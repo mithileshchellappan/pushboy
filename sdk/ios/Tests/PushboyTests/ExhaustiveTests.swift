@@ -5,7 +5,7 @@ import Testing
 @Test func everyOrderOfEventsSettlesOnWhatTheHostLastRequested() throws {
     let calls = ProcessInfo.processInfo.environment["PUSHBOY_HOST_CALLS"].flatMap(Int.init) ?? 2
     var seen: Set<[Int64]> = []
-    var worlds = try [World(calls: calls), World(calls: calls, tokenHeldElsewhere: "01")]
+    var worlds = [World(calls: calls), World(calls: calls, tokenHeldElsewhere: "01")]
     while !worlds.isEmpty {
         worlds = try worlds.flatMap { try $0.next() }.filter { seen.insert($0.key).inserted }
         for world in worlds { try world.requireToSettle() }
@@ -27,9 +27,8 @@ private struct World {
     private var canOthersChange = true
     private var history: [String] = []
 
-    init(calls: Int, tokenHeldElsewhere: String? = nil) throws {
+    init(calls: Int, tokenHeldElsewhere: String? = nil) {
         self.calls = calls
-        try settle()
         if let tokenHeldElsewhere {
             history.append("\(tokenHeldElsewhere) held elsewhere")
             backend.holdElsewhere(tokenHeldElsewhere)
@@ -170,7 +169,12 @@ private struct World {
 
     private mutating func receive(_ reply: Response, to request: Request) throws {
         guard client.pending.contains(where: { $0.id == request.operationId }) else { return }
-        _ = try client.apply(reply, to: request)
+        do {
+            _ = try client.apply(reply, to: request)
+        } catch {
+            Issue.record(error, "\(log)")
+            throw error
+        }
     }
 
     private var log: String { history.joined(separator: "\n") }
@@ -196,12 +200,22 @@ private struct World {
             default: [0]
             }
         }
+        func kind(of reply: Response?) -> Int64 {
+            switch reply {
+            case nil: 0
+            case .installation, .registration: 1
+            case .bound: 2
+            case .accepted: 3
+            case .registrationConflict, .ownershipConflict: 4
+            case .rejected, .revoked: 5
+            }
+        }
         let requests = [answered?.request, late].compactMap { $0 }
         var key = [number(client.owner?.uid), client.owner?.ownershipVersion ?? -1] + values(client.ownership)
         key += [number(client.registration?.id), client.registration?.registrationVersion ?? -1]
         key += [client.registration?.valid == true ? 1 : 0, Int64(client.confirmedEndpoint?.token ?? "0")!]
         key += client.pending.flatMap { [number($0.id), $0.id == client.sentLogin ? 1 : 0] + values($0.operation) }
-        key += [-2, answered == nil ? 0 : 1, late == nil ? 0 : 1]
+        key += [-2, kind(of: answered?.reply), late == nil ? 0 : 1]
         key += requests.flatMap {
             [number($0.operationId), $0.expectedOwnershipVersion ?? -1, number($0.expectedRegistrationId),
              $0.expectedRegistrationVersion ?? -1] + values($0.operation)
