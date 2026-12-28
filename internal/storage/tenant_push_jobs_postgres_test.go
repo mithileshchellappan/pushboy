@@ -647,8 +647,25 @@ func TestPostgresPushCheckpointUpgradeAndRollback(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE publish_jobs SET status='COMPLETED',completed_at=now(),scan_complete=true WHERE id=$1`, historical); err != nil {
 		t.Fatal(err)
 	}
+	empty := makeJob()
+	if _, err := db.ExecContext(ctx, `WITH scanned AS (
+		UPDATE publish_jobs SET scan_complete=true,batch_count=1 WHERE id=$1 RETURNING id,tenant_id
+	)
+	INSERT INTO push_batches(job_id,tenant_id,ordinal,lower_uid,complete)
+	SELECT id,tenant_id,0,'00000000-0000-0000-0000-000000000000',true FROM scanned`, empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareSchema(db, true); err == nil || !strings.Contains(err.Error(), "drain selected") {
+		t.Fatalf("reopened an empty scan awaiting finalization: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE publish_jobs SET status='COMPLETED',completed_at=now() WHERE id=$1`, empty); err != nil {
+		t.Fatal(err)
+	}
 	if err := prepareSchema(db, true); err != nil {
 		t.Fatal(err)
+	}
+	if plan, err := store.PlanTenantPush(ctx, tenant, empty); err != nil || len(plan.Ordinals) > 0 {
+		t.Fatalf("replanned completed scan %+v %v", plan, err)
 	}
 	if j, err := store.GetTenantJob(ctx, tenant, historical); err != nil || j.Coverage != "legacy" || j.SuccessCount != 1 {
 		t.Fatalf("historical job %+v %v", j, err)

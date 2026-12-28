@@ -5,13 +5,13 @@ DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM publish_jobs WHERE tenant_id IS NOT NULL AND completed_at IS NULL
-            AND (remaining_batches > 0 OR (total_count > 0 AND status IN ('QUEUED','IN_PROGRESS','DISPATCHED','FAILED')))
+            AND (batch_count > 0 OR (total_count > 0 AND status IN ('QUEUED','IN_PROGRESS','DISPATCHED','FAILED')))
     ) THEN
         RAISE EXCEPTION 'Drain selected normal push jobs before upgrading' USING ERRCODE = '55000';
     END IF;
 END $$;
 
-UPDATE publish_jobs SET coverage = 'pending', scan_complete = false, batch_count = 0
+UPDATE publish_jobs SET coverage = 'pending', scan_complete = false
 WHERE tenant_id IS NOT NULL AND completed_at IS NULL AND status IN ('SCHEDULED','QUEUED','IN_PROGRESS','DISPATCHED');
 ALTER TABLE publish_jobs ALTER COLUMN coverage SET DEFAULT 'pending';
 DELETE FROM push_batches;

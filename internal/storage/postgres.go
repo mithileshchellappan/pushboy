@@ -171,7 +171,7 @@ func prepareSchema(db *sql.DB, upgrade bool) error {
 	if version == 49 {
 		var active bool
 		if err := conn.QueryRowContext(context.Background(), `SELECT EXISTS (SELECT FROM publish_jobs WHERE tenant_id IS NOT NULL AND completed_at IS NULL
-        AND (remaining_batches>0 OR (total_count>0 AND status IN ('QUEUED','IN_PROGRESS','DISPATCHED','FAILED'))))`).Scan(&active); err != nil {
+        AND (batch_count>0 OR (total_count>0 AND status IN ('QUEUED','IN_PROGRESS','DISPATCHED','FAILED'))))`).Scan(&active); err != nil {
 			return err
 		}
 		if active {
