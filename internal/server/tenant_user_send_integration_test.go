@@ -39,7 +39,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	jobs := pipeline.NewMemoryPipeline[model.JobItem](4)
+	jobs := newTenantJobQueue(4)
 	router := New(store, jobs, nil, providers).setupRouter()
 
 	const providersPath = "/v1/providers"
@@ -516,6 +516,9 @@ func TestTenantUserSendIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		job := d.Get()
+		if err := d.Ack(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := uuid.Parse(queue.ID); err != nil || job.ID != queue.ID || queue.NotificationID != job.ID || queue.Status != "queued" || job.TenantID != f.id || job.UserID != f.uid.String() {
 			t.Fatal("HTTP response and queued tenant job disagree")
 		}

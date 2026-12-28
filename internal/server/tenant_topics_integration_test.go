@@ -122,7 +122,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	store := openTenantUserSendTestStore(t, ctx)
-	jobs := scheduler.New(store, pipeline.NewMemoryPipeline[model.JobItem](1), 10).JobPipeline()
+	jobs := scheduler.New(store, newTenantJobQueue(1), 10).JobPipeline()
 	router := New(store, jobs, nil, nil).setupRouter()
 	bootstrap := func(name string) string {
 		t.Helper()
@@ -194,6 +194,9 @@ func TestTenantTopicPublish(t *testing.T) {
 	if item := delivery.Get(); item.ID != jobID || item.TenantID != actor.TenantID || item.TopicID != topicID || item.UserID != "" || item.JobType != model.JobTypePush {
 		t.Fatalf("unexpected queued topic job: %+v", item)
 	}
+	if err := delivery.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
 	jobPath := "/v1/notifications/" + jobID
 	var immediate publishJobResponse
 	request(http.MethodGet, jobPath, reader, "", http.StatusOK, &immediate)
@@ -209,6 +212,9 @@ func TestTenantTopicPublish(t *testing.T) {
 	recovered, err := jobs.Receive(ctx)
 	if err != nil || recovered.ID() != overflow["job_id"] || recovered.Get().ID != overflow["notification_id"] {
 		t.Fatalf("expected the relay to recover only the overflow job, got %v, %v", recovered, err)
+	}
+	if err := recovered.Ack(ctx); err != nil {
+		t.Fatal(err)
 	}
 	relay.Stop()
 	for _, job := range []model.JobItem{delivery.Get(), recovered.Get()} {

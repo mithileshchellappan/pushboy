@@ -51,6 +51,12 @@ func TestRouterRequiresTenantKeyForEveryDataRoute(t *testing.T) {
 	}
 }
 
+func newTenantJobQueue(size int) *pipeline.TenantPipeline[model.JobItem] {
+	return pipeline.NewTenantPipeline(size, 1, func(job model.JobItem) uuid.UUID {
+		return job.TenantID
+	}, nil)
+}
+
 type notificationRequestStore struct {
 	tenantStore
 	job storage.PublishJob
@@ -84,7 +90,7 @@ func TestNotificationRequestJSON(t *testing.T) {
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			store := &notificationRequestStore{}
-			srv := New(store, pipeline.NewMemoryPipeline[model.JobItem](1), nil, nil)
+			srv := New(store, newTenantJobQueue(1), nil, nil)
 			wakes := 0
 			srv.OnPushScheduled = func() { wakes++ }
 			router := srv.setupRouter()
