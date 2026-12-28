@@ -5,7 +5,7 @@ samples() {
   local side=$1 scenario=$2 arrival i
   local waves=("$3" "$4" "$5" "$3")
   local arrivals=("$scenario")
-  if [[ $scenario == pr ]]; then arrivals=(mixed fixed); fi
+  if [[ $scenario == pr || $scenario == calibration ]]; then arrivals=(mixed fixed); fi
   for arrival in "${arrivals[@]}"; do
     for i in "${!waves[@]}"; do
       local wave=${waves[i]}
@@ -18,9 +18,9 @@ samples() {
 
 compare() {
   local scenario=${5:-mixed}
-  jq -cne --slurpfile base <(samples base "$scenario" 10 20 100) \
+  jq -L scripts/perf -cne --slurpfile base <(samples base "$scenario" 10 20 100) \
     --slurpfile head <(samples head "$scenario" "$2" "$3" "$4" | sed "${mutation:-}") \
-    --arg base_sha base --arg head_sha "$1" --arg scenario "$scenario" --argjson rounds 4 -f scripts/perf/compare.jq
+    --arg base_sha base --arg head_sha "$1" --arg scenario "$scenario" --argjson rounds "${rounds:-4}" -f scripts/perf/compare.jq
 }
 
 compare head 10 20 100 | grep '"metric":"wave".*"result":"pass"'
@@ -46,7 +46,9 @@ grep -q '"result":"slower in every pair"' <<<"$output"
 for scenario in mixed solo full fixed; do
   compare head 10 20 100 "$scenario" | jq -se 'length == 11 and last == true' >/dev/null
 done
-compare head 10 20 100 pr | jq -se 'length == 21 and last == true' >/dev/null
+compare head 10 20 100 pr | jq -se 'length == 21 and last == true and
+  all(.[:-1][]; (.paired_ms | length) == 4) and
+  all(.[:-1][] | select(.metric == "wave"); .base_ms == 15 and .candidate_ms == 15)' >/dev/null
 if output=$(fixed_wave=120 compare head 10 20 100 pr 2>&1); then exit 1; fi
 grep -q '"arrival":"fixed","metric":"wave".*"result":"slower in every pair"' <<<"$output"
 if output=$(fixed_wave=1 compare head 20 30 110 pr 2>&1); then exit 1; fi
@@ -62,3 +64,28 @@ unset mutation
 
 if output=$(SCENARIO=pr ROUNDS=3 bash scripts/perf/run.sh HEAD HEAD 2>&1); then exit 1; fi
 grep -q 'even number of pairs' <<<"$output"
+
+compare base 20 30 110 calibration | jq -se 'length == 21 and all(.[:-1][]; .result == "calibration")' >/dev/null
+if output=$(compare head 10 20 100 calibration 2>&1); then exit 1; fi
+grep -q 'same commit' <<<"$output"
+if output=$(rounds=3 compare base 10 20 100 calibration 2>&1); then exit 1; fi
+grep -q 'balanced pairs' <<<"$output"
+if output=$(SCENARIO=pr ROUNDS=4 bash scripts/perf/run.sh HEAD HEAD 2>&1); then exit 1; fi
+grep -q 'distinct commits' <<<"$output"
+if output=$(SCENARIO=calibration ROUNDS=3 bash scripts/perf/run.sh HEAD HEAD 2>&1); then exit 1; fi
+grep -q 'even number of pairs' <<<"$output"
+
+profile=$(samples head fixed 10 20 100 | jq -cs '.[0] | .round = 0 | .diagnostics = {
+  allocated_bytes: 100, allocations: 5, planner_wait_ms: 1, scanner_wait_ms: 2,
+  sender_wait_ms: 3, provider_http_ms: 4, pool_wait_ms: 0
+}')
+jq -L scripts/perf -e 'include "sample"; valid_sample(true) and (valid_sample(false) | not)' <<<"$profile" >/dev/null
+for mutation in '.diagnostics = null' '.diagnostics.scanner_wait_ms = -1' 'del(.diagnostics.pool_wait_ms)' '.diagnostics.extra = 1' 'del(.metrics.wave)'; do
+  if jq "$mutation" <<<"$profile" | jq -L scripts/perf -e 'include "sample"; valid_sample(true)' >/dev/null; then
+    echo "Accepted invalid diagnostics: $mutation"
+    exit 1
+  fi
+done
+stats=$(jq -c .diagnostics <<<"$profile")
+if output=$(mutation="s/\"diagnostics\":null/\"diagnostics\":$stats/" compare head 10 20 100 pr 2>&1); then exit 1; fi
+grep -q 'instrumented' <<<"$output"

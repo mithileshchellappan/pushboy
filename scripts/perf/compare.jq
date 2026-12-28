@@ -1,26 +1,22 @@
+include "sample";
+
 def median:
   sort | length as $n | (.[(($n-1)/2 | floor)] + .[($n/2 | floor)]) / 2;
-
-def valid: type == "number" and (isnan | not) and isfinite and . >= 0;
-def metrics: ["completed","drain","enrollment_p95","enrollment_p99","first","late_completed","late_first","late_last","publish_ack","wave"];
-def diagnostics: ["allocated_bytes","allocations","planner_wait_ms","pool_wait_ms","provider_http_ms","scanner_wait_ms","sender_wait_ms"];
 
 def samples($runs; $side; $arrival):
   $runs | map(select(.arrival == $arrival)) |
   if length != $rounds then error("Missing performance results for \($arrival) \($side)") end |
   if any(to_entries[]; .key + 1 != .value.round or .value.side != $side) then error("Unpaired results") end |
-  if any(.[]; (.metrics | type != "object" or keys != metrics or any(.[]; valid | not))
-    or (.offset_ms | valid | not) or ($arrival == "fixed" and .offset_ms < 500)
-    or (.late_ack_ms | valid | not) or (.accepted_per_second | valid and . > 0 | not)
-    or (.peak_rss_kib | valid and . > 0 | not) or (has("diagnostics") | not)
-    or (.diagnostics != null and (.diagnostics | type != "object" or keys != diagnostics or any(.[]; valid | not))))
-  then error("Missing or invalid latency measurements for \($arrival) \($side)") end |
+  if any(.[]; valid_sample(false) | not)
+  then error("Missing, instrumented or invalid latency measurements for \($arrival) \($side)") end |
   map(.metrics);
 
 ($scenario == "pr") as $pr |
-if $pr and ($rounds < 4 or $rounds % 2 != 0) then error("PR comparisons require at least four balanced pairs") end |
+($pr or $scenario == "calibration") as $pr_scale |
+if $pr_scale and ($rounds < 4 or $rounds % 2 != 0) then error("PR workloads require at least four balanced pairs") end |
 if $pr and $base_sha == $head_sha then error("PR comparisons require distinct commits") end |
-(if $pr then ["mixed","fixed"] else [$scenario] end) as $arrivals |
+if $scenario == "calibration" and $base_sha != $head_sha then error("Calibration requires the same commit on both sides") end |
+(if $pr_scale then ["mixed","fixed"] else [$scenario] end) as $arrivals |
 if any([$base,$head][]; length != $rounds * ($arrivals | length)) then error("Missing performance results") end |
 ($base_sha == $head_sha) as $calibration |
 [$arrivals[] as $arrival |
