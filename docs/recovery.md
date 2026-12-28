@@ -36,7 +36,7 @@ Expiry stops new attempts. A job that expires before dispatch fails. Pending rec
 - **Bounded retries & dead-lettering:**
   - Failed publications are retried with exponential backoff (capped at 30s) up to `max_attempts` (default `10`). If a `QUEUED` or `IN_PROGRESS` normal push job exhausts publication retries with an unfinished scan or unclaimed recipients, the same transaction records `DEAD_LETTERED`, moves the job to `FAILED`, and marks pending receipts `SKIPPED` with `enqueue_failed`. In-flight claims can still record outcomes, and the job records its completion time once every receipt settles.
   - A `DISPATCHED` normal push job has finished fanout and may still have `PENDING` receipts. If its publication retries exhaust, the relay reconciles the handoff as `PUBLISHED`, preserving those receipts for normal dispatch or recovery.
-  - `MemoryPipeline` retries `Nack`ed deliveries on a non-blocking retry queue up to `MaxAttempts` before invoking `OnDeadLetter`.
+  - Both in-memory queue implementations allow three attempts per delivery. Only the normal push job queue records a terminal fanout failure after exhausting them. Shutdown and publication errors leave work for recovery.
 - The relay prunes published handoffs older than 24 hours in the background. After a full pass of 10,000 rows it checks again in five seconds. Otherwise it checks every five minutes. Pending and dead-lettered handoffs stay available for recovery.
 
 ## Delivery Semantics & Ambiguous Crash Window

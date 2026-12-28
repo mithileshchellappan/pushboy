@@ -99,7 +99,7 @@ func TestHandoffRelayRecoversPendingAndSkipsTerminalJobs(t *testing.T) {
 		},
 	}
 
-	pipe := pipeline.NewMemoryPipeline[model.JobItem](4)
+	pipe := newTenantJobQueue(4)
 	laPipe := pipeline.NewMemoryPipeline[model.LAJobItem](4)
 	hLAPending := uuid.New()
 	hLADone := uuid.New()
@@ -113,13 +113,7 @@ func TestHandoffRelayRecoversPendingAndSkipsTerminalJobs(t *testing.T) {
 	relay.relayPushOnce(context.Background())
 	relay.relayLiveActivityOnce(context.Background())
 
-	d, err := pipe.Receive(context.Background())
-	if err != nil {
-		t.Fatalf("Receive: %v", err)
-	}
-	if d.ID() != "job-queued" || d.Get().ID != "job-queued" {
-		t.Fatalf("delivered (%q, %q), want (job-queued, job-queued)", d.ID(), d.Get().ID)
-	}
+	receiveAndAckJob(t, t.Context(), pipe, "job-queued")
 	laD, err := laPipe.Receive(context.Background())
 	if err != nil {
 		t.Fatalf("LA Receive: %v", err)
@@ -230,7 +224,7 @@ func TestHandoffRelayRetriesOnlyBlockedTenantOnNextPoll(t *testing.T) {
 		store.handoffs = append(store.handoffs, storage.QueueHandoff{ID: uuid.New(), TenantID: tid, DedupeKey: id})
 		store.jobs[id] = &storage.PublishJob{ID: id, TenantID: tid, Status: model.NotificationJobStatusQueued}
 	}
-	queue := New(&fakeSchedulerStore{}, newTenantJobQueue(), 10).JobPipeline()
+	queue := New(&fakeSchedulerStore{}, newTenantJobQueue(1), 10).JobPipeline()
 	relay := NewHandoffRelay(store, queue, nil)
 	for i, ids := range [][]string{{"first", "other"}, {"full"}, {"unattempted"}} {
 		relay.relayPushOnce(ctx)
@@ -295,7 +289,7 @@ func TestHandoffRelayKeepsPollingPushWhileLiveActivityQueueIsBlocked(t *testing.
 			laPending:  map[string]bool{"la": true},
 		},
 	}
-	push := pipeline.NewMemoryPipeline[model.JobItem](1)
+	push := newTenantJobQueue(1)
 	la := &blockedLAJobPipeline{
 		Pipeline: pipeline.NewMemoryPipeline[model.LAJobItem](0),
 		started:  make(chan struct{}),
@@ -312,10 +306,7 @@ func TestHandoffRelayKeepsPollingPushWhileLiveActivityQueueIsBlocked(t *testing.
 		t.Fatal("relay never attempted the Live Activity publication")
 	}
 	close(pushAvailable)
-	delivery, err := push.Receive(ctx)
-	if err != nil || delivery.ID() != "push" {
-		t.Fatalf("push delivery while Live Activity was blocked = (%v, %v)", delivery, err)
-	}
+	receiveAndAckJob(t, ctx, push, "push")
 	select {
 	case <-la.canceled:
 		t.Fatal("Live Activity publication already stopped")

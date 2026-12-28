@@ -13,7 +13,7 @@ import (
 func TestTenantHandoffCancellation(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
 	defer stop()
-	q := NewTenantPipeline(0, 1, func(n int) uuid.UUID { return uuid.UUID{byte(n)} }, MemoryOptions[int]{})
+	q := NewTenantPipeline(0, 1, func(n int) uuid.UUID { return uuid.UUID{byte(n)} }, nil)
 	for _, before := range []bool{true, false} {
 		reader, cancel := context.WithCancel(ctx)
 		result := make(chan error, 1)
@@ -41,7 +41,7 @@ func TestTenantHandoffCancellation(t *testing.T) {
 func TestTenantRetriesRetainCapacityAndOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	q := NewTenantPipeline(1, 2, func(n int) uuid.UUID { return uuid.UUID{byte(n / 10)} }, MemoryOptions[int]{})
+	q := NewTenantPipeline(1, 2, func(n int) uuid.UUID { return uuid.UUID{byte(n / 10)} }, nil)
 	receive := func(item, attempt int) Delivery[int] {
 		t.Helper()
 		d, err := q.Receive(ctx)
@@ -62,6 +62,9 @@ func TestTenantRetriesRetainCapacityAndOrder(t *testing.T) {
 	for _, d := range held {
 		if retried, err := d.Nack(ctx, errors.New("retry")); err != nil || !retried {
 			t.Fatalf("requeue: %v, %v", retried, err)
+		}
+		if again, err := d.Nack(ctx, nil); err != nil || again {
+			t.Fatalf("duplicate nack = %v, %v", again, err)
 		}
 		if err := d.Ack(ctx); err != nil {
 			t.Fatal(err)
@@ -100,7 +103,7 @@ func waitForTenantQueue(t *testing.T, ctx context.Context, q *TenantPipeline[int
 func TestTenantHandoffRotation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	q := NewTenantPipeline(0, 1, func(n int) uuid.UUID { return uuid.UUID{byte(n / 10)} }, MemoryOptions[int]{})
+	q := NewTenantPipeline(0, 1, func(n int) uuid.UUID { return uuid.UUID{byte(n / 10)} }, nil)
 	result := make(chan error, 6)
 	for i, item := range []int{11, 12, 13, 21, 22, 31} {
 		go func() { result <- q.Submit(ctx, item) }()

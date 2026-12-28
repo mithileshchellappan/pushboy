@@ -54,7 +54,7 @@ func TestPushRecoveryLeavesQueuedRangesAndReceiptsAlone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New()}
-	s := scheduler.New(nil, pipeline.NewMemoryPipeline[model.JobItem](1), 1)
+	s := scheduler.New(nil, newPushJobPipeline(ctx, 1, 1, nil), 1)
 	queue := newPushBatchPipeline(2, 2)
 	offer := trackPushBatch(s, func(ctx context.Context, batch model.PushBatch) error {
 		return queue.TrySubmitWithID(ctx, "", batch)
@@ -129,13 +129,13 @@ func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
 			recorded := false
 			jobs := newPushJobPipeline(shutdownCtx, 1, 1, func(ctx context.Context, tenantID uuid.UUID, jobID string) error {
 				if ctx.Err() != nil || tenantID != job.TenantID || jobID != job.ID || attempts != 3 || recorded {
-					t.Fatalf("unexpected terminal write for tenant %s, job %s, attempt %d, already recorded %t, context error %v", tenantID, jobID, attempts, recorded, ctx.Err())
+					t.Errorf("unexpected terminal write for tenant %s, job %s, attempt %d, already recorded %t, context error %v", tenantID, jobID, attempts, recorded, ctx.Err())
 				}
 				recorded = true
 				return nil
 			})
-			tasks := pipeline.NewMemoryPipeline[model.PushBatch](1)
-			master := workers.NewMaster(jobs, tasks, func(context.Context, model.JobItem, func(context.Context, model.PushBatch) error) error {
+			batches := newPushBatchPipeline(1, 1)
+			master := workers.NewMaster(jobs, batches, func(context.Context, model.JobItem, func(context.Context, model.PushBatch) error) error {
 				attempts++
 				if tt.shutdown && attempts == tt.wantAttempts {
 					beginShutdown()
@@ -152,7 +152,7 @@ func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
 			if err := jobs.SubmitWithID(workerCtx, job.ID, job); err != nil {
 				t.Fatal(err)
 			}
-			master.Start(workerCtx)
+			master.StartShared(workerCtx, 2)
 			if attempts != tt.wantAttempts || recorded != tt.wantRecorded {
 				t.Fatalf("attempts=%d, terminal failure recorded=%t, want %d/%t", attempts, recorded, tt.wantAttempts, tt.wantRecorded)
 			}

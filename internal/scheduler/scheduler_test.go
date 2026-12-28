@@ -56,16 +56,16 @@ func TestProcessScheduledJobsFetchErrorDoesNotEnqueue(t *testing.T) {
 	}
 }
 
-func newTenantJobQueue() *pipeline.TenantPipeline[model.JobItem] {
-	return pipeline.NewTenantPipeline(1, 1, func(job model.JobItem) uuid.UUID {
+func newTenantJobQueue(size int) *pipeline.TenantPipeline[model.JobItem] {
+	return pipeline.NewTenantPipeline(size, 1, func(job model.JobItem) uuid.UUID {
 		return job.TenantID
-	}, pipeline.MemoryOptions[model.JobItem]{})
+	}, nil)
 }
 
 func receiveAndAckJob(t *testing.T, ctx context.Context, queue PushJobPipeline, id string) {
 	t.Helper()
 	delivery, err := queue.Receive(ctx)
-	if err != nil || delivery.ID() != id {
+	if err != nil || delivery.ID() != id || delivery.Get().ID != id {
 		t.Fatalf("delivery = %v, %v, want %s", delivery, err, id)
 	}
 	if err := delivery.Ack(ctx); err != nil {
@@ -81,7 +81,7 @@ func TestScheduledBurstLeavesOverflowForRelayAndAdmitsAnotherTenant(t *testing.T
 	}
 	jobs[len(jobs)-1].TenantID = uuid.New()
 	store := &fakeSchedulerStore{jobs: jobs}
-	queue := newTenantJobQueue()
+	queue := newTenantJobQueue(1)
 	s := New(store, queue, 10)
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
@@ -164,17 +164,10 @@ func TestScheduledPushWakesForEarlierDeadline(t *testing.T) {
 			return nil
 		},
 	}
-	queue := pipeline.NewMemoryPipeline[model.JobItem](2)
+	queue := newTenantJobQueue(2)
 	s := New(store, queue, 10)
 	s.Start(ctx)
 	defer s.Stop()
-	expectJob := func(at time.Time) {
-		t.Helper()
-		delivery, err := queue.Receive(ctx)
-		if err != nil || delivery.Get().ID != at.String() {
-			t.Fatalf("expected job for %v before recovery tick, got %v, %v", at, delivery, err)
-		}
-	}
 	expectDeadline := func(at *time.Time) {
 		t.Helper()
 		for {
@@ -188,7 +181,7 @@ func TestScheduledPushWakesForEarlierDeadline(t *testing.T) {
 			}
 		}
 	}
-	expectJob(past)
+	receiveAndAckJob(t, ctx, queue, past.String())
 	expectDeadline(nil)
 	next.Store(&later)
 	s.NotifyScheduledPush()
@@ -196,7 +189,7 @@ func TestScheduledPushWakesForEarlierDeadline(t *testing.T) {
 	earlier := time.Now().Add(25 * time.Millisecond)
 	next.Store(&earlier)
 	s.NotifyScheduledPush()
-	expectJob(earlier)
+	receiveAndAckJob(t, ctx, queue, earlier.String())
 	s.Stop()
 	if count := reconciled.Load(); count != 1 {
 		t.Fatalf("reconciled %d times, want startup only", count)
@@ -495,7 +488,7 @@ func TestJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
 			return []storage.PublishJob{{ID: "imm-1", TenantID: tid}}, nil
 		},
 	}
-	backing := pipeline.NewMemoryPipeline[model.JobItem](1)
+	backing := newTenantJobQueue(1)
 	s := New(store, backing, 10)
 	wrapped := s.JobPipeline()
 
@@ -521,7 +514,7 @@ func TestJobPipelineTracksImmediateJobsAndReleasesOnError(t *testing.T) {
 
 func TestRecoverTenantPushJobsRespectsSubmitTimeout(t *testing.T) {
 	tid := uuid.New()
-	fullPipe := pipeline.NewMemoryPipeline[model.JobItem](0)
+	fullPipe := newTenantJobQueue(0)
 	store := &fakeSchedulerStore{
 		onRecover: func(_ time.Duration, _ int, _ ...string) ([]storage.PublishJob, error) {
 			return []storage.PublishJob{{ID: "backlog-1", TenantID: tid}}, nil
@@ -553,7 +546,7 @@ func TestRecoveryAdmitsAnotherTenantBeforeWaitingOnBacklog(t *testing.T) {
 			}, nil
 		},
 	}
-	queue := newTenantJobQueue()
+	queue := newTenantJobQueue(1)
 	s := New(store, queue, 10)
 	if err := queue.Submit(ctx, model.JobItem{ID: "active", TenantID: tenant}); err != nil {
 		t.Fatal(err)
@@ -653,7 +646,7 @@ func (f *fakeJobPipeline) Close(ctx context.Context) error {
 }
 
 func TestPushJobAdmissionDeduplicatesWhileFanoutAndTasksAreActive(t *testing.T) {
-	backing := pipeline.NewMemoryPipeline[model.JobItem](4)
+	backing := newTenantJobQueue(4)
 	s := New(&fakeSchedulerStore{}, backing, 10)
 	queue := s.JobPipeline()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -667,11 +660,7 @@ func TestPushJobAdmissionDeduplicatesWhileFanoutAndTasksAreActive(t *testing.T) 
 	}
 	submit()
 	submit()
-	if d, err := queue.Receive(ctx); err != nil || d.ID() != job.ID {
-		t.Fatalf("delivery = (%v, %v), want job ID %s", d, err, job.ID)
-	} else if err := d.Ack(ctx); err != nil {
-		t.Fatal(err)
-	}
+	receiveAndAckJob(t, ctx, queue, job.ID)
 	s.FanoutStarted(job.ID)
 	submit()
 	s.TaskQueued(job.ID)
@@ -682,9 +671,7 @@ func TestPushJobAdmissionDeduplicatesWhileFanoutAndTasksAreActive(t *testing.T) 
 		t.Fatalf("duplicate admissions left queued count = %d", got)
 	}
 	submit()
-	if _, err := queue.Receive(ctx); err != nil {
-		t.Fatalf("settled job can be resubmitted for recovery: %v", err)
-	}
+	receiveAndAckJob(t, ctx, queue, job.ID)
 	if err := queue.Close(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -242,30 +242,28 @@ func trackPushTask(sched *scheduler.Scheduler, jobID string, emit func(context.C
 func newPushBatchPipeline(size, readers int) *pipeline.TenantPipeline[model.PushBatch] {
 	return pipeline.NewTenantPipeline(size, readers, func(batch model.PushBatch) uuid.UUID {
 		return batch.Job.TenantID
-	}, pipeline.MemoryOptions[model.PushBatch]{})
+	}, nil)
 }
 
 func newPushTaskPipeline(size, readers int) *pipeline.TenantPipeline[model.SendTask] {
 	return pipeline.NewTenantPipeline(size, readers, func(task model.SendTask) uuid.UUID {
 		return task.Job.TenantID
-	}, pipeline.MemoryOptions[model.SendTask]{})
+	}, nil)
 }
 
 func newPushJobPipeline(shutdownCtx context.Context, size, readers int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.TenantPipeline[model.JobItem] {
 	return pipeline.NewTenantPipeline(size, readers, func(job model.JobItem) uuid.UUID {
 		return job.TenantID
-	}, pipeline.MemoryOptions[model.JobItem]{
-		OnDeadLetter: func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
-			if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublication) {
-				return
-			}
-			failCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)
-			defer cancel()
-			job := letter.Item
-			if err := recordFailure(failCtx, job.TenantID, job.ID); err != nil {
-				log.Printf("Record push fanout failure (job=%s attempts=%d): %v", job.ID, letter.Attempts, err)
-			}
-		},
+	}, func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
+		if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublication) {
+			return
+		}
+		failCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)
+		defer cancel()
+		job := letter.Item
+		if err := recordFailure(failCtx, job.TenantID, job.ID); err != nil {
+			log.Printf("Record push fanout failure (job=%s attempts=%d): %v", job.ID, letter.Attempts, err)
+		}
 	})
 }
 

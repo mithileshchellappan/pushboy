@@ -37,12 +37,12 @@ type queueWaiter[T any] struct {
 	err  error
 }
 
-func NewTenantPipeline[T any](size, readers int, tenant func(T) uuid.UUID, opts MemoryOptions[T]) *TenantPipeline[T] {
+func NewTenantPipeline[T any](size, readers int, tenant func(T) uuid.UUID, onDeadLetter func(context.Context, DeadLetter[T])) *TenantPipeline[T] {
 	q := &TenantPipeline[T]{
 		size: max(0, size), readers: max(1, readers), tenant: tenant,
 		tenants: make(map[uuid.UUID]*tenantTurn),
 	}
-	q.policy = memoryPolicy[T]{options: opts, retry: q.retry, release: q.release}
+	q.policy = memoryPolicy[T]{onDeadLetter: onDeadLetter, retry: q.retry, release: q.release}
 	return q
 }
 
