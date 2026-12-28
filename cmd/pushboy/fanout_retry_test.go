@@ -50,7 +50,7 @@ func TestPushJobAdmissionUnderBacklog(t *testing.T) {
 	}
 }
 
-func TestPushRecoveryLeavesQueuedRangesAndReceiptsAlone(t *testing.T) {
+func TestPushRecoveryLeavesQueuedRangesAlone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	job := model.JobItem{ID: uuid.NewString(), TenantID: uuid.New()}
@@ -82,7 +82,6 @@ func TestPushRecoveryLeavesQueuedRangesAndReceiptsAlone(t *testing.T) {
 		s.TaskComplete(job.ID)
 	}
 	submit(0)
-	submit(model.PushBatchReplay)
 	submit(0)
 	submit(1)
 	if err := offer(ctx, model.PushBatch{Job: job, Ordinal: 2}); !errors.Is(err, pipeline.ErrFull) {
@@ -94,14 +93,9 @@ func TestPushRecoveryLeavesQueuedRangesAndReceiptsAlone(t *testing.T) {
 	submit(0)
 	settle(receive(2))
 	settle(receive(0))
-	s.TaskQueued(job.ID)
 	settle(oldOwner)
-	submit(model.PushBatchReplay)
 	submit(3)
 	settle(receive(3))
-	s.TaskComplete(job.ID)
-	submit(model.PushBatchReplay)
-	settle(receive(model.PushBatchReplay))
 }
 
 func TestPushJobMasterRecordsFailureOnlyAfterFanoutRetries(t *testing.T) {
@@ -168,16 +162,16 @@ func TestPushRangesShareCapacityWhileSendersAreBusy(t *testing.T) {
 	busy := model.JobItem{ID: "busy", TenantID: uuid.New()}
 	late := model.JobItem{ID: "late", TenantID: uuid.New()}
 	for range 2 {
-		if err := tasks.Submit(ctx, model.SendTask{Job: &busy}); err != nil {
+		if err := tasks.Submit(ctx, workers.PushTask{Batch: &model.PushBatch{Job: busy}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	started := make(chan model.PushBatch, 5)
-	scanner := workers.NewMaster(batches, tasks, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
+	scanner := workers.NewMaster(batches, tasks, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, workers.PushTask) error) error {
 		if batch.Job.ID == busy.ID {
 			started <- batch
 		}
-		err := emit(ctx, model.SendTask{Job: &batch.Job})
+		err := emit(ctx, workers.PushTask{Batch: &batch})
 		if batch.Job.ID == late.ID && err == nil {
 			started <- batch
 		}
@@ -221,8 +215,8 @@ func TestPushRangesShareCapacityWhileSendersAreBusy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (i == 1) != (d.Get().Job.ID == late.ID) {
-			t.Fatalf("task %d dispatched %s", i, d.Get().Job.ID)
+		if (i == 1) != (d.Get().Batch.Job.ID == late.ID) {
+			t.Fatalf("task %d dispatched %s", i, d.Get().Batch.Job.ID)
 		}
 		if err := d.Ack(ctx); err != nil {
 			t.Fatal(err)

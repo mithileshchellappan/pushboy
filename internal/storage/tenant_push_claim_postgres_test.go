@@ -179,36 +179,28 @@ func TestPostgresPushClaimGenerationsAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scanTenantPushJob(t, store, tenant, job.ID, 3)
-	recipients, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 4)
-	if err != nil || len(recipients) != 3 {
-		t.Fatalf("recipients before claim: %+v, %v", recipients, err)
-	}
-	var late []model.DeliveryReceipt
-	for _, recipient := range recipients {
-		if recipient.DeviceID == sibling.ID {
+	b, _ := claimScanBatch(t, store, tenant, job.ID)
+	r := reserveTargets(t, store, b, 500, 50, 3)
+	var late []PushResult
+	for _, item := range r.Targets {
+		if item.Token == "separate-sibling-endpoint" {
 			continue
 		}
-		outcome := model.DeliveryReceipt{
-			TenantID: tenant, JobID: job.ID, ID: recipient.ID, ClaimID: uuid.New(), Status: model.DeliveryStatusFailed,
-			StatusReason: model.TenantPushReasonInvalidRegistration, InvalidateRegistration: true, DispatchedAt: time.Now().UTC(),
-		}
-		if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, recipient.ID, outcome.ClaimID); err != nil {
-			t.Fatal(err)
-		}
-		admitted, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, recipient.ID, outcome.ClaimID)
+		admitted, err := store.CheckTenantPushRecipient(ctx, b, item)
 		if err != nil {
 			t.Fatal(err)
 		}
-		outcome.AdmittedRegistrationVersion = admitted.RegistrationVersion
-		late = append(late, outcome)
+		late = append(late, PushResult{Slot: item.Slot, Status: model.DeliveryStatusFailed, Reason: model.TenantPushReasonInvalidRegistration, AdmittedVersion: admitted.RegistrationVersion})
+	}
+	if len(late) != 2 {
+		t.Fatal("missing callbacks")
 	}
 	claimed, err := store.ClaimPush(ctx, tenant, target.ID, change, currentClaim)
 	if err != nil || !claimed.Valid || claimed.ID == oldTarget.ID || claimed.ID == confirmed.ID ||
 		claimed.RegistrationVersion != oldTarget.RegistrationVersion+1 {
 		t.Fatalf("replace target registration: %+v, %v", claimed, err)
 	}
-	if err := store.ApplyPushOutcomeBatch(ctx, late); err != nil {
+	if err := store.CheckpointTenantPush(ctx, b, r.ID, late); err != nil {
 		t.Fatal(err)
 	}
 	active, err := store.ListTenantUserPushRegistrations(ctx, tenant, target.UID)

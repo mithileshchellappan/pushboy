@@ -116,7 +116,7 @@ func (c *Client) sendLiveActivity(ctx context.Context, token string, request *mo
 		Android: android,
 	}
 
-	return c.sendMessageWithAdmission(ctx, message, admit, request.Private != nil && admit != nil)
+	return c.sendMessageWithAdmission(ctx, message, admit, nil)
 }
 
 func compactLAPayload(raw json.RawMessage) (string, error) {

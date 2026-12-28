@@ -6,10 +6,6 @@ import (
 	"github.com/google/uuid"
 )
 
-type JobType string
-
-const JobTypePush JobType = "push"
-
 type DeliveryStatus string
 
 const (
@@ -24,10 +20,10 @@ const (
 	TenantPushReasonRecipientStale      = "recipient_stale"
 	TenantPushReasonProviderRejected    = "provider_rejected"
 	TenantPushReasonProviderUnavailable = "provider_unavailable"
+	TenantPushReasonMismatch            = "registration_mismatch"
+	TenantPushReasonThirdPartyAuth      = "third_party_auth_failed"
 	TenantPushReasonInvalidRegistration = "invalid_registration"
 	TenantPushReasonDeliveryUnknown     = "delivery_unknown"
-	TenantPushReasonEnqueueFailed       = "enqueue_failed"
-	TenantPushReasonExpired             = "expired"
 
 	TenantPushReasonProviderDisabled            = "provider_disabled"
 	TenantPushReasonProviderAuthorizationFailed = "provider_authorization_failed"
@@ -38,8 +34,6 @@ type SendTarget struct {
 	Token     string
 }
 
-const PushBatchReplay = -1
-
 type PushPlan struct {
 	EstimatedMembers int64
 	Ordinals         []int
@@ -47,44 +41,31 @@ type PushPlan struct {
 }
 
 type PushBatch struct {
+	Generation       int64
+	RetryLimit       int
 	EstimatedMembers int64
 	RouteVersions    map[uuid.UUID]int64
 	Job              JobItem
 	Ordinal          int
 }
 
-type SendTask struct {
-	Target SendTarget
-	Job    *JobItem
-}
-
 type JobItem struct {
-	ID      string
-	JobType JobType
-	Payload *NotificationPayload
-
+	ID       string
+	Payload  *NotificationPayload
 	TenantID uuid.UUID
-	TopicID  string
-	UserID   string
-}
-
-type SendOutcome struct {
-	Task    SendTask
-	Receipt DeliveryReceipt
 }
 
 type DeliveryReceipt struct {
-	ID                          string
-	JobID                       string
-	Status                      DeliveryStatus
-	StatusReason                string
-	DispatchedAt                time.Time
-	TenantID                    uuid.UUID
-	ClaimID                     uuid.UUID
-	InvalidateRegistration      bool
-	AdmittedRegistrationVersion int64
-	TokenInvalidSince           *time.Time
-	RetryLimit                  int
-	RetryAt                     time.Time
-	RetryBackoff                time.Duration
+	ID                     string
+	JobID                  string
+	Status                 DeliveryStatus
+	StatusReason           string
+	DispatchedAt           time.Time
+	TenantID               uuid.UUID
+	ClaimID                uuid.UUID
+	InvalidateRegistration bool
+	TokenInvalidSince      *time.Time
+	RetryLimit             int
+	RetryAt                time.Time
+	RetryBackoff           time.Duration
 }

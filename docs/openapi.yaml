@@ -503,7 +503,7 @@ paths:
     get:
       tags: [Notifications]
       summary: List direct notification jobs for a tenant user
-      description: Requires read scope. Returns direct-send jobs ordered by their effective time. Use the receipt endpoint for per-registration outcomes.
+      description: Requires read scope. Returns direct-send jobs ordered by their effective time. Topic deliveries are excluded. The receipts endpoint lists exceptions for new jobs.
       security:
         - TenantKey: []
       parameters:
@@ -542,7 +542,7 @@ paths:
       description: |
         Requires a backend key with send scope. Pushboy stores the user UID and payload,
         then selects current registrations in pages when the job runs. A disabled route or
-        known provider authorization failure produces a SKIPPED receipt during selection.
+        known provider authorization failure increases SkippedCount during selection.
         Healthy routes proceed and ownership is checked before each provider attempt.
       security:
         - TenantKey: []
@@ -554,7 +554,7 @@ paths:
               $ref: "#/components/schemas/SendNotificationRequest"
       responses:
         "202":
-          description: Job accepted and stored. Queue publication can continue after the response. Use the job ID to read its status and receipts.
+          description: Job accepted and stored. Queue publication can continue after the response. Use the job ID to read its status and exceptions.
           content:
             application/json:
               schema:
@@ -1240,8 +1240,8 @@ paths:
         Recreating a topic with the same ID does not transfer pending jobs.
         Each installation and each token on a given provider route can be selected
         only once per job, even if the first selection was skipped.
-        Disabled routes and routes with known authorization failures produce SKIPPED
-        receipts during selection. Before each provider attempt, Pushboy checks that
+        Disabled or unauthorized routes increase SkippedCount. Before each
+        provider attempt, Pushboy checks that
         the registration and original normal subscription are still eligible.
         A topic with no recipients can still return a job.
       security:
@@ -1254,7 +1254,7 @@ paths:
               $ref: "#/components/schemas/SendNotificationRequest"
       responses:
         "202":
-          description: Job accepted and stored. Queue publication can continue after the response. Use the job ID to read its status and receipts.
+          description: Job accepted and stored. Queue publication can continue after the response. Use the job ID to read its status and exceptions.
           content:
             application/json:
               schema:
@@ -1304,8 +1304,13 @@ paths:
       - $ref: "#/components/parameters/JobID"
     get:
       tags: [Notifications]
-      summary: Read receipt states for a tenant notification job
-      description: Requires read scope. Receipts include pending recipients. New receipts can sort before a previously returned cursor. For complete results, restart pagination from the first page once the job completes.
+      summary: Read delivery exceptions and historical receipts
+      description: |
+        Requires read scope. For new jobs only failures, unknown outcomes and
+        pending retries have rows. Successes, skips and ordinary pending targets
+        are available as counts only. Historical receipts retain their original
+        states. Rows can appear, change or disappear during dispatch. Restart
+        pagination after completion for the final exception set.
       security:
         - TenantKey: []
       parameters:
@@ -1336,7 +1341,8 @@ paths:
                         RegistrationID: {type: string, format: uuid}
                         Status: {type: string, enum: [PENDING, SENDING, SUCCESS, FAILED, SKIPPED, UNKNOWN]}
                         StatusReason: {type: string}
-                        DispatchedAt: {type: [string, "null"], format: date-time, description: For a skipped receipt this is when the skip was recorded.}
+                        DispatchedAt: {type: [string, "null"], format: date-time, description: Time the outcome or retry was recorded.}
+                        RetryAt: {type: string, format: date-time, description: Earliest next attempt for a known pending retry.}
                   next_cursor: {type: string}
                   has_more: {type: boolean}
         "400":
@@ -2314,8 +2320,8 @@ components:
               description: |
                 Optional future RFC3339 deadline for new provider attempts. It must
                 follow scheduled_at when present. Both times use microsecond precision.
-                Expiry before dispatch fails the job. Pending recipients skipped due
-                to expiry receive reason expired. This cannot recall a provider request.
+                Expiry before dispatch fails the job. Remaining lifetime caps provider
+                retention. Expiry cannot recall a submitted request.
             data:
               type: object
               propertyNames:
@@ -2339,11 +2345,12 @@ components:
 
     QueuedJobResponse:
       type: object
-      required: [status, job_id, notification_id]
+      required: [status, job_id, notification_id, job_status]
       properties:
         status:
           type: string
           enum: [queued, scheduled]
+        job_status: {type: string, enum: [QUEUED, SCHEDULED]}
         job_id:
           type: string
           format: uuid
@@ -2560,7 +2567,7 @@ components:
 
     PublishJob:
       type: object
-      required: [ID, NotificationID, Status, TotalCount, SuccessCount, FailureCount, CreatedAt]
+      required: [ID, NotificationID, Status, Coverage, TotalCount, PendingCount, SuccessCount, FailureCount, CreatedAt]
       properties:
         ID:
           type: string
@@ -2581,11 +2588,19 @@ components:
         Status:
           type: string
           enum: [QUEUED, SCHEDULED, IN_PROGRESS, DISPATCHED, COMPLETED, FAILED]
+        Coverage:
+          type: string
+          enum: [pending, complete, partial, unscanned, legacy]
+          description: Scan coverage. Complete includes an empty scan. Legacy indicates historical receipt-based jobs.
+        PendingCount:
+          type: integer
+          description: Selected recipients without a terminal result, including queued targets, in-flight submissions and pending retries.
         TotalCount:
           type: integer
           description: Registrations selected so far. Starts at zero and grows during dispatch.
         SuccessCount:
           type: integer
+          description: Provider acceptances. Device delivery is unconfirmed.
         SkippedCount:
           type: integer
           description: Recipients skipped due to an unavailable route, changed eligibility or job expiry.

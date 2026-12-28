@@ -17,24 +17,14 @@ type schedulerStore interface {
 	NextScheduledPush(context.Context) (time.Duration, bool, error)
 	GetScheduledJobs(ctx context.Context) ([]storage.PublishJob, error)
 	GetRecoverableTenantPushJobs(ctx context.Context, minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
-	ReconcileTenantPushJobs(ctx context.Context, claimTimeout, minSettleAge time.Duration, limit int) error
-	RepairDeadLetteredPushHandoffs(ctx context.Context, limit int) (bool, error)
 }
 
 const (
-	pushRecoveryMinAge     = 30 * time.Second
+	pushRecoveryMinAge     = 1 * time.Second
 	pushRecoveryBatchLimit = storage.ScheduledJobsBatchLimit
-	pushTrackedCooldown    = 5 * time.Second
-	minPushClaimTimeout    = 5 * time.Minute
+	pushTrackedCooldown    = 1 * time.Second
 	recoverySubmitTimeout  = 2 * time.Second
 )
-
-func ClaimTimeoutForOutcomeFlush(outcomeFlushSeconds int) time.Duration {
-	if outcomeFlushSeconds < 1 {
-		return minPushClaimTimeout
-	}
-	return max(minPushClaimTimeout, time.Duration(outcomeFlushSeconds)*time.Second*3+minPushClaimTimeout)
-}
 
 type pushJobProgress struct {
 	submission    *pushJobSubmission
@@ -61,7 +51,6 @@ type Scheduler struct {
 	stopChan      chan struct{}
 	wakeScheduled chan struct{}
 	interval      int
-	claimTimeout  time.Duration
 	submitTimeout time.Duration
 	stopOnce      sync.Once
 	wg            sync.WaitGroup
@@ -77,7 +66,6 @@ func New(store schedulerStore, jobPipeline PushJobPipeline, interval int) *Sched
 	scheduler := &Scheduler{
 		store:         store,
 		interval:      interval,
-		claimTimeout:  minPushClaimTimeout,
 		submitTimeout: recoverySubmitTimeout,
 		stopChan:      make(chan struct{}),
 		wakeScheduled: make(chan struct{}, 1),
@@ -85,13 +73,6 @@ func New(store schedulerStore, jobPipeline PushJobPipeline, interval int) *Sched
 	}
 	scheduler.jobPipeline = &trackedJobPipeline{scheduler: scheduler, next: jobPipeline}
 	return scheduler
-}
-
-func (s *Scheduler) SetClaimTimeout(timeout time.Duration) {
-	if timeout < minPushClaimTimeout {
-		timeout = minPushClaimTimeout
-	}
-	s.claimTimeout = timeout
 }
 
 func (s *Scheduler) JobPipeline() PushJobPipeline {
@@ -193,7 +174,7 @@ func (s *Scheduler) TryQueueBatch(batch model.PushBatch) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.progressLocked(batch.Job.ID)
-	if p.queuedBatches[batch.Ordinal] || (batch.Ordinal == model.PushBatchReplay && p.tasks > 0) {
+	if p.queuedBatches[batch.Ordinal] {
 		return false
 	}
 	if p.queuedBatches == nil {
@@ -211,14 +192,6 @@ func (s *Scheduler) BatchDequeued(batch model.PushBatch) {
 	if p := s.tracked[batch.Job.ID]; p != nil {
 		delete(p.queuedBatches, batch.Ordinal)
 	}
-}
-
-func (s *Scheduler) TaskQueued(jobID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.progressLocked(jobID)
-	p.tasks++
-	p.cooldownUntil = time.Time{}
 }
 
 func (s *Scheduler) TaskComplete(jobID string) {
@@ -288,10 +261,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		ticker := time.NewTicker(time.Duration(s.interval) * time.Second)
 		defer ticker.Stop()
 
-		var historicalHandoffsRepaired bool
 		if !s.stopping(ctx) {
-			historicalHandoffsRepaired = s.repairDeadLetteredPushHandoffs(ctx)
-			s.reconcileTenantPushJobs(ctx, 0)
 			s.recoverTenantPushJobs(ctx, 0)
 		}
 
@@ -301,10 +271,6 @@ func (s *Scheduler) Start(ctx context.Context) {
 				if s.stopping(ctx) {
 					return
 				}
-				if !historicalHandoffsRepaired {
-					historicalHandoffsRepaired = s.repairDeadLetteredPushHandoffs(ctx)
-				}
-				s.reconcileTenantPushJobs(ctx, pushRecoveryMinAge)
 				s.recoverTenantPushJobs(ctx, pushRecoveryMinAge)
 			case <-ctx.Done():
 				return
@@ -367,10 +333,7 @@ func pushJobItem(job storage.PublishJob) model.JobItem {
 	return model.JobItem{
 		ID:       job.ID,
 		TenantID: job.TenantID,
-		JobType:  model.JobTypePush,
 		Payload:  job.Payload,
-		TopicID:  job.TopicID,
-		UserID:   job.UserID,
 	}
 }
 
@@ -409,23 +372,6 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) (bool, error) {
 		if len(blocked) > 0 || len(jobs) < storage.ScheduledJobsBatchLimit {
 			return true, nil
 		}
-	}
-}
-
-func (s *Scheduler) repairDeadLetteredPushHandoffs(ctx context.Context) bool {
-	done, err := s.store.RepairDeadLetteredPushHandoffs(ctx, pushRecoveryBatchLimit)
-	if err != nil && ctx.Err() == nil {
-		log.Printf("Error repairing dead-lettered push handoffs: %v", err)
-	}
-	return done
-}
-
-func (s *Scheduler) reconcileTenantPushJobs(ctx context.Context, minSettleAge time.Duration) {
-	if s.stopping(ctx) {
-		return
-	}
-	if err := s.store.ReconcileTenantPushJobs(ctx, s.claimTimeout, minSettleAge, pushRecoveryBatchLimit); err != nil && ctx.Err() == nil {
-		log.Printf("Error reconciling tenant push jobs: %v", err)
 	}
 }
 

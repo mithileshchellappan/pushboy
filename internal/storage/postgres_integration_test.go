@@ -120,7 +120,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 	readJob := func() (*PublishJob, error) {
 		return scanPublishJob(store.db.QueryRowContext(ctx, `
 			SELECT id, topic_id, COALESCE(user_id, ''), payload, status, total_count, success_count,
-			    failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
+			    failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at, coverage
 			FROM publish_jobs WHERE id = 'legacy-job' AND tenant_id IS NULL`))
 	}
 	job, err := readJob()
@@ -134,9 +134,7 @@ func TestPostgresLegacyPublishJob(t *testing.T) {
 		t.Fatalf("migrated job payload = %+v", job.Payload)
 	}
 
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
-		ID: "new-receipt", JobID: job.ID, ClaimID: uuid.New(), Status: model.DeliveryStatusFailed, DispatchedAt: wantTime,
-	}}); err != nil {
+	if err := store.CheckpointTenantPush(ctx, model.PushBatch{Job: model.JobItem{ID: job.ID}}, uuid.New(), []PushResult{{Status: model.DeliveryStatusFailed}}); err != nil {
 		t.Fatal(err)
 	}
 	job, err = readJob()

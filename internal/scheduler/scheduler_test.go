@@ -32,7 +32,7 @@ func TestProcessScheduledJobsEnqueuesReturnedJobs(t *testing.T) {
 	}
 
 	want := []model.JobItem{
-		{ID: "job-2", TenantID: tid, JobType: model.JobTypePush, UserID: "user-1", Payload: payload},
+		{ID: "job-2", TenantID: tid, Payload: payload},
 	}
 	if !reflect.DeepEqual(jobPipeline.submitted, want) {
 		t.Fatalf("submitted jobs = %#v, want %#v", jobPipeline.submitted, want)
@@ -73,7 +73,7 @@ func receiveAndAckJob(t *testing.T, ctx context.Context, queue PushJobPipeline, 
 	}
 }
 
-func TestScheduledBurstLeavesOverflowForRelayAndAdmitsAnotherTenant(t *testing.T) {
+func TestScheduledBurstLeavesOverflowForRecoveryAndAdmitsAnotherTenant(t *testing.T) {
 	jobs := make([]storage.PublishJob, storage.ScheduledJobsBatchLimit)
 	tenant := uuid.New()
 	for i := range jobs {
@@ -159,9 +159,9 @@ func TestScheduledPushWakesForEarlierDeadline(t *testing.T) {
 			}
 			return []storage.PublishJob{{ID: at.String(), TenantID: uuid.New()}}, nil
 		},
-		onReconcile: func(time.Duration, time.Duration, int) error {
+		onRecover: func(time.Duration, int, ...string) ([]storage.PublishJob, error) {
 			reconciled.Add(1)
-			return nil
+			return nil, nil
 		},
 	}
 	queue := newTenantJobQueue(2)
@@ -402,16 +402,7 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 	payload := &model.NotificationPayload{Title: "recovered"}
 	var gotExcluded [][]string
 	var gotMinAges []time.Duration
-	reconcileCalls := 0
-
 	store := &fakeSchedulerStore{
-		onReconcile: func(claimTimeout, minSettleAge time.Duration, limit int) error {
-			reconcileCalls++
-			if claimTimeout != minPushClaimTimeout {
-				t.Errorf("claimTimeout = %v, want %v", claimTimeout, minPushClaimTimeout)
-			}
-			return nil
-		},
 		onRecover: func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error) {
 			gotMinAges = append(gotMinAges, minAge)
 			copied := append([]string(nil), excluded...)
@@ -427,18 +418,13 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 	pipe := &fakeJobPipeline{}
 	s := New(store, pipe, 10)
 
-	s.reconcileTenantPushJobs(context.Background(), 0)
 	s.recoverTenantPushJobs(context.Background(), 0)
-
-	if reconcileCalls != 1 {
-		t.Fatalf("reconcileCalls = %d, want 1", reconcileCalls)
-	}
 	if len(pipe.submitted) != 1 || pipe.submitted[0].ID != "orphan-1" {
 		t.Fatalf("submitted = %#v, want orphan-1", pipe.submitted)
 	}
 
 	s.FanoutStarted("orphan-1")
-	s.TaskQueued("orphan-1")
+	s.TryQueueBatch(model.PushBatch{Job: model.JobItem{ID: "orphan-1"}})
 	s.FanoutComplete("orphan-1")
 
 	s.recoverTenantPushJobs(context.Background(), pushRecoveryMinAge)
@@ -459,18 +445,6 @@ func TestSchedulerRecoversOrphanedJobsAndExcludesInFlight(t *testing.T) {
 
 	if excluded := s.excludedJobIDs(); len(excluded) != 0 {
 		t.Fatalf("excluded after cooldown = %v, want empty", excluded)
-	}
-}
-
-func TestClaimTimeoutForOutcomeFlush(t *testing.T) {
-	if got := ClaimTimeoutForOutcomeFlush(0); got != 5*time.Minute {
-		t.Fatalf("ClaimTimeoutForOutcomeFlush(0) = %v, want 5m", got)
-	}
-	if got := ClaimTimeoutForOutcomeFlush(10); got != 5*time.Minute+30*time.Second {
-		t.Fatalf("ClaimTimeoutForOutcomeFlush(10) = %v, want 5m30s", got)
-	}
-	if got := ClaimTimeoutForOutcomeFlush(600); got != 35*time.Minute {
-		t.Fatalf("ClaimTimeoutForOutcomeFlush(600) = %v, want 35m", got)
 	}
 }
 
@@ -575,7 +549,6 @@ type fakeSchedulerStore struct {
 	onNext          func() (time.Duration, bool, error)
 	onFetch         func() ([]storage.PublishJob, error)
 	onRecover       func(minAge time.Duration, limit int, excluded ...string) ([]storage.PublishJob, error)
-	onReconcile     func(claimTimeout, minSettleAge time.Duration, limit int) error
 }
 
 func (f *fakeSchedulerStore) NextScheduledPush(context.Context) (time.Duration, bool, error) {
@@ -597,17 +570,6 @@ func (f *fakeSchedulerStore) GetRecoverableTenantPushJobs(_ context.Context, min
 		return f.onRecover(minAge, limit, excluded...)
 	}
 	return nil, nil
-}
-
-func (f *fakeSchedulerStore) ReconcileTenantPushJobs(_ context.Context, claimTimeout, minSettleAge time.Duration, limit int) error {
-	if f.onReconcile != nil {
-		return f.onReconcile(claimTimeout, minSettleAge, limit)
-	}
-	return nil
-}
-
-func (f *fakeSchedulerStore) RepairDeadLetteredPushHandoffs(_ context.Context, _ int) (bool, error) {
-	return true, nil
 }
 
 type fakeJobPipeline struct {
@@ -663,7 +625,7 @@ func TestPushJobAdmissionDeduplicatesWhileFanoutAndTasksAreActive(t *testing.T) 
 	receiveAndAckJob(t, ctx, queue, job.ID)
 	s.FanoutStarted(job.ID)
 	submit()
-	s.TaskQueued(job.ID)
+	s.TryQueueBatch(model.PushBatch{Job: model.JobItem{ID: job.ID}})
 	s.FanoutComplete(job.ID)
 	submit()
 	s.TaskComplete(job.ID)
@@ -694,7 +656,7 @@ func TestSchedulerRecoversExpiredBatchAlongsideActiveTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.FanoutStarted(job.ID)
-	s.TaskQueued(job.ID)
+	s.TryQueueBatch(model.PushBatch{Job: model.JobItem{ID: job.ID}})
 	s.FanoutComplete(job.ID)
 	s.recoverTenantPushJobs(t.Context(), 0)
 	s.recoverTenantPushJobs(t.Context(), 0)

@@ -22,6 +22,8 @@ func formatAPIOptionalTime(value *time.Time) string {
 }
 
 type publishJobResponse struct {
+	Coverage       string
+	PendingCount   int
 	ID             string
 	NotificationID string
 	TopicID        string
@@ -41,6 +43,7 @@ type publishJobResponse struct {
 
 func toPublishJobResponse(job storage.PublishJob) publishJobResponse {
 	return publishJobResponse{
+		Coverage: job.Coverage, PendingCount: job.TotalCount - job.SuccessCount - job.FailureCount - job.SkippedCount - job.UnknownCount,
 		ID:             job.ID,
 		NotificationID: job.ID,
 		TopicID:        job.TopicID,

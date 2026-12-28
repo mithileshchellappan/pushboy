@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +30,6 @@ type Client struct {
 	next        atomic.Uint32
 	sem         chan struct{}
 	projectID   string
-	maxRetries  int
 	oauthGate   chan struct{}
 	oauthToken  atomic.Pointer[oauth2.Token]
 	loadToken   func(context.Context) (*oauth2.Token, error)
@@ -42,10 +40,11 @@ type FcmRequest struct {
 }
 
 type FcmMessage struct {
-	Token        string            `json:"token,omitempty"`
-	Notification *Notification     `json:"notification,omitempty"`
-	Data         map[string]string `json:"data,omitempty"`
-	Android      *AndroidConfig    `json:"android,omitempty"`
+	APNS         map[string]map[string]string `json:"apns,omitempty"`
+	Token        string                       `json:"token,omitempty"`
+	Notification *Notification                `json:"notification,omitempty"`
+	Data         map[string]string            `json:"data,omitempty"`
+	Android      *AndroidConfig               `json:"android,omitempty"`
 }
 
 type Notification struct {
@@ -67,11 +66,11 @@ type AndroidNotification struct {
 	ClickAction string `json:"click_action,omitempty"`
 }
 
-func NewClientForProject(ctx context.Context, serviceAccountJSON []byte, projectID string, poolSize int, maxConcurrent int, maxRetries int) (*Client, error) {
-	return newClientForProject(ctx, serviceAccountJSON, projectID, poolSize, maxConcurrent, maxRetries, http.DefaultTransport)
+func NewClientForProject(ctx context.Context, serviceAccountJSON []byte, projectID string, poolSize int, maxConcurrent int) (*Client, error) {
+	return newClientForProject(ctx, serviceAccountJSON, projectID, poolSize, maxConcurrent, http.DefaultTransport)
 }
 
-func newClientForProject(ctx context.Context, serviceAccountJSON []byte, projectID string, poolSize, maxConcurrent, maxRetries int, tokenTransport http.RoundTripper) (*Client, error) {
+func newClientForProject(ctx context.Context, serviceAccountJSON []byte, projectID string, poolSize, maxConcurrent int, tokenTransport http.RoundTripper) (*Client, error) {
 	if projectID == "" {
 		return nil, errors.New("missing FCM target project ID")
 	}
@@ -79,7 +78,7 @@ func newClientForProject(ctx context.Context, serviceAccountJSON []byte, project
 		return nil, errors.New("invalid FCM service account credentials")
 	}
 	credentials := bytes.Clone(serviceAccountJSON)
-	client := newClient(projectID, poolSize, maxConcurrent, maxRetries)
+	client := newClient(projectID, poolSize, maxConcurrent)
 	client.oauthGate = make(chan struct{}, 1)
 	client.loadToken = func(ctx context.Context) (*oauth2.Token, error) {
 		authClient := &http.Client{
@@ -97,17 +96,13 @@ func newClientForProject(ctx context.Context, serviceAccountJSON []byte, project
 	return client, nil
 }
 
-func newClient(projectID string, poolSize, maxConcurrent, maxRetries int) *Client {
+func newClient(projectID string, poolSize, maxConcurrent int) *Client {
 	if poolSize < 1 {
 		poolSize = 1
 	}
 	if maxConcurrent < 1 {
 		maxConcurrent = poolSize * 90
 	}
-	if maxRetries < 0 {
-		maxRetries = 0
-	}
-
 	httpClients := make([]*http.Client, poolSize)
 	for i := range httpClients {
 		httpClients[i] = &http.Client{
@@ -127,7 +122,6 @@ func newClient(projectID string, poolSize, maxConcurrent, maxRetries int) *Clien
 		httpClients: httpClients,
 		sem:         make(chan struct{}, maxConcurrent),
 		projectID:   projectID,
-		maxRetries:  maxRetries,
 	}
 }
 
@@ -166,9 +160,6 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	if payload.Silent || payload.Priority == "normal" {
 		android.Priority = "NORMAL"
 	}
-	if payload.TTL > 0 {
-		android.TTL = fmt.Sprintf("%ds", payload.TTL)
-	}
 	if !payload.Silent && (payload.Sound != "" || payload.ThreadID != "" || payload.Category != "") {
 		android.Notification = &AndroidNotification{
 			Sound:       payload.Sound,
@@ -178,147 +169,110 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	}
 	message.Android = android
 
-	content, err := json.Marshal(message)
-	if err != nil || len(content) > 4096 {
-		return model.ErrProviderFailed
-	}
 	message.Token = token
-	err = c.sendMessageWithAdmission(ctx, message, admit, false)
+	err := c.sendMessageWithAdmission(ctx, message, admit, payload)
 	if admit != nil {
 		return model.SafeProviderError(err)
 	}
 	return err
 }
 
-func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessage, admit model.ProviderAdmission, private bool) error {
+func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessage, admit model.ProviderAdmission, payload *model.NotificationPayload) error {
+	waiting := ctx
+	if payload != nil && payload.ExpiresAt != nil {
+		var cancel context.CancelFunc
+		waiting, cancel = context.WithDeadline(ctx, *payload.ExpiresAt)
+		defer cancel()
+	}
+	var bearer *oauth2.Token
+	for {
+		if c.loadToken != nil {
+			var err error
+			bearer, err = c.accessToken(waiting)
+			if err != nil {
+				return err
+			}
+		}
+		select {
+		case c.sem <- struct{}{}:
+		case <-waiting.Done():
+			return waiting.Err()
+		}
+		if bearer == nil || (bearer.Valid() && c.oauthToken.Load() == bearer) {
+			break
+		}
+		<-c.sem
+	}
+	defer func() { <-c.sem }()
+	if payload != nil {
+		if payload.TTL > 0 {
+			message.Android.TTL = fmt.Sprintf("%ds", payload.TTL)
+		}
+		token := message.Token
+		message.Token = ""
+		if payload.ExpiresAt != nil {
+			if err := admit.Check(ctx); err != nil {
+				return err
+			}
+			admit = nil
+			now := time.Now()
+			expires := *payload.ExpiresAt
+			if !expires.After(now) {
+				return model.ErrProviderAdmission
+			}
+			if payload.TTL > 0 {
+				if ttl := now.Add(time.Duration(payload.TTL) * time.Second); ttl.Before(expires) {
+					expires = ttl
+				}
+			}
+			message.Android.TTL = fmt.Sprintf("%ds", min(2419200, int(expires.Sub(now)/time.Second)))
+			message.APNS = map[string]map[string]string{"headers": {"apns-expiration": fmt.Sprint(expires.Unix())}}
+		}
+		content, err := json.Marshal(message)
+		if err != nil || len(content) > 4096 {
+			return model.ErrProviderFailed
+		}
+		message.Token = token
+	}
 	payloadBytes, err := json.Marshal(FcmRequest{Message: message})
 	if err != nil {
 		return model.ErrProviderFailed
 	}
-
-	const maxBackoff = 2 * time.Second
-	backoff := 500 * time.Millisecond
-	retriedBearer := false
-	maxRetries := c.maxRetries
-	if private {
-		maxRetries = 0
+	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf(fcmEndpoint, url.PathEscape(c.projectID)), bytes.NewReader(payloadBytes))
+	if err != nil {
+		return model.ErrProviderFailed
 	}
-
-	for retries := 0; ; {
-		req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf(fcmEndpoint, url.PathEscape(c.projectID)), bytes.NewReader(payloadBytes))
-		if err != nil {
-			return model.ErrProviderFailed
-		}
-		req.Header.Set("Content-Type", "application/json")
-
-		select {
-		case c.sem <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		var bearer *oauth2.Token
-		if c.loadToken != nil {
-			bearer, err = c.accessToken(ctx)
-			if err != nil {
-				<-c.sem
-				return err
-			}
-			bearer.SetAuthHeader(req)
-		}
-		resp, retry, err := c.attempt(req, admit)
-		<-c.sem
-
-		if err != nil {
-			if retries < maxRetries && retry && ctx.Err() == nil {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(backoff):
-				}
-				backoff = min(backoff*2, maxBackoff)
-				retries++
-				continue
-			}
-			if ctx.Err() != nil && errors.Is(err, model.ErrProviderFailed) {
-				return ctx.Err()
-			}
-			return err
-		}
-
-		body := providerhttp.ReadResponseBody(resp.Body)
-
-		if resp.StatusCode == http.StatusOK {
-			return nil
-		}
-		transientRefusal := providerhttp.IsTransientRefusal(resp.StatusCode)
-		if retries < maxRetries && transientRefusal {
-			delay := backoff
-			now := time.Now()
-			retryInline := true
-			if retryAt := providerhttp.RetryAfter(resp, now); !retryAt.IsZero() {
-				delay = max(0, retryAt.Sub(now))
-				if delay > maxBackoff {
-					retryInline = false
-				}
-			} else if resp.StatusCode == http.StatusTooManyRequests {
-				retryInline = false
-			}
-			if retryInline {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(delay):
-				}
-				backoff = min(backoff*2, maxBackoff)
-				retries++
-				continue
-			}
-		}
-		if admit != nil && transientRefusal {
-			if private {
-				backoff := 10 * time.Second
-				if resp.StatusCode == http.StatusTooManyRequests {
-					backoff = time.Minute
-				}
-				return &model.ProviderRetryAfter{Time: providerhttp.RetryAfter(resp, time.Now()), Backoff: backoff}
-			}
-			return model.ErrProviderTransientRefusal
-		}
-		err = parseFCMError(body, resp.StatusCode)
-		if !errors.Is(err, errBearerRejected) {
-			return err
-		}
-		if bearer == nil {
-			return model.ErrProviderUnavailable
-		}
-		c.evictBearer(bearer.AccessToken)
-		if private || retriedBearer {
-			return model.ErrProviderUnavailable
-		}
-		retriedBearer = true
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != nil {
+		bearer.SetAuthHeader(req)
 	}
-}
-
-func (c *Client) attempt(req *http.Request, admit model.ProviderAdmission) (*http.Response, bool, error) {
 	client := c.httpClients[c.next.Add(1)%uint32(len(c.httpClients))]
-	if admit == nil && c.loadToken == nil {
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, isRetryableTransportError(err), model.ErrProviderFailed
-		}
-		return resp, false, nil
+	resp, _, err := providerhttp.Attempt(client, req, admit)
+	if err != nil {
+		return err
 	}
-	return providerhttp.Attempt(client, req, admit)
-}
-
-func isRetryableTransportError(err error) bool {
-	errStr := err.Error()
-	return strings.Contains(errStr, "GOAWAY") ||
-		strings.Contains(errStr, "connection reset") ||
-		strings.Contains(errStr, "connection refused") ||
-		strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "EOF") ||
-		strings.Contains(errStr, "timeout")
+	body := providerhttp.ReadResponseBody(resp.Body)
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	if providerhttp.IsTransientRefusal(resp.StatusCode) {
+		backoff := 10 * time.Second
+		if resp.StatusCode == http.StatusTooManyRequests {
+			backoff = time.Minute
+		}
+		return &model.ProviderRetryAfter{Time: providerhttp.RetryAfter(resp, time.Now()), Backoff: backoff}
+	}
+	err = parseFCMError(body, resp.StatusCode)
+	if payload == nil && (errors.Is(err, model.ErrProviderMismatch) || errors.Is(err, model.ErrThirdPartyAuth)) {
+		return model.ErrProviderFailed
+	}
+	if errors.Is(err, errBearerRejected) {
+		if bearer != nil {
+			c.evictBearer(bearer.AccessToken)
+		}
+		return model.ErrProviderUnavailable
+	}
+	return err
 }
 
 type oauthTransport struct {
@@ -331,8 +285,9 @@ func (t oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
-	ctx, cancel := context.WithTimeout(ctx, oauthTimeout)
-	defer cancel()
+	if cached := c.oauthToken.Load(); cached.Valid() {
+		return cached, nil
+	}
 	select {
 	case c.oauthGate <- struct{}{}:
 		defer func() { <-c.oauthGate }()
@@ -345,6 +300,8 @@ func (c *Client) accessToken(ctx context.Context) (*oauth2.Token, error) {
 	if cached := c.oauthToken.Load(); cached.Valid() {
 		return cached, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, oauthTimeout)
+	defer cancel()
 	token, err := c.loadToken(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -422,7 +379,15 @@ func parseFCMError(body []byte, status int) error {
 			if status == http.StatusNotFound {
 				return unregisteredTokenError{}
 			}
-		case "SENDER_ID_MISMATCH", "THIRD_PARTY_AUTH_ERROR":
+		case "SENDER_ID_MISMATCH":
+			if status == http.StatusForbidden {
+				return model.ErrProviderMismatch
+			}
+			return model.ErrProviderFailed
+		case "THIRD_PARTY_AUTH_ERROR":
+			if status == http.StatusUnauthorized {
+				return model.ErrThirdPartyAuth
+			}
 			return model.ErrProviderFailed
 		}
 	}

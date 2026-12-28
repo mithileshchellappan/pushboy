@@ -199,22 +199,15 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var receipts []model.DeliveryReceipt
+	claims := make(map[PushTarget]model.PushBatch)
 	for _, job := range []*PublishJob{direct, topic} {
-		scanTenantPushJob(t, store, tenant, job.ID, 1)
-		list, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 10)
-		if err != nil || len(list) != 1 || list[0].RegistrationID != registrationID {
-			t.Fatalf("mapped recipient at dispatch: %+v, %v", list, err)
-		}
-		receipt := model.DeliveryReceipt{TenantID: tenant, JobID: job.ID, ID: list[0].ID, ClaimID: uuid.New(), DispatchedAt: time.Now()}
-		if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipt.ID, receipt.ClaimID); err != nil {
-			t.Fatal(err)
-		}
-		if attempt, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, receipt.ID, receipt.ClaimID); err != nil ||
+		b, _ := claimScanBatch(t, store, tenant, job.ID)
+		r := reserveTargets(t, store, b, 500, 50, 1)
+		claims[r.Targets[0]] = b
+		if attempt, err := store.CheckTenantPushRecipient(ctx, b, r.Targets[0]); err != nil ||
 			attempt.Token != token || attempt.ProviderRef.RouteID != route {
 			t.Fatalf("mapped recipient admission failed or selected the wrong route: %v", err)
 		}
-		receipts = append(receipts, receipt)
 	}
 
 	change := TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: token}
@@ -255,16 +248,13 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 	`, tenant, source, registrationID).Scan(&retired); err != nil || !retired {
 		t.Fatalf("mapped endpoint and installation retirement: %t, %v", retired, err)
 	}
-	for i := range receipts {
-		receipt := &receipts[i]
-		if _, err := store.CheckTenantPushRecipient(ctx, tenant, receipt.JobID, receipt.ID, receipt.ClaimID); !errors.Is(err, ErrTenantPushRecipientStale) {
-			t.Fatalf("old receipt admitted after the claim: %v", err)
+	for target, b := range claims {
+		if _, err := store.CheckTenantPushRecipient(ctx, b, target); !errors.Is(err, ErrTenantPushRecipientStale) {
+			t.Fatalf("transferred target admitted %v", err)
 		}
-		receipt.Status, receipt.StatusReason = model.DeliveryStatusFailed, model.TenantPushReasonInvalidRegistration
-		receipt.InvalidateRegistration = true
-	}
-	if err := store.ApplyPushOutcomeBatch(ctx, receipts); err != nil {
-		t.Fatal(err)
+		if err := store.CheckpointTenantPush(ctx, b, target.reservation, []PushResult{{Slot: 0, Status: model.DeliveryStatusFailed, Reason: model.TenantPushReasonInvalidRegistration, AdmittedVersion: 1}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	active, err := store.ListTenantUserPushRegistrations(ctx, tenant, user.UID)
 	if err != nil || len(active) != 1 || active[0].TenantPushRegistration != claimed {
@@ -274,10 +264,11 @@ func TestPostgresMappedLegacyPushDeliveryAndClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scanTenantPushJob(t, store, tenant, postClaim.ID, 1)
-	final, err := store.ListTenantJobReceipts(ctx, tenant, postClaim.ID, "", 10)
-	if err != nil || len(final) != 1 || final[0].RegistrationID != claimed.ID || final[0].DeviceID != target.ID {
-		t.Fatalf("normal fanout retained the claimed source: %+v, %v", final, err)
+	batch, _ := claimScanBatch(t, store, tenant, postClaim.ID)
+	r := reserveTargets(t, store, batch, 500, 1, 1)
+	var finalDevice, finalReg uuid.UUID
+	if err := store.db.QueryRowContext(ctx, `SELECT slots->0->>'device_id',slots->0->>'registration_id' FROM push_windows WHERE job_id=$1 AND id=$2`, postClaim.ID, r.ID).Scan(&finalDevice, &finalReg); err != nil || finalDevice != target.ID || finalReg != claimed.ID {
+		t.Fatalf("retained source %v %v %v", finalDevice, finalReg, err)
 	}
 	const revokedToken = "revoked-normal-fixture"
 	_, revokedID := mapToken(revokedToken, "revoked-normal-id")

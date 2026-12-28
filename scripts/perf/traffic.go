@@ -20,10 +20,11 @@ import (
 )
 
 type campaign struct {
-	name, topic, id                             string
+	name, topic, id, wireID                     string
 	tenant, expected                            int
 	start, due, first, last, outcome, completed time.Time
 	acknowledged                                time.Duration
+	wireSeen                                    bool
 	seen                                        []bool
 	count, retried, failed, unknown             int
 }
@@ -40,7 +41,8 @@ var (
 func provider(w http.ResponseWriter, r *http.Request) {
 	arrival := time.Now()
 	var p struct {
-		Aps struct{ Alert struct{ Title string } }
+		Aps            struct{ Alert struct{ Title string } }
+		NotificationID string `json:"notification_id"`
 	}
 	check(json.NewDecoder(r.Body).Decode(&p))
 	time.Sleep(15 * time.Millisecond)
@@ -50,6 +52,10 @@ func provider(w http.ResponseWriter, r *http.Request) {
 	if job == nil || arrival.Before(job.due) || r.ProtoMajor != 2 || r.Method != "POST" || r.Header.Get("apns-topic") != fmt.Sprintf("com.test.perf%d", job.tenant) {
 		log.Fatal("unexpected provider request")
 	}
+	if job.wireSeen && p.NotificationID != job.wireID {
+		log.Fatal("notification identity changed on retry")
+	}
+	job.wireID, job.wireSeen = p.NotificationID, true
 	switch job.record(r.RequestURI) {
 	case http.StatusTooManyRequests:
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -169,8 +175,9 @@ func enroll(route, topicID string, i int) {
 }
 
 type jobResult struct {
-	ID, Status                                                         string
+	ID, Status, Coverage, NotificationID                               string
 	CompletedAt                                                        string
+	PendingCount                                                       *int
 	TotalCount, SuccessCount, FailureCount, UnknownCount, SkippedCount int
 }
 
@@ -185,7 +192,7 @@ func (j *campaign) reconciled(job jobResult) bool {
 		j.count+failures+unknown == j.expected && !slices.Contains(j.seen, false)
 }
 
-func verify(receipts *sql.DB, j *campaign) {
+func verify(db *sql.DB, requireReceipts bool, j *campaign) {
 	var job jobResult
 	deadline := time.Now().Add(4 * time.Minute)
 	if j.expected >= 1000000 {
@@ -209,9 +216,15 @@ func verify(receipts *sql.DB, j *campaign) {
 	if !j.reconciled(job) {
 		log.Fatalf("unreconciled %s: accepted=%d failed=%d unknown=%d expected=%d api=%+v", j.name, j.count, j.failed, j.unknown, j.expected, job)
 	}
+	wireID := j.wireID
 	mu.Unlock()
-	if receipts != nil {
-		verifyReceipts(receipts, j)
+	if requireReceipts {
+		verifyReceipts(db, j)
+	} else {
+		if job.Coverage != "complete" || job.PendingCount == nil || *job.PendingCount != 0 || job.NotificationID != j.id || wireID != j.id {
+			log.Fatalf("incomplete or inconsistent notification %s %+v", j.name, job)
+		}
+		verifyExceptions(db, j)
 	}
 	fmt.Printf("job %s accepted=%d failed=%d unknown=%d ack_ms=%d first_ms=%d last_ms=%d completed_ms=%d\n", j.name, j.count, j.failed, j.unknown, j.acknowledged.Milliseconds(), j.first.Sub(j.due).Milliseconds(), j.last.Sub(j.due).Milliseconds(), j.completed.Sub(j.due).Milliseconds())
 }
@@ -237,14 +250,73 @@ func verifyReceipts(db *sql.DB, j *campaign) {
 	}
 }
 
+func verifyExceptions(db *sql.DB, j *campaign) {
+	var retained, exceptions int
+	check(db.QueryRow(`SELECT (SELECT count(*) FROM push_windows WHERE job_id=$1)
+    +(SELECT count(*) FROM push_batches WHERE job_id=$1)
+    +(SELECT count(*) FROM delivery_receipts WHERE job_id=$1),
+    (SELECT count(*) FROM push_exceptions WHERE job_id=$1)`, j.id).Scan(&retained, &exceptions))
+	if retained != 0 || exceptions != j.failed+j.unknown {
+		log.Fatalf("unexpected recovery rows %d or exception count %d for %s", retained, exceptions, j.name)
+	}
+	expected := map[string]string{}
+	if j.name == "errors" {
+		for i := 11; i <= 21; i++ {
+			reason := "invalid_registration"
+			if i == 21 {
+				reason = "delivery_unknown"
+			}
+			expected[fmt.Sprintf("00000003-0006-4000-8000-%012x", i)] = reason
+		}
+		var invalid, matched int
+		check(db.QueryRow(`SELECT count(*),count(DISTINCT t.id) FILTER (
+    WHERE e.status='FAILED' AND e.reason='invalid_registration'
+    AND t.token BETWEEN '00000003' || lpad('b', 56, '0') AND '00000003' || lpad('14', 56, '0'))
+    FROM tokens t LEFT JOIN push_exceptions e ON e.tenant_id=t.tenant_id AND (e.target->>'registration_id')::uuid=t.registration_id AND e.job_id=$1
+    WHERE t.is_deleted AND t.invalidation_reason='provider_invalid_token'`, j.id).Scan(&invalid, &matched))
+		if invalid != j.failed || matched != j.failed {
+			log.Fatalf("invalidation mismatch: invalid=%d matched=%d", invalid, matched)
+		}
+	}
+	cursor := ""
+	for {
+		var page struct {
+			Items []struct {
+				ID, RegistrationID, DeviceID, Status, StatusReason string
+				RetryAt                                            *time.Time
+			} `json:"items"`
+			Next string `json:"next_cursor"`
+			More bool   `json:"has_more"`
+		}
+		check(request(j.tenant, "GET", "notifications/"+j.id+"/receipts?limit=4&cursor="+cursor, nil, &page))
+		if page.Items == nil || len(page.Items) != min(4, len(expected)) {
+			log.Fatal("wrong exception page length")
+		}
+		for _, row := range page.Items {
+			reason, ok := expected[row.RegistrationID]
+			status := "FAILED"
+			if reason == "delivery_unknown" {
+				status = "UNKNOWN"
+			}
+			if !ok || row.ID <= cursor || row.DeviceID != strings.Replace(row.RegistrationID, "-0006-", "-0002-", 1) || row.Status != status || row.StatusReason != reason || row.RetryAt != nil {
+				log.Fatalf("unexpected exception %+v", row)
+			}
+			delete(expected, row.RegistrationID)
+			cursor = row.ID
+		}
+		if page.More != (len(expected) > 0) || page.More && page.Next != cursor {
+			log.Fatal("inconsistent exception cursor")
+		}
+		if !page.More {
+			return
+		}
+	}
+}
+
 func run(scenario string, requireReceipts bool) {
 	db, err := sql.Open("postgres", "postgres://postgres@127.0.0.1/bench?sslmode=disable")
 	check(err)
 	defer func() { _ = db.Close() }()
-	var receipts *sql.DB
-	if requireReceipts {
-		receipts = db
-	}
 	var route string
 	check(db.QueryRow("SELECT id FROM provider_configs WHERE application_id='com.test.perf1'").Scan(&route))
 	ln, err := net.Listen("tcp", "127.0.0.1:8443")
@@ -317,9 +389,9 @@ func run(scenario string, requireReceipts bool) {
 	if tiny == nil {
 		tiny = publish(3, "all", "late", 100, time.Time{})
 	}
-	verify(receipts, tiny)
+	verify(db, requireReceipts, tiny)
 	for _, j := range jobs {
-		verify(receipts, j)
+		verify(db, requireReceipts, j)
 	}
 	var ack time.Duration
 	first, last, completed := jobs[0].first, jobs[0].last, jobs[0].completed
@@ -342,9 +414,9 @@ func run(scenario string, requireReceipts bool) {
 	enrollments.Wait()
 	slices.Sort(latencies)
 	fmt.Printf("enrollments=%d p95_ms=%d p99_ms=%d\n", len(latencies), latencies[113].Milliseconds(), latencies[118].Milliseconds())
-	verify(receipts, publish(1, "new", "fresh", len(latencies), time.Time{}))
-	verify(receipts, publish(3, "all", "errors", 100, time.Time{}))
-	verify(receipts, publish(3, "all", "remaining", 90, time.Time{}))
+	verify(db, requireReceipts, publish(1, "new", "fresh", len(latencies), time.Time{}))
+	verify(db, requireReceipts, publish(3, "all", "errors", 100, time.Time{}))
+	verify(db, requireReceipts, publish(3, "all", "remaining", 90, time.Time{}))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	check(server.Shutdown(ctx))

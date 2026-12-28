@@ -163,6 +163,9 @@ func TestAPNsAdmissionGuardsEachNormalPushAttempt(t *testing.T) {
 	}
 	client.cachedJWT = "synthetic"
 	client.jwtExpiry = time.Now().Add(time.Hour)
+	if err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit); !errors.Is(err, model.ErrProviderTransientRefusal) || attempts != 1 {
+		t.Fatalf("first attempt %v", err)
+	}
 	err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, admit)
 	if !errors.Is(err, model.ErrProviderAdmission) || attempts != 1 || checks != 2 || len(client.sem) != 0 {
 		t.Fatalf("send returned %v, attempts=%d checks=%d capacity=%d", err, attempts, checks, len(client.sem))
@@ -223,10 +226,19 @@ func TestAPNsTenantPushClassifiesFinalProviderRefusal(t *testing.T) {
 					Body:       io.NopCloser(strings.NewReader("unstructured provider response")),
 				}, nil
 			})
-			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error {
-				checks++
-				return nil
-			})
+			send := func() error {
+				return client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error {
+					checks++
+					return nil
+				})
+			}
+			err := send()
+			if test.first == http.StatusTooManyRequests {
+				if !errors.Is(err, model.ErrProviderTransientRefusal) {
+					t.Fatalf("first attempt %v", err)
+				}
+				err = send()
+			}
 			wantAttempts := 1
 			if test.first == http.StatusTooManyRequests {
 				wantAttempts++
@@ -277,7 +289,7 @@ func TestAPNsLostReplyOrDialRefusalPreserveDefinitiveOutcome(t *testing.T) {
 		{"timeout after connecting", true, true, context.DeadlineExceeded, model.ErrProviderOutcomeUnknown, 1},
 		{"timeout before connecting", false, false, context.DeadlineExceeded, model.ErrProviderUnavailable, 1},
 		{"TLS failure before connecting", true, false, io.ErrUnexpectedEOF, model.ErrProviderUnavailable, 1},
-		{"first dial refused", true, false, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, model.ErrProviderAdmission, 2},
+		{"first dial refused", true, false, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, model.ErrProviderUnavailable, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			attempts, checks := 0, 0
@@ -477,6 +489,9 @@ func TestAPNsExpiredProviderTokenEvictsAndRetriesOnce(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
 		})
 
+		if err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil }); !errors.Is(err, model.ErrProviderUnavailable) || len(authHeaders) != 1 {
+			t.Fatalf("first attempt %v", err)
+		}
 		if err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil }); err != nil {
 			t.Fatalf("SendWithAdmission error = %v", err)
 		}
@@ -499,6 +514,9 @@ func TestAPNsExpiredProviderTokenEvictsAndRetriesOnce(t *testing.T) {
 			}, nil
 		})
 
+		if err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil }); !errors.Is(err, model.ErrProviderUnavailable) || attempts != 1 {
+			t.Fatalf("first attempt %v", err)
+		}
 		err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
 		if !errors.Is(err, model.ErrProviderUnavailable) || attempts != 2 {
 			t.Fatalf("repeated expired token err=%v attempts=%d, want ErrProviderUnavailable after 2 attempts", err, attempts)
@@ -539,8 +557,13 @@ func TestAPNsExpiredProviderTokenEvictsAndRetriesOnce(t *testing.T) {
 	})
 }
 
-func TestAPNsRetryAfterClampedAndRespectsContext(t *testing.T) {
-	t.Run("stops inline retry when Retry-After exceeds maxBackoff", func(t *testing.T) {
+func TestAPNsRetryAfterWithoutInlineRetry(t *testing.T) {
+	for _, tc := range []struct {
+		header, reason string
+		delay          time.Duration
+	}{
+		{"1", "TooManyRequests", time.Second}, {"3600", "TooManyRequests", time.Hour}, {"1", "TooManyProviderTokenUpdates", 20 * time.Minute},
+	} {
 		client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 2)
 		client.cachedJWT = "synthetic"
 		client.jwtExpiry = time.Now().Add(time.Hour)
@@ -550,77 +573,19 @@ func TestAPNsRetryAfterClampedAndRespectsContext(t *testing.T) {
 			attempts++
 			return &http.Response{
 				StatusCode: http.StatusTooManyRequests,
-				Header:     http.Header{"Retry-After": []string{"3600"}},
-				Body:       io.NopCloser(strings.NewReader(`{"reason":"TooManyRequests"}`)),
+				Header:     http.Header{"Retry-After": []string{tc.header}},
+				Body:       io.NopCloser(strings.NewReader(`{"reason":"` + tc.reason + `"}`)),
 			}, nil
 		})
 
 		start := time.Now()
 		err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
 		elapsed := time.Since(start)
-		if !errors.Is(err, model.ErrProviderTransientRefusal) || attempts != 1 {
-			t.Fatalf("SendWithAdmission err=%v attempts=%d, want ErrProviderTransientRefusal after 1 attempt", err, attempts)
+		var hint *model.ProviderRetryAfter
+		if !errors.As(err, &hint) || hint.Time.Before(start.Add(tc.delay)) || attempts != 1 || elapsed > 500*time.Millisecond {
+			t.Fatalf("hint %v attempts %d elapsed %v", err, attempts, elapsed)
 		}
-		if elapsed > 500*time.Millisecond {
-			t.Fatalf("elapsed = %v, expected immediate refusal without waiting past inline cap", elapsed)
-		}
-	})
-
-	t.Run("honors Retry-After within maxBackoff", func(t *testing.T) {
-		client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 1)
-		client.cachedJWT = "synthetic"
-		client.jwtExpiry = time.Now().Add(time.Hour)
-
-		attempts := 0
-		client.httpClients[0].Transport = apnsTestRoundTripper(func(*http.Request) (*http.Response, error) {
-			attempts++
-			if attempts == 1 {
-				return &http.Response{
-					StatusCode: http.StatusTooManyRequests,
-					Header:     http.Header{"Retry-After": []string{"1"}},
-					Body:       io.NopCloser(strings.NewReader(`{"reason":"TooManyRequests"}`)),
-				}, nil
-			}
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
-		})
-
-		start := time.Now()
-		err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
-		elapsed := time.Since(start)
-		if err != nil || attempts != 2 {
-			t.Fatalf("SendWithAdmission err=%v attempts=%d, want nil and 2 attempts", err, attempts)
-		}
-		if elapsed < 900*time.Millisecond || elapsed > 2*time.Second {
-			t.Fatalf("elapsed = %v, expected Retry-After wait around 1s", elapsed)
-		}
-	})
-
-	t.Run("cancels during Retry-After wait", func(t *testing.T) {
-		client := NewClient(nil, "kid", "team", "com.example.app", false, "https://apns.example", 1, 1, 1)
-		client.cachedJWT = "synthetic"
-		client.jwtExpiry = time.Now().Add(time.Hour)
-
-		attempts := 0
-		client.httpClients[0].Transport = apnsTestRoundTripper(func(*http.Request) (*http.Response, error) {
-			attempts++
-			return &http.Response{
-				StatusCode: http.StatusTooManyRequests,
-				Header:     http.Header{"Retry-After": []string{"1"}},
-				Body:       io.NopCloser(strings.NewReader(`{"reason":"TooManyRequests"}`)),
-			}, nil
-		})
-
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-		defer cancel()
-		start := time.Now()
-		err := client.SendWithAdmission(ctx, "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
-		if !errors.Is(err, model.ErrProviderUnavailable) || attempts != 1 {
-			t.Fatalf("canceled Retry-After err=%v attempts=%d, want ErrProviderUnavailable after 1 attempt", err, attempts)
-		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("elapsed = %v, expected prompt cancellation", elapsed)
-		}
-	})
+	}
 }
 
 func TestAPNsSendLiveActivityBroadcastWithAdmission(t *testing.T) {
