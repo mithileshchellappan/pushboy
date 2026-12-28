@@ -40,48 +40,40 @@ jobs:
           fi
 
   package:
-    name: Package on Xcode 16
+    name: Package on Swift 6.0
     needs: changes
     if: needs.changes.outputs.sdk != 'false'
-    runs-on: macos-15-intel
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.0
+      options: --user 1001
     timeout-minutes: 20
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_16.0.app/Contents/Developer
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Run the package tests and build for iOS 15 devices
-        run: make check-ios
+      - name: Run the package tests
+        working-directory: sdk/ios
+        run: swift test -Xswiftc -warnings-as-errors
 
   ios:
     name: iOS on Xcode 26
     needs: changes
     if: needs.changes.outputs.sdk != 'false'
     runs-on: macos-26
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: sdk/ios
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Run the package tests and build for iOS 15 devices
+        run: make check-ios
       - name: Build a release for iOS devices
+        working-directory: sdk/ios
         run: xcodebuild build -scheme Pushboy -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
       - name: Run the tests on a simulator
+        working-directory: sdk/ios
         run: xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17' -parallel-testing-enabled NO
-
-  mutants:
-    name: Mutants
-    needs: changes
-    if: needs.changes.outputs.sdk != 'false'
-    runs-on: macos-15-intel
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
       - name: Install Muter
         working-directory: ${{ runner.temp }}
         run: |
@@ -94,7 +86,7 @@ jobs:
 
   result:
     name: iOS SDK
-    needs: [changes, package, ios, mutants]
+    needs: [changes, package, ios]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
