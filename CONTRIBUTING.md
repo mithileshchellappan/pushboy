@@ -16,7 +16,7 @@ npx --yes @redocly/cli@2.30.6 lint docs/openapi.yaml
 git diff --check
 ```
 
-Run `make hooks` once in a clone to use the tracked pre-commit hook. It runs `make check` and requires the disposable database. This sets the clone's `core.hooksPath` to `.githooks`.
+Run `make hooks` once in a clone to use the tracked pre-commit hook. It runs `make check`, which requires the disposable database, and `make check-ios` when the commit changes `sdk/ios`. This sets the clone's `core.hooksPath` to `.githooks`.
 
 CI allows new linters and removal of existing exclusions. Other changes to lint policy require an explicit update to the guard in CI. Any dead-code finding fails verification.
 
@@ -26,13 +26,18 @@ For the user send flow, set `PUSHBOY_SMOKE_KEY` and `PUSHBOY_SMOKE_OTHER_KEY` to
 
 For the CI container setup, use Docker Compose 2.24.4 or later with `compose.yaml` and `compose.ci.yaml`. The API is exposed at `http://127.0.0.1:18080`.
 
-For the iOS SDK, use a Mac. The package tests need Xcode 16 or later and the iPhone 17 simulator needs Xcode 26. The [SDK workflow](.github/workflows/ios-sdk.yml) runs both.
+### iOS SDK Verification
+
+Use a Mac. `make check-ios` runs the package tests and builds the SDK for iOS 15 devices. It needs Xcode 16 or later. The simulator tests need Xcode 26.
 
 ```bash
-cd sdk/ios
-swift test -Xswiftc -warnings-as-errors
-xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17'
+make check-ios
+cd sdk/ios && xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
+
+When you change the SDK's logic, also run `bash scripts/test-ios-mutants.sh`. It needs `jq` and [Muter 17](https://github.com/muter-mutation-testing/muter/releases/tag/17). It makes about a hundred small changes to a copy of the SDK, such as `==` to `!=` or a removed call, and expects the tests to fail for each one. Add a test for every mutant that survives.
+
+The [SDK workflow](.github/workflows/ios-sdk.yml) runs all three for every pull request that changes the SDK. Its `iOS SDK` check passes without them when the SDK did not change.
 
 The SDK tests and `TestIOSInstallationContract` replay the same [recorded exchanges](sdk/ios/Tests/PushboyTests/Fixtures/exchanges) against the SDK and the server router. Update the recording and both sides together.
 
@@ -62,7 +67,7 @@ Every SQL change needs a reason and before/after evidence in the PR, including e
 3. Exercise the changed behavior with dummy data. For API changes, start Pushboy against disposable PostgreSQL, call the affected routes over HTTP and pass returned IDs into subsequent calls where the workflow uses them. Check tenant isolation where relevant and rehearse changed migrations against a populated disposable database. For docs-only PRs, check the changed instructions and links. Record the tested commit SHA, what you ran, and the result in the PR.
 4. Read the diff line by line and remove redundancy, unnecessary helpers, and unnecessary comments. If cleanup or a later push changes behavior covered by the live check, rerun the affected paths and update the result and tested SHA.
 5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the full tested SHA and results under `## Verification` and link the bot’s completed Codex Review Summary comment. Saving the description reruns the [PR evidence checks](.github/workflows/pr-evidence.yml). The reviewed head check will fail until the current commit has a completed review with no unresolved findings and the summary is linked.
-6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit and the SQL performance evidence and push delivery latency checks to pass. For SDK changes, wait for the [SDK workflow](.github/workflows/ios-sdk.yml) too. When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
+6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit and the SQL performance evidence, push delivery latency and [iOS SDK](.github/workflows/ios-sdk.yml) checks to pass. When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
 
 ## Push delivery performance
 
