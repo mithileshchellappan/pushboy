@@ -39,9 +39,24 @@ func TestTenantHandoffCancellation(t *testing.T) {
 }
 
 func TestTenantRetriesRetainCapacityAndOrder(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testTenantRetries(t, false) })
+	t.Run("timed", func(t *testing.T) { testTenantRetries(t, true) })
+}
+
+func testTenantRetries(t *testing.T, timed bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	q := NewTenantPipeline(1, 2, func(n int) uuid.UUID { return uuid.UUID{byte(n / 10)} }, nil)
+	samples := 0
+	if timed {
+		started := time.Now()
+		q.ObserveWait = func(wait time.Duration) {
+			if wait < 0 || wait > time.Since(started) {
+				t.Fatalf("invalid queue wait %v", wait)
+			}
+			samples++
+		}
+	}
 	receive := func(item, attempt int) Delivery[int] {
 		t.Helper()
 		d, err := q.Receive(ctx)
@@ -81,6 +96,9 @@ func TestTenantRetriesRetainCapacityAndOrder(t *testing.T) {
 		if err := receive(item, attempt).Ack(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if timed && samples != 6 {
+		t.Fatalf("got %d waits, want four submissions and two retries", samples)
 	}
 }
 

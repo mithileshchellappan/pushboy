@@ -1,20 +1,32 @@
+include "sample";
+
 def median:
   sort | length as $n | (.[(($n-1)/2 | floor)] + .[($n/2 | floor)]) / 2;
 
-if ($base | length) != $rounds or ($head | length) != $rounds then error("Missing performance results") end |
-($ARGS.named.scenario == "pr") as $pr |
-if $pr and ($rounds < 4 or $rounds % 2 != 0) then error("PR comparisons require at least four balanced pairs") end |
+def samples($runs; $side; $arrival):
+  $runs | map(select(.arrival == $arrival)) |
+  if length != $rounds then error("Missing performance results for \($arrival) \($side)") end |
+  if any(to_entries[]; .key + 1 != .value.round or .value.side != $side) then error("Unpaired results") end |
+  if any(.[]; valid_sample(false) | not)
+  then error("Missing, instrumented or invalid latency measurements for \($arrival) \($side)") end |
+  map(.metrics);
+
+($scenario == "pr") as $pr |
+($pr or $scenario == "calibration") as $pr_scale |
+if $pr_scale and ($rounds < 4 or $rounds % 2 != 0) then error("PR workloads require at least four balanced pairs") end |
 if $pr and $base_sha == $head_sha then error("PR comparisons require distinct commits") end |
-($base[0] | keys) as $metrics |
-if ($metrics | length) == 0 or any(($base + $head)[];
-  type != "object" or keys != $metrics or any(.[]; type != "number" or isnan or (isfinite | not) or . < 0))
-then error("Missing or invalid latency measurements") end |
+if $scenario == "calibration" and $base_sha != $head_sha then error("Calibration requires the same commit on both sides") end |
+(if $pr_scale then ["mixed","fixed"] else [$scenario] end) as $arrivals |
+if any([$base,$head][]; length != $rounds * ($arrivals | length)) then error("Missing performance results") end |
 ($base_sha == $head_sha) as $calibration |
-[$metrics[] as $metric |
+[$arrivals[] as $arrival |
+  samples($base; "base"; $arrival) as $base |
+  samples($head; "head"; $arrival) as $head |
+  metrics[] as $metric |
   [range($rounds) as $i | ($head[$i][$metric] - $base[$i][$metric])] as $deltas |
   ($deltas | median) as $change |
   ($base | map(.[$metric]) | median) as $baseline |
-  {metric: $metric, base_ms: $baseline,
+  {arrival:$arrival, metric: $metric, base_ms: $baseline,
    candidate_ms: ($head | map(.[$metric]) | median), paired_ms: $deltas, median_change_ms: $change,
    result: (if $calibration then "calibration"
             elif $change <= 0 then "pass"

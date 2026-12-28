@@ -39,6 +39,7 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
 | `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |
+| `PUSHBOY_PERF` | `0` | Set to `1` to print aggregate diagnostics to stdout on graceful shutdown. Reports mean push queue waits and provider HTTP response time, cumulative database pool wait, allocation count and allocated bytes. A mean of −1 indicates no samples. |
 | `LA_WORKER_COUNT` | `5` | Live Activity fanout workers. |
 | `LA_SENDER_COUNT` | `300` | Live Activity sender workers. |
 | `LA_JOB_QUEUE_SIZE` | `1000` | Buffer for pending Live Activity jobs. |
