@@ -527,6 +527,14 @@ func TestPostgresPushSkippedSelectionAcrossRanges(t *testing.T) {
 		if _, err := store.RegisterPush(ctx, tenant, second.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: "replacement", ExpectedRegistrationID: &old.ID, ExpectedRegistrationVersion: old.RegistrationVersion}); err != nil {
 			t.Fatal(err)
 		}
+		other, err := store.CreateTenantUserJob(ctx, tenant, late, &model.NotificationPayload{Title: "Independent"}, PushSchedule{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		active, _ := claimScanBatch(t, store, tenant, other.ID)
+		targets := reserveTargets(t, store, active, 500, 50, 2)
+		acceptTargets(t, store, active, targets)
+		finishBatch(t, store, active)
 	}
 	if final, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || final.SkippedCount != 2 || final.TotalCount != 2 || final.Coverage != "complete" {
 		t.Fatalf("duplicate selection %+v %v", final, err)

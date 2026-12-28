@@ -58,6 +58,11 @@ CREATE TABLE push_windows (
     FOREIGN KEY (job_id, tenant_id, ordinal) REFERENCES push_batches ON DELETE CASCADE
 );
 
+CREATE FUNCTION push_window_keys(text, bytea[]) RETURNS bytea[] IMMUTABLE STRICT COST 9000 LANGUAGE SQL AS $$
+    SELECT array_agg(uuid_send($1::uuid) || key) FROM unnest($2) x(key)
+$$;
+CREATE INDEX push_windows_keys_idx ON push_windows USING gin (push_window_keys(job_id, keys)) WITH (fastupdate=off);
+
 CREATE TABLE push_exceptions (
     job_id text NOT NULL,
     tenant_id uuid NOT NULL,

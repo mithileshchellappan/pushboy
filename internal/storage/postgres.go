@@ -24,7 +24,6 @@ type PostgresStore struct {
 	scanSlots     dbSlots
 	pushSlots     dbSlots
 	pushRange     preparedStatement
-	pushPage      preparedStatement
 	pushTargets   preparedStatement
 	pushAdmission preparedStatement
 }
@@ -262,5 +261,5 @@ func (s *PostgresStore) PoolStats() sql.DBStats {
 }
 
 func (s *PostgresStore) Close() error {
-	return errors.Join(s.subscribe.close(), s.pushRange.close(), s.pushPage.close(), s.pushTargets.close(), s.pushAdmission.close(), s.db.Close())
+	return errors.Join(s.subscribe.close(), s.pushRange.close(), s.pushTargets.close(), s.pushAdmission.close(), s.db.Close())
 }

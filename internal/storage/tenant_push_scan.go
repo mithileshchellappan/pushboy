@@ -110,10 +110,14 @@ const insertPushPage = `
             uuid_send(d.device_id) AS device_key,
             uuid_send(p.id) || d.token_fingerprint AS endpoint_key
         FROM page d JOIN routes p ON p.id=d.provider_config_id
+    ), wanted AS MATERIALIZED (
+        SELECT unnest(ARRAY[device_key,endpoint_key]) AS key FROM candidates_with_keys
+    ), possible AS MATERIALIZED (
+        SELECT job_id,tenant_id,keys FROM push_windows
+        WHERE push_window_keys(job_id,keys) && ARRAY(SELECT uuid_send($2::text::uuid)||key FROM wanted)
     ), seen AS MATERIALIZED (
-        SELECT key FROM push_windows CROSS JOIN LATERAL unnest(keys) k(key)
-        WHERE tenant_id=$1 AND job_id=$2
-        AND key IN (SELECT unnest(ARRAY[device_key,endpoint_key]) FROM candidates_with_keys)
+        SELECT key FROM possible CROSS JOIN LATERAL unnest(keys) k(key)
+        WHERE tenant_id=$1 AND job_id=$2 AND key IN (SELECT key FROM wanted)
     ), selected AS MATERIALIZED (
         SELECT * FROM candidates_with_keys WHERE device_key NOT IN (SELECT key FROM seen)
             AND endpoint_key NOT IN (SELECT key FROM seen)
@@ -152,10 +156,6 @@ func (s *PostgresStore) ReserveTenantPush(ctx context.Context, b model.PushBatch
 	}
 	defer s.pushSlots.release()
 	lock, err := s.pushRange.prepare(ctx, s.db, lockPushRange)
-	if err != nil {
-		return PushReservation{}, err
-	}
-	page, err := s.pushPage.prepare(ctx, s.db, insertPushPage)
 	if err != nil {
 		return PushReservation{}, err
 	}
@@ -240,7 +240,7 @@ func (s *PostgresStore) ReserveTenantPush(ctx context.Context, b model.PushBatch
 				if err != nil {
 					return PushReservation{}, err
 				}
-				err = tx.StmtContext(ctx, page).QueryRowContext(ctx, tenant, job, r.user, r.topic, r.generation, r.cursorUser, r.cursorDevice,
+				err = tx.QueryRowContext(ctx, insertPushPage, tenant, job, r.user, r.topic, r.generation, r.cursorUser, r.cursorDevice,
 					min(500, limit), r.lower, r.upper, routes,
 					r.os, r.provider, b.Ordinal, id, b.RetryLimit).Scan(&n, &total, &nextUser, &nextDevice, &r.last)
 				if err != nil {

@@ -20,6 +20,7 @@ SELECT id::text, job_id, tenant_id, coalesce((SELECT t.id FROM tokens t WHERE t.
 FROM push_exceptions e;
 
 DROP TABLE push_exceptions, push_windows;
+DROP FUNCTION push_window_keys(text, bytea[]);
 DROP INDEX push_batches_due_idx, publish_jobs_repair_idx;
 CREATE INDEX publish_jobs_tenant_active_idx
     ON publish_jobs (COALESCE(scheduled_at, created_at), id)
