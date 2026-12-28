@@ -153,10 +153,12 @@ var sqlComment = regexp.MustCompile(`--|/\*`)
 
 var hunk = regexp.MustCompile(`(?m)^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@`)
 var runBlock = regexp.MustCompile(`^(- +)?run:\s*[|>]`)
-var shellToken = regexp.MustCompile(`<<<|<<-?[ \t]*['"]?([A-Za-z_]\w*)['"]?|\\.|['"#]`)
+var shellToken = regexp.MustCompile(`\(\(|\)\)|<<<|<<-?|\\.|['"#]`)
+var heredocWord = regexp.MustCompile(`^[ \t]*['"]?([A-Za-z_]\w*)`)
 
 type shellLiteral struct {
-	quote, heredoc string
+	quote, heredoc  string
+	arithmeticDepth int
 }
 
 func (s *shellLiteral) hasComment(line string) bool {
@@ -166,15 +168,21 @@ func (s *shellLiteral) hasComment(line string) bool {
 		}
 		return false
 	}
-	for _, match := range shellToken.FindAllStringSubmatchIndex(line, -1) {
+	for _, match := range shellToken.FindAllStringIndex(line, -1) {
 		word := line[match[0]:match[1]]
 		switch {
 		case s.quote != "":
 			if word == s.quote {
 				s.quote = ""
 			}
-		case match[2] >= 0:
-			s.heredoc = line[match[2]:match[3]]
+		case word == "((":
+			s.arithmeticDepth++
+		case word == "))" && s.arithmeticDepth > 0:
+			s.arithmeticDepth--
+		case (word == "<<" || word == "<<-") && s.arithmeticDepth == 0:
+			if delimiter := heredocWord.FindStringSubmatch(line[match[1]:]); delimiter != nil {
+				s.heredoc = delimiter[1]
+			}
 		case word == "'" || word == "\"":
 			s.quote = word
 		case word == "#" && (match[0] == 0 || line[match[0]-1] == ' ' || line[match[0]-1] == '\t'):

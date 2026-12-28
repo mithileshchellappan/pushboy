@@ -190,6 +190,13 @@ grep -q 'code comment' <<< "$output"
 printf '%s\n' 'run: psql -c "SELECT id FROM users"' > .github/workflows/report.yml
 git commit -qam query
 reject '' Why
+printf '%s\n' "n=\$((1 << shift))" '# hidden by an arithmetic shift' 'shift' >> helper.sh
+git commit -qam arithmetic
+if output=$(check_pr </dev/null 2>&1); then echo "Missed a comment following an arithmetic shift"; exit 1; fi
+grep -q 'code comment' <<< "$output"
+printf '%s\n' "echo 'cat <<SUMMARY'" >> helper.sh
+git commit -qam quoted
+check_pr </dev/null
 for bad in '# new comment' 'echo running # inline' '# shellcheck disable=SC2086' '# https://example.com/guide more'; do
   echo "$bad" >> helper.sh
   git commit -qam comment
