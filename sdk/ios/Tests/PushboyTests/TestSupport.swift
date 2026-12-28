@@ -85,8 +85,8 @@ actor Gate {
     func pause() async {
         guard !isOpen else { return }
         let limit = Task {
-            try await Task.sleep(nanoseconds: 10_000_000_000)
-            Issue.record("Nobody opened the gate within 10 seconds")
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            Issue.record("Nobody opened the gate within 5 seconds")
             release()
         }
         defer { limit.cancel() }
