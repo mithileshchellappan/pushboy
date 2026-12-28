@@ -307,7 +307,9 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 		discard  bool
 		eligible bool
 		keepOpen bool
+		stop     bool
 	}{
+		{name: "sibling failed", update: "SELECT FROM devices WHERE tenant_id=$1 AND id=$2 FOR UPDATE", args: []string{"device"}, stop: true},
 		{name: "ownership changed", update: changeOwner, args: []string{"device", "owner"}},
 		{name: "stalled switch", update: changeOwner, args: []string{"device", "owner"}, keepOpen: true},
 		{name: "ownership rollback", update: changeOwner, args: []string{"device", "owner"}, discard: true},
@@ -334,11 +336,28 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			job, err := store.CreateTenantUserJob(ctx, tenant, device.UID, &model.NotificationPayload{Title: "Test"}, PushSchedule{})
+			if _, err := store.CreateTenantTopic(ctx, tenant, "checks", "Checks"); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SetTenantTopicMembership(ctx, tenant, device.UID, "checks", TopicMembershipLaneNormal, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.ExecContext(ctx, "UPDATE topic_subscriber_counts SET subscribers=129 WHERE tenant_id=$1", tenant); err != nil {
+				t.Fatal(err)
+			}
+			job, err := store.CreateTenantTopicJob(ctx, tenant, "checks", &model.NotificationPayload{Title: "Test"}, PushSchedule{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, _ := claimScanBatch(t, store, tenant, job.ID)
+			plan, err := store.PlanTenantPush(ctx, tenant, job.ID)
+			if err != nil || len(plan.Ordinals) != 2 {
+				t.Fatalf("expected two ranges: %v %v", plan, err)
+			}
+			b := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: job.ID}, Ordinal: int(device.UID[0] >> 7), RouteVersions: plan.RouteVersions}
+			b.Generation, err = store.ClaimTenantPushBatch(ctx, b, time.Minute)
+			if err != nil || b.Generation != 1 {
+				t.Fatalf("claim %d %v", b.Generation, err)
+			}
 			r := reserveTargets(t, store, b, 500, 1, 1)
 
 			change, err := store.db.BeginTx(ctx, nil)
@@ -384,6 +403,22 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				case <-wait.C:
+				}
+			}
+			if tt.stop {
+				sibling := b
+				sibling.Ordinal = 1 - b.Ordinal
+				if epoch, err := store.ClaimTenantPushBatch(ctx, sibling, time.Minute); err != nil || epoch != 1 {
+					t.Fatalf("sibling %d %v", epoch, err)
+				}
+				if _, err := store.db.ExecContext(ctx, "UPDATE push_batches SET page_failures=2 WHERE tenant_id=$1 AND job_id=$2 AND ordinal=$3", tenant, job.ID, sibling.Ordinal); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.RecordTenantPushBatchFailure(ctx, sibling, 1); err != nil {
+					t.Fatal(err)
+				}
+				if j, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || j.Status != model.NotificationJobStatusFailed {
+					t.Fatalf("sibling did not stop job: %+v %v", j, err)
 				}
 			}
 			if tt.keepOpen {

@@ -307,3 +307,34 @@ func TestPostgresRecoverySkipsLeasedRanges(t *testing.T) {
 		t.Fatalf("healthy range displaced the lost job: %v, %v", jobs, err)
 	}
 }
+
+func TestPostgresPushRecoveryLimitsDistinctJobs(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	if _, err := store.CreateTenantTopic(ctx, tenant, "due", "Due"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO topic_subscriber_counts(tenant_id,topic_id,shard,subscribers) VALUES($1,'due',0,129)`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.CreateTenantTopicJob(ctx, tenant, "due", &model.NotificationPayload{Title: "Two due"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := store.PlanTenantPush(ctx, tenant, a.ID); err != nil || len(p.Ordinals) != 2 {
+		t.Fatalf("older ranges %v %v", p, err)
+	}
+	uid := enrollScanDevices(t, store, tenant, 1)
+	b, err := store.CreateTenantUserJob(ctx, tenant, uid, &model.NotificationPayload{Title: "One due"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := store.PlanTenantPush(ctx, tenant, b.ID); err != nil || len(p.Ordinals) != 1 {
+		t.Fatalf("later range %v %v", p, err)
+	}
+	jobs, err := store.GetRecoverableTenantPushJobs(ctx, 0, 2, a.ID)
+	if err != nil || len(jobs) != 2 || jobs[0].ID != a.ID || jobs[1].ID != b.ID {
+		t.Fatalf("two due jobs, got %v %v", jobs, err)
+	}
+}

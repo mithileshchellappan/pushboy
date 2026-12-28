@@ -175,6 +175,12 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 		t.Fatalf("create tenant user: %v", err)
 	}
 
+	if _, err := store.db.ExecContext(ctx, `
+        WITH archive AS (INSERT INTO users (id) VALUES ($1) RETURNING id)
+        INSERT INTO publish_jobs (id,user_id,payload,status,scheduled_at,total_count,success_count,failure_count,created_at)
+        SELECT 'pre-tenant',id,'{}','SCHEDULED',now()-interval '2 hours',0,0,0,now() FROM archive`, user.UID.String()); err != nil {
+		t.Fatal(err)
+	}
 	totalJobs := ScheduledJobsBatchLimit + 2
 	past := time.Now().UTC().Add(-time.Minute)
 	if _, err := store.db.ExecContext(ctx, `
@@ -205,6 +211,10 @@ func TestPostgresGetScheduledJobsLimitsBatchSize(t *testing.T) {
 	}
 	if _, found, err := store.NextScheduledPush(ctx); err != nil || found {
 		t.Fatalf("promoted jobs still scheduled: found %t, error %v", found, err)
+	}
+	var legacyStatus model.NotificationJobStatus
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM publish_jobs WHERE tenant_id IS NULL AND id='pre-tenant'`).Scan(&legacyStatus); err != nil || legacyStatus != model.NotificationJobStatusScheduled {
+		t.Fatalf("unassigned schedule = %s %v", legacyStatus, err)
 	}
 	future := time.Now().Add(time.Hour)
 	if _, err := store.CreateTenantUserJob(ctx, tenantID, user.UID, &model.NotificationPayload{Title: "Later"}, PushSchedule{ScheduledAt: &future}); err != nil {

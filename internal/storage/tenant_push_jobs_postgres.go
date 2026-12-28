@@ -75,14 +75,12 @@ func (s *PostgresStore) createTenantPushJob(ctx context.Context, tenantID uuid.U
             SELECT uid, NULL::text AS topic_id, NULL::uuid AS generation FROM target_user
             UNION ALL
             SELECT NULL::uuid, id, push_generation FROM target_topic
-        ), accepted AS (
-            INSERT INTO publish_jobs (id, tenant_id, user_uid, tenant_topic_id, topic_generation, payload, status,
+        )
+        INSERT INTO publish_jobs (id, tenant_id, user_uid, tenant_topic_id, topic_generation, payload, status,
                 total_count, success_count, failure_count, created_at, scheduled_at, expires_at, scan_complete)
             SELECT $4, a.id, target.uid, target.topic_id, target.generation, $5, $6, 0, 0, 0, clock_timestamp(), $7, $8, false
             FROM target JOIN tenants a ON a.id = $1 AND a.disabled_at IS NULL
-            RETURNING id, tenant_id, status, created_at
-        )
-        SELECT created_at FROM accepted`, tenantID, userUID, topicID, jobID, payloadJSON, status,
+            RETURNING created_at`, tenantID, userUID, topicID, jobID, payloadJSON, status,
 		optionalTime(schedule.ScheduledAt), optionalTime(schedule.ExpiresAt)).Scan(&job.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, Errors.NotFound
@@ -256,7 +254,7 @@ func (s *PostgresStore) GetRecoverableTenantPushJobs(ctx context.Context, minAge
             UNION ALL
             (SELECT job_id,tenant_id,greatest(available_at,lease_until) FROM push_batches
              WHERE NOT complete AND greatest(available_at,lease_until)<=statement_timestamp()
-             ORDER BY greatest(available_at,lease_until),job_id LIMIT $1)
+             ORDER BY greatest(available_at,lease_until),job_id LIMIT $1 * 256)
         )
         SELECT j.id,j.payload,j.tenant_id
         FROM (SELECT tenant_id,id,min(due_at) due_at FROM due GROUP BY tenant_id,id) d

@@ -598,3 +598,52 @@ func TestPostgresPushAdmittedBeforeExpiry(t *testing.T) {
 		t.Fatalf("last acceptance %+v %v", j, err)
 	}
 }
+
+func TestPostgresPushSkippedWindowCommitReplyLost(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	uid := enrollScanDevices(t, store, tenant, 129)
+	if _, err := store.db.ExecContext(ctx, "UPDATE provider_configs SET enabled=false WHERE tenant_id=$1", tenant); err != nil {
+		t.Fatal(err)
+	}
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "active-project")
+	if _, err := store.db.ExecContext(ctx, `
+        UPDATE tokens SET provider_config_id=$2 WHERE tenant_id=$1 AND device_id=(
+            SELECT id FROM devices WHERE tenant_id=$1 AND user_uid=$3 ORDER BY id DESC LIMIT 1)`, tenant, route, uid); err != nil {
+		t.Fatal(err)
+	}
+	j, err := store.CreateTenantUserJob(ctx, tenant, uid, &model.NotificationPayload{Title: "Skipped window"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := claimScanBatch(t, store, tenant, j.ID)
+	id := uuid.New()
+	reserve := func() PushReservation {
+		t.Helper()
+		r, err := store.ReserveTenantPush(ctx, b, id, 128, 50)
+		if err != nil || r.Done {
+			t.Fatalf("reservation %+v %v", r, err)
+		}
+		return r
+	}
+	if r := reserve(); len(r.Targets) != 0 {
+		t.Fatal("disabled route sent")
+	}
+	if retried := reserve(); len(retried.Targets) != 0 || retried.ID != id {
+		t.Fatalf("replayed empty window advanced: %+v", retried)
+	}
+	id = uuid.New()
+	r := reserve()
+	if len(r.Targets) != 1 || r.Targets[0].ProviderRef.RouteID != route {
+		t.Fatalf("reservation after lost reply %+v", r)
+	}
+	if retried := reserve(); !reflect.DeepEqual(retried, r) {
+		t.Fatal("replaced a live reservation")
+	}
+	acceptTargets(t, store, b, r)
+	finishBatch(t, store, b)
+	if got, err := store.GetTenantJob(ctx, tenant, j.ID); err != nil || got.TotalCount != 129 || got.SkippedCount != 128 || got.SuccessCount != 1 || got.Coverage != "complete" {
+		t.Fatalf("final job %+v %v", got, err)
+	}
+}

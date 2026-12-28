@@ -181,7 +181,7 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 	waiting := ctx
 	if payload != nil && payload.ExpiresAt != nil {
 		var cancel context.CancelFunc
-		waiting, cancel = context.WithDeadline(ctx, *payload.ExpiresAt)
+		waiting, cancel = context.WithDeadlineCause(ctx, *payload.ExpiresAt, model.ErrProviderAdmission)
 		defer cancel()
 	}
 	var bearer *oauth2.Token
@@ -190,13 +190,16 @@ func (c *Client) sendMessageWithAdmission(ctx context.Context, message FcmMessag
 			var err error
 			bearer, err = c.accessToken(waiting)
 			if err != nil {
+				if waiting.Err() != nil {
+					return context.Cause(waiting)
+				}
 				return err
 			}
 		}
 		select {
 		case c.sem <- struct{}{}:
 		case <-waiting.Done():
-			return waiting.Err()
+			return context.Cause(waiting)
 		}
 		if bearer == nil || (bearer.Valid() && c.oauthToken.Load() == bearer) {
 			break

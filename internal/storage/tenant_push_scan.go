@@ -180,6 +180,9 @@ func (s *PostgresStore) ReserveTenantPush(ctx context.Context, b model.PushBatch
 		return PushReservation{}, fmt.Errorf("lock push range: %w", err)
 	}
 	result := PushReservation{ID: id, ExpiresAt: r.expires}
+	if !r.window.Valid && r.reservation.UUID == id {
+		return result, nil
+	}
 	if r.window.Valid {
 		valid, err := validPushWindow(ctx, tx, b)
 		if err != nil {
@@ -248,6 +251,7 @@ func (s *PostgresStore) ReserveTenantPush(ctx context.Context, b model.PushBatch
                 UPDATE push_batches SET window_id=CASE WHEN $5>0 THEN $4::uuid END, next_uid=$7, next_device=$8,
                     window_signature=(SELECT signature FROM push_windows WHERE tenant_id=$1 AND job_id=$2 AND ordinal=$3 AND id=$4),
                     last_window=$9, scanned=scanned OR ($5=0 AND $9),
+                    reservation_id=$4,reservation_generation=NULL,
                     cursor_uid=CASE WHEN $5=0 THEN $7 ELSE cursor_uid END,
                     cursor_device=CASE WHEN $5=0 THEN $8 ELSE cursor_device END,
                     page_failures=0,total_count=total_count+$6,
@@ -258,7 +262,7 @@ func (s *PostgresStore) ReserveTenantPush(ctx context.Context, b model.PushBatch
 				return PushReservation{}, err
 			}
 			if n == 0 {
-				return PushReservation{}, tx.Commit()
+				return result, tx.Commit()
 			}
 			r.reserved = strings.Repeat("0", n)
 		}
@@ -320,20 +324,17 @@ const readPushTargets = `
 
 const tenantPushAdmissionSelect = `
     WITH recipient AS MATERIALIZED (
-        SELECT $7::jsonb AS v,b.tenant_id,b.lease_until,j.expires_at,j.tenant_topic_id,j.payload->>'os' AS target_os
+        SELECT $7::jsonb AS v,b.tenant_id,b.lease_until
         FROM push_batches b JOIN push_windows w USING (job_id,tenant_id,ordinal)
-        JOIN publish_jobs j ON j.tenant_id=b.tenant_id AND j.id=b.job_id
         WHERE b.tenant_id=$1 AND b.job_id=$2 AND b.ordinal=$3 AND b.generation=$4 AND b.reservation_generation=$4
             AND b.reservation_id=$5 AND b.window_id=w.id AND w.signature=b.window_signature AND NOT b.complete
-            AND j.completed_at IS NULL AND j.payload<>'null'::jsonb AND j.status IN ('QUEUED','IN_PROGRESS','DISPATCHED')
             AND CASE WHEN $6 BETWEEN 0 AND bit_length(b.reserved)-1 THEN get_bit(b.reserved,$6)=1 AND get_bit(b.settled,$6)=0 ELSE false END
         FOR SHARE OF b
     ), installation AS MATERIALIZED (
-        SELECT r.* FROM recipient r
+        SELECT r.*,d.os FROM recipient r
         JOIN users u ON u.tenant_id=r.tenant_id AND u.uid=(v->>'uid')::uuid AND u.deleted_at IS NULL
         JOIN devices d ON d.tenant_id=r.tenant_id AND d.id=(v->>'device_id')::uuid AND d.user_uid=u.uid
             AND d.ownership_version=(v->>'ownership_version')::bigint AND d.retired_at IS NULL
-            AND (r.target_os IS NULL OR lower(d.os)=r.target_os)
         FOR SHARE OF u,d
     ), registration AS MATERIALIZED (
         SELECT i.*,t.token,t.platform,t.registration_version FROM installation i
@@ -341,15 +342,19 @@ const tenantPushAdmissionSelect = `
             AND t.registration_id=(v->>'registration_id')::uuid AND t.provider_config_id=(v->>'provider_config_id')::uuid
             AND (v->>'registration_version')::bigint BETWEEN coalesce(t.registration_activation_version,t.registration_version) AND t.registration_version
             AND t.superseded_at IS NULL AND NOT t.is_deleted
-        WHERE i.tenant_topic_id IS NULL OR EXISTS (SELECT FROM user_topic_subscriptions m
-            WHERE m.tenant_id=i.tenant_id AND m.topic_id=i.tenant_topic_id AND m.user_uid=(v->>'uid')::uuid
-                AND m.normal_membership_id=(v->>'membership')::uuid AND m.normal_subscribed_at IS NOT NULL FOR SHARE OF m)
         FOR SHARE OF t
     ), admitted AS MATERIALIZED (
-        SELECT t.token,t.platform,p.id,p.credential_version,t.registration_version,t.lease_until,t.expires_at
+        SELECT t.token,t.platform,p.id,p.credential_version,t.registration_version,t.lease_until,j.expires_at
         FROM registration t JOIN provider_configs p ON p.tenant_id=$1 AND p.id=(v->>'provider_config_id')::uuid
             AND p.provider=t.platform AND p.credential_version=(v->>'credential_version')::bigint AND p.enabled AND NOT p.authorization_failed
-        JOIN tenants a ON a.id=p.tenant_id AND a.disabled_at IS NULL FOR SHARE OF p,a
+        JOIN tenants a ON a.id=p.tenant_id AND a.disabled_at IS NULL
+        JOIN publish_jobs j ON j.tenant_id=t.tenant_id AND j.id=$2
+        WHERE j.completed_at IS NULL AND j.payload<>'null'::jsonb AND j.status IN ('QUEUED','IN_PROGRESS','DISPATCHED')
+            AND (j.payload->>'os' IS NULL OR lower(t.os)=j.payload->>'os')
+            AND (j.tenant_topic_id IS NULL OR EXISTS (SELECT FROM user_topic_subscriptions m
+                WHERE m.tenant_id=t.tenant_id AND m.topic_id=j.tenant_topic_id AND m.user_uid=(v->>'uid')::uuid
+                    AND m.normal_membership_id=(v->>'membership')::uuid AND m.normal_subscribed_at IS NOT NULL FOR SHARE OF m))
+        FOR SHARE OF p,a,j
     )
     SELECT token,platform,id,credential_version,registration_version,coalesce(expires_at<=clock_timestamp(),false)
     FROM admitted WHERE lease_until>clock_timestamp()`

@@ -67,17 +67,18 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected := map[string]bool{}
+	expected := map[string]uuid.UUID{}
 	for i := 1; i <= 3; i++ {
 		device, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), storage.InstallationObservations{}, &user.UID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		token := fmt.Sprintf("%064x", i)
-		if _, err := store.RegisterPush(ctx, tenant, device.ID, storage.TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route.ID, Token: token}); err != nil {
+		reg, err := store.RegisterPush(ctx, tenant, device.ID, storage.TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route.ID, Token: token})
+		if err != nil {
 			t.Fatal(err)
 		}
-		expected["/3/device/"+token] = true
+		expected["/3/device/"+token] = reg.ID
 	}
 	router := New(store, newTenantJobQueue(1), nil, providers).setupRouter()
 	request := func(method, path, body string, want int, result any) {
@@ -102,6 +103,7 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 
 	var mu sync.Mutex
 	calls := 0
+	var interruptedRegistration uuid.UUID
 	interrupted := make(chan struct{})
 	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
@@ -113,8 +115,11 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 		mu.Lock()
 		calls++
 		n := calls
-		if !expected[r.URL.Path] || r.Method != "POST" || r.Header.Get("apns-topic") != appID {
+		if expected[r.URL.Path] == uuid.Nil || r.Method != "POST" || r.Header.Get("apns-topic") != appID {
 			t.Errorf("wrong or duplicate APNs identity on request %d", n)
+		}
+		if n == 2 {
+			interruptedRegistration = expected[r.URL.Path]
 		}
 		delete(expected, r.URL.Path)
 		mu.Unlock()
@@ -215,7 +220,7 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 	apns.Close()
 	var exceptions listResponse[storage.TenantJobReceipt]
 	request("GET", "notifications/"+jobID+"/receipts", "", http.StatusOK, &exceptions)
-	if len(exceptions.Items) != 1 || exceptions.Items[0].Status != model.DeliveryStatusUnknown || exceptions.HasMore {
+	if len(exceptions.Items) != 1 || exceptions.Items[0].RegistrationID != interruptedRegistration || exceptions.Items[0].Status != model.DeliveryStatusUnknown || exceptions.HasMore {
 		t.Fatalf("exceptions = %+v", exceptions)
 	}
 	var count int

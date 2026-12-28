@@ -792,3 +792,24 @@ func TestFCMNotificationPayloadLimitAndRetry(t *testing.T) {
 		t.Fatalf("oversize FCM payload = %v, %d attempts, %d admissions", err, attempts, checks)
 	}
 }
+
+func TestFCMExpiryWaitingForCapacity(t *testing.T) {
+	client := newClient("project", 1, 1)
+	client.oauthGate = make(chan struct{}, 1)
+	client.loadToken = func(context.Context) (*oauth2.Token, error) { return &oauth2.Token{AccessToken: "synthetic"}, nil }
+	client.sem <- struct{}{}
+	client.httpClients[0].Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("expired request reached provider")
+		return nil, nil
+	})
+	expires := time.Now().Add(25 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := client.SendWithAdmission(ctx, "device", &model.NotificationPayload{ExpiresAt: &expires}, func(context.Context) error {
+		t.Fatal("expired request admitted")
+		return nil
+	})
+	if !errors.Is(err, model.ErrProviderAdmission) || ctx.Err() != nil {
+		t.Fatalf("expiry before admission = %v", err)
+	}
+}

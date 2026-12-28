@@ -149,6 +149,7 @@ func TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite(t *testing.T) {
 		claimError error
 		writeError error
 	}{
+		{"reservation reply lost", driver.ErrBadConn, nil},
 		{"driver disconnect", driver.ErrBadConn, driver.ErrBadConn},
 		{"temporary DNS and aborted connection", &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "server misbehaving", IsTemporary: true}},
 			&net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.ECONNABORTED}}},
@@ -161,7 +162,11 @@ func TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite(t *testing.T) {
 			store.writeError = tt.writeError
 			routes := &fakeTenantPushRoutes{}
 			store.run(t, task, routes)
-			if store.claimCalls != 2 || store.writeCalls != 2 || routes.calls != 1 || store.written.Status != model.DeliveryStatusSuccess {
+			wantWrites := 1
+			if tt.writeError != nil {
+				wantWrites++
+			}
+			if store.claimCalls != 2 || store.writeCalls != wantWrites || routes.calls != 1 || store.written.Status != model.DeliveryStatusSuccess {
 				t.Fatalf("reservations=%d checkpoints=%d sends=%d result=%v", store.claimCalls, store.writeCalls, routes.calls, store.written)
 			}
 		})
@@ -286,16 +291,6 @@ func TestBatchRenewsWhileBackpressuredAndStopsOnLeaseLoss(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || renewals != 2 {
 		t.Fatalf("blocked offer ended with error=%v after %d renewals", err, renewals)
-	}
-}
-
-func TestFanoutRecoversReservationAfterLostCommitReply(t *testing.T) {
-	b, s := newTenantPushWorkerFixture()
-	s.claimError = driver.ErrBadConn
-	routes := &fakeTenantPushRoutes{}
-	s.run(t, b, routes)
-	if s.claimCalls != 2 || routes.calls != 1 || s.writeCalls != 1 || s.written.Status != model.DeliveryStatusSuccess {
-		t.Fatalf("store %+v sends %d", s, routes.calls)
 	}
 }
 
