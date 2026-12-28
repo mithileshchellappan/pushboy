@@ -629,7 +629,21 @@ func TestPostgresPushCheckpointUpgradeAndRollback(t *testing.T) {
 		}
 		return j.ID
 	}
-	historical, queued := makeJob(), makeJob()
+	historical, queued, previous := makeJob(), makeJob(), makeJob()
+	if _, err := db.ExecContext(ctx, `UPDATE publish_jobs SET scan_complete=true WHERE id=$1`, previous); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"QUEUED", "SCHEDULED"} {
+		if _, err := db.ExecContext(ctx, `UPDATE publish_jobs SET status=$2,scheduled_at=CASE WHEN $2='SCHEDULED' THEN now()+interval '1 hour' END WHERE id=$1`, previous, status); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareSchema(db, true); err == nil || !strings.Contains(err.Error(), "drain selected") {
+			t.Fatalf("reopened %s selection without ranges: %v", status, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE publish_jobs SET status='COMPLETED',scheduled_at=NULL,completed_at=now() WHERE id=$1`, previous); err != nil {
+		t.Fatal(err)
+	}
 	oldID := uuid.NewString()
 	if _, err := db.ExecContext(ctx, `INSERT INTO delivery_receipts(id,job_id,token_id,tenant_id,device_id,ownership_version,registration_id,registration_version,provider_config_id,credential_version,status,dispatched_at,claim_id,claimed_at)
  SELECT $1,$2,id,tenant_id,device_id,1,registration_id,registration_version,provider_config_id,1,'SUCCESS',now(),gen_random_uuid(),now() FROM tokens WHERE tenant_id=$3`, oldID, historical, tenant); err != nil {
