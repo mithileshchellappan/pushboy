@@ -383,8 +383,9 @@ private actor UnreliableServer {
     var wakes: Log<Void>? = Log()
     let held = Weak(object: wakes)
     var wakeUps: AppWakeUps? = AppWakeUps(network: loopback, notifications: notifications) { [wakes] in wakes?.add(()) }
-    try await eventually { held.object?.all.count == 1 }
-    loopback.pathUpdateHandler?(loopback.currentPath)
+    try await eventually { loopback.currentPath.status == .satisfied }
+    let (online, offline) = (loopback.currentPath, NWPathMonitor().currentPath)
+    loopback.queue?.sync { for path in [online, offline, online, online] { loopback.pathUpdateHandler?(path) } }
     #expect(held.object?.all.count == 1)
     notifications.post(name: returnedToApp, object: nil)
     #expect(held.object?.all.count == 2)
@@ -394,8 +395,9 @@ private actor UnreliableServer {
 }
 
 @Test func onlyANewConnectionWakesTheClient() {
-    var connection = Connection()
+    var (connection, offline) = (Connection(), Connection())
     let wakes = ["en0", "en0", nil, nil, "en0", "pdp_ip0", "pdp_ip0"].map { connection.isNew(on: $0) }
-    #expect(wakes == [true, false, false, false, true, true, false])
+    #expect(wakes == [false, false, false, false, true, true, false])
+    #expect([nil, "en0"].map { offline.isNew(on: $0) } == [false, true])
 }
 #endif

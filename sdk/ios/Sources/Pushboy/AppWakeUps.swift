@@ -36,11 +36,12 @@ final class AppWakeUps: Sendable {
 }
 
 struct Connection {
-    private var interface: String?
+    private var interface: String??
 
     mutating func isNew(on interface: String?) -> Bool {
         defer { self.interface = interface }
-        return interface != nil && interface != self.interface
+        guard let last = self.interface else { return false }
+        return interface != nil && interface != last
     }
 }
 #else
