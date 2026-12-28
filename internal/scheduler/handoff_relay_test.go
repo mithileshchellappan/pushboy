@@ -241,14 +241,30 @@ func TestHandoffRelayRetriesOnlyBlockedTenantOnNextPoll(t *testing.T) {
 			t.Fatalf("first poll job lookups = %v", store.lookups)
 		}
 		for _, id := range ids {
-			delivery, err := queue.Receive(ctx)
-			if err != nil || delivery.ID() != id {
-				t.Fatalf("poll %d delivery = %v, %v, want %s", i+1, delivery, err, id)
-			}
-			if err := delivery.Ack(ctx); err != nil {
-				t.Fatal(err)
-			}
+			receiveAndAckJob(t, ctx, queue, id)
 		}
+	}
+}
+
+func TestHandoffRelayCancellationReturnsBlockedAndUnattemptedJobsOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := &fakeHandoffStore{jobs: make(map[string]*storage.PublishJob)}
+	for _, id := range []string{"full", "gone", "canceled", "tail"} {
+		tenant := uuid.New()
+		store.handoffs = append(store.handoffs, storage.QueueHandoff{ID: uuid.New(), TenantID: tenant, DedupeKey: id})
+		if id != "gone" {
+			store.jobs[id] = &storage.PublishJob{ID: id, TenantID: tenant, Status: model.NotificationJobStatusQueued}
+		}
+	}
+	claimed := store.handoffs
+	pipe := &fakeJobPipeline{submitErr: pipeline.ErrFull}
+	pipe.onSubmit = func() { pipe.onSubmit = cancel }
+	NewHandoffRelay(store, pipe, nil).relayPushOnce(ctx)
+	if !slices.Equal(store.handoffs, []storage.QueueHandoff{claimed[0], claimed[2], claimed[3]}) ||
+		!slices.Equal(store.publishedIDs, []uuid.UUID{claimed[1].ID}) || len(store.failedIDs) != 0 ||
+		!slices.Equal(store.lookups, []string{"full", "gone", "canceled"}) {
+		t.Fatalf("pending=%v published=%v failed=%v lookups=%v", store.handoffs, store.publishedIDs, store.failedIDs, store.lookups)
 	}
 }
 

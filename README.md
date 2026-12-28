@@ -32,7 +32,7 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
 | `WORKER_COUNT` | `10` | Shared concurrency for job planning and for range scanning. Each stage can run one additional assignment for a tenant with no active work there. At most one quarter of DATABASE_MAX_OPEN_CONNS (rounded down, minimum two) can scan pages concurrently, subject to the shared query and connection limits. |
 | `SENDER_COUNT` | `2000` | Push sender workers. |
-| `JOB_QUEUE_SIZE` | `1000` | Waiting capacity for each shared job and range queue. Zero requires a waiting reader. See [queue limits](docs/recovery.md#transactional-queue-handoff-queue_handoffs). |
+| `JOB_QUEUE_SIZE` | `1000` | Waiting capacity for each shared job and range queue. Zero requires a waiting reader. See [queue limits](docs/recovery.md#recovery-during-push-dispatch). |
 | `TASK_QUEUE_SIZE` | `10000` | Waiting capacity for receipts between range workers and senders. Zero requires a waiting sender. |
 | `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
 | `BATCH_SIZE` | `5000` | Page size for pending push receipts and Live Activities. Push scans start with up to 64 candidates for estimates above 1,024 members or 256 otherwise, capped by this setting. Later pages scan up to 2,048. |

@@ -62,6 +62,17 @@ func newTenantJobQueue() *pipeline.TenantPipeline[model.JobItem] {
 	}, pipeline.MemoryOptions[model.JobItem]{})
 }
 
+func receiveAndAckJob(t *testing.T, ctx context.Context, queue PushJobPipeline, id string) {
+	t.Helper()
+	delivery, err := queue.Receive(ctx)
+	if err != nil || delivery.ID() != id {
+		t.Fatalf("delivery = %v, %v, want %s", delivery, err, id)
+	}
+	if err := delivery.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScheduledBurstLeavesOverflowForRelayAndAdmitsAnotherTenant(t *testing.T) {
 	jobs := make([]storage.PublishJob, storage.ScheduledJobsBatchLimit)
 	tenant := uuid.New()
@@ -81,15 +92,8 @@ func TestScheduledBurstLeavesOverflowForRelayAndAdmitsAnotherTenant(t *testing.T
 	if tracked := s.excludedJobIDs(); len(tracked) != 2 {
 		t.Fatalf("scheduled overflow left tracked jobs %v", tracked)
 	}
-	for _, id := range []string{first.ID, jobs[len(jobs)-1].ID} {
-		delivery, err := queue.Receive(ctx)
-		if err != nil || delivery.ID() != id {
-			t.Fatalf("scheduled delivery = %v, %v, want %s", delivery, err, id)
-		}
-		if err := delivery.Ack(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
+	receiveAndAckJob(t, ctx, queue, first.ID)
+	receiveAndAckJob(t, ctx, queue, jobs[len(jobs)-1].ID)
 	if err := s.JobPipeline().SubmitWithID(ctx, second.ID, model.JobItem{ID: second.ID, TenantID: tenant}); err != nil {
 		t.Fatalf("resubmitting overflow: %v", err)
 	}
@@ -542,7 +546,11 @@ func TestRecoveryAdmitsAnotherTenantBeforeWaitingOnBacklog(t *testing.T) {
 	tenant := uuid.New()
 	store := &fakeSchedulerStore{
 		onRecover: func(_ time.Duration, _ int, _ ...string) ([]storage.PublishJob, error) {
-			return []storage.PublishJob{{ID: "blocked", TenantID: tenant}, {ID: "other", TenantID: uuid.New()}}, nil
+			return []storage.PublishJob{
+				{ID: "pending", TenantID: tenant},
+				{ID: "blocked", TenantID: tenant},
+				{ID: "other", TenantID: uuid.New()},
+			}, nil
 		},
 	}
 	queue := newTenantJobQueue()
@@ -554,28 +562,17 @@ func TestRecoveryAdmitsAnotherTenantBeforeWaitingOnBacklog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := queue.SubmitWithID(ctx, "pending", model.JobItem{ID: "pending", TenantID: tenant}); err != nil {
-		t.Fatal(err)
-	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		s.recoverTenantPushJobs(ctx, 0)
 	}()
-	for _, id := range []string{"other", "pending", "blocked"} {
-		delivery, err := queue.Receive(ctx)
-		if err != nil || delivery.ID() != id {
-			t.Fatalf("recovery delivery = %v, %v, want %s", delivery, err, id)
-		}
-		if err := delivery.Ack(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if id == "other" {
-			if err := active.Ack(ctx); err != nil {
-				t.Fatal(err)
-			}
-		}
+	receiveAndAckJob(t, ctx, queue, "other")
+	if err := active.Ack(ctx); err != nil {
+		t.Fatal(err)
 	}
+	receiveAndAckJob(t, ctx, queue, "pending")
+	receiveAndAckJob(t, ctx, queue, "blocked")
 	<-done
 }
 
