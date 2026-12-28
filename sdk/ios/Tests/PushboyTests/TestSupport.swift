@@ -118,8 +118,15 @@ final class ManualClock: @unchecked Sendable {
     private let lock = NSLock()
     private var sleepers: [UUID: (seconds: Double, wake: CheckedContinuation<Void, Error>)] = [:]
     private var wake: (@Sendable () -> Void)?
+    private var isDeaf = false
 
     var alarms: [Double] { lock.withLock { sleepers.values.map(\.seconds) } }
+    var isObserved: Bool { lock.withLock { wake != nil } }
+
+    var ignoresCancellation: Bool {
+        get { lock.withLock { isDeaf } }
+        set { lock.withLock { isDeaf = newValue } }
+    }
 
     @Sendable func sleep(_ seconds: Double) async throws {
         let id = UUID()
@@ -134,7 +141,7 @@ final class ManualClock: @unchecked Sendable {
                 }
             }
         } onCancel: {
-            let sleeper = lock.withLock { sleepers.removeValue(forKey: id) }
+            let sleeper = lock.withLock { isDeaf ? nil : sleepers.removeValue(forKey: id) }
             sleeper?.wake.resume(throwing: CancellationError())
         }
     }

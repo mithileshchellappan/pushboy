@@ -35,6 +35,7 @@ public final class PushboyClient: Sendable {
 
     deinit {
         store.close()
+        Task { [synchronizer] in await synchronizer.stop() }
     }
 
     public var installationId: UUID { store.read(\.id) }
@@ -105,11 +106,8 @@ public final class PushboyClient: Sendable {
         try await synchronizer.sync()
     }
 
-    public func syncAutomatically(onError: @escaping @Sendable (any Error) -> Void = { _ in }) {
-        let report: @Sendable (any Error) -> Void = { [weak self] error in
-            if self != nil { onError(error) }
-        }
-        Task { [synchronizer] in await synchronizer.syncAutomatically(onError: report) }
+    public func syncAutomatically(onError: @escaping @Sendable (any Error) -> Void) {
+        Task { [synchronizer] in await synchronizer.syncAutomatically(onError: onError) }
     }
 
     private func change(_ body: (inout InstallationState) throws -> Void) throws {
@@ -121,7 +119,7 @@ public final class PushboyClient: Sendable {
 
     private func update(_ body: (inout InstallationState) throws -> Void) throws {
         try store.update(body)
-        Task { [synchronizer] in await synchronizer.wake() }
+        Task { [synchronizer] in await synchronizer.sendChanges() }
     }
 }
 

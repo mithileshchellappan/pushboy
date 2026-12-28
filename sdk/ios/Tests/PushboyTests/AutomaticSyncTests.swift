@@ -12,22 +12,25 @@ import Network
     let failures = Log<any Error>()
     let client = try sandbox.client(clock: clock) { request, _ in
         await history.record(request)
-        guard await history.requests.count > 11 else { throw Failure.offline }
+        guard await history.requests.count == 9 else { throw Failure.offline }
         return request.installed()
     }
     client.syncAutomatically(onError: failures.add)
-    for (count, pause) in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300].enumerated() {
+    for (count, pause) in [1, 2, 4, 8, 16, 32, 60, 60].enumerated() {
         try await eventually { failures.all.count == count + 1 }
         try await clock.skip(Double(pause))
     }
     try await eventually { client.pendingCount == 0 }
-    #expect(await history.requests.count == 12)
+    try await client.sync()
+    #expect(await history.requests.count == 9)
     #expect(await Set(history.requests.map(\.operationId)).count == 1)
-    #expect(failures.all.count == 11)
+    #expect(failures.all.count == 8)
     #expect(clock.alarms.isEmpty)
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    try await eventually { failures.all.count == 9 && clock.alarms == [1] }
 }
 
-@Test func everyNewAttemptReplacesTheWaitingOne() async throws {
+@Test func newChangesWaitForThePauseAndEventsEndIt() async throws {
     let sandbox = Sandbox()
     let clock = ManualClock()
     let history = Recorder()
@@ -43,16 +46,47 @@ import Network
     try await waitForPause(1, afterFailure: 1)
     try await clock.skip(1)
     try await waitForPause(2, afterFailure: 2)
+    try client.logout()
+    try await Task.sleep(nanoseconds: 20_000_000)
+    try await waitForPause(2, afterFailure: 2)
     await #expect(throws: Failure.offline) { try await client.sync() }
     try await waitForPause(4, afterFailure: 3)
     clock.wakeUp()
     try await waitForPause(1, afterFailure: 4)
-    try client.logout()
-    try await waitForPause(1, afterFailure: 5)
-    #expect(await history.requests.count == 5)
+    #expect(await history.requests.count == 4)
 }
 
-@Test func onlyANewEventCallsTheAppWhileACallbackIsStuck() async throws {
+private enum Reaction: CaseIterable, Sendable {
+    case startAgainAfterARevocation, repeatARefusedChange
+}
+
+@Test(arguments: Reaction.allCases)
+private func changesInResponseToAnErrorWaitForThePause(_ reaction: Reaction) async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let history = Recorder()
+    let failures = Log<any Error>()
+    let client = try sandbox.client(clock: clock) { request, _ in
+        await history.record(request)
+        if reaction == .startAgainAfterARevocation { return .revoked }
+        return request.operation == .enroll ? request.installed() : .rejected
+    }
+    try client.setSubscription(.publicTopic("news"), subscribed: true)
+    client.syncAutomatically { [weak client] error in
+        failures.add(error)
+        switch reaction {
+        case .startAgainAfterARevocation: try? client?.startNewInstallation()
+        case .repeatARefusedChange: try? client?.setSubscription(.publicTopic("news"), subscribed: true)
+        }
+    }
+    for (count, pause) in [1, 2, 4, 8].enumerated() {
+        try await eventually { failures.all.count == count + 1 && clock.alarms == [Double(pause)] && client.pendingCount == 1 }
+        #expect(await history.requests.count == (reaction == .repeatARefusedChange ? count + 2 : count + 1))
+        try await clock.skip(Double(pause))
+    }
+}
+
+@Test func onlyAnEventRepeatsARequestWhileItsCallbackIsStuck() async throws {
     let sandbox = Sandbox()
     let clock = ManualClock()
     let gate = Gate()
@@ -87,7 +121,81 @@ import Network
     #expect(await history.requests.count == 3)
 }
 
-@Test func revocationByTheServerIsReportedAtEveryWakeUpUntilTheAppResponds() async throws {
+@Test(arguments: [true, false])
+func logoutDoesNotWaitForAStuckLogin(isTimeUp: Bool) async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let gate = Gate()
+    let history = Recorder()
+    let failures = Log<any Error>()
+    let client = try sandbox.client(clock: clock, proof: { _ in
+        await gate.pause()
+        return "late-proof"
+    }) { request, _ in
+        await history.record(request)
+        return request.installed(version: request.operation == .enroll ? 1 : 2)
+    }
+    try client.identify(namespace: "shop", externalId: "customer")
+    client.syncAutomatically(onError: failures.add)
+    await gate.waitUntilPaused()
+    if isTimeUp {
+        try await clock.tick(30)
+        try await eventually { failures.all.count == 1 }
+        try await clock.skip(1)
+        try await eventually { clock.alarms == [2] }
+    }
+    try client.logout()
+    if isTimeUp { try await clock.skip(2) }
+    try await eventually { client.pendingCount == 0 }
+    #expect(await history.operations == [.enroll, .logout])
+    await gate.release()
+}
+
+@Test func pauseThatEndsTogetherWithAnEventStartsNothing() async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let gate = Gate()
+    let history = Recorder()
+    let failures = Log<any Error>()
+    let client = try sandbox.client(clock: clock) { request, _ in
+        await history.record(request)
+        guard await history.requests.count > 1 else { throw Failure.offline }
+        await gate.pause()
+        return request.installed()
+    }
+    client.syncAutomatically(onError: failures.add)
+    try await eventually { failures.all.count == 1 && clock.alarms == [1] }
+    clock.ignoresCancellation = true
+    clock.wakeUp()
+    await gate.waitUntilPaused()
+    clock.ignoresCancellation = false
+    try await clock.skip(1)
+    try await Task.sleep(nanoseconds: 20_000_000)
+    await gate.release()
+    try await eventually { client.pendingCount == 0 && clock.alarms.isEmpty }
+    #expect(await history.requests.count == 2)
+    #expect(failures.all.count == 1)
+}
+
+@Test func automaticSyncTakesOverARunningSync() async throws {
+    let sandbox = Sandbox()
+    let clock = ManualClock()
+    let gate = Gate()
+    let failures = Log<any Error>()
+    let client = try sandbox.client(clock: clock) { _, _ in
+        await gate.pause()
+        throw Failure.offline
+    }
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    client.syncAutomatically(onError: failures.add)
+    try await eventually { clock.isObserved }
+    await gate.release()
+    await #expect(throws: Failure.offline) { try await sync.value }
+    try await eventually { failures.all.count == 1 && clock.alarms == [1] }
+}
+
+@Test func revocationByTheServerIsReportedAtEveryEventUntilTheAppResponds() async throws {
     let sandbox = Sandbox()
     let clock = ManualClock()
     let history = Recorder()
@@ -97,11 +205,15 @@ import Network
         return await history.requests.count == 1 ? .revoked : request.installed()
     }
     client.syncAutomatically(onError: failures.add)
-    try await eventually { failures.all.count == 1 }
-    clock.wakeUp()
-    try await eventually { failures.all.count == 2 }
+    for count in 1...3 {
+        if count > 1 { clock.wakeUp() }
+        try await eventually { failures.all.count == count }
+        try await clock.skip(1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        #expect(clock.alarms.isEmpty)
+        #expect(failures.all.count == count)
+    }
     #expect(failures.all.allSatisfy { $0 as? PushboyError == .revoked })
-    #expect(clock.alarms.isEmpty)
     try client.startNewInstallation()
     try await eventually { client.owner != nil }
     #expect(await history.requests.count == 2)
@@ -111,6 +223,7 @@ import Network
     let sandbox = Sandbox()
     let clock = ManualClock()
     let history = Recorder()
+    let failures = Log<any Error>()
     let client = try sandbox.client(clock: clock, proof: { _ in "mock-proof" }) { request, _ in
         await history.record(request)
         switch request.operation {
@@ -122,20 +235,23 @@ import Network
     try client.identify(namespace: "shop", externalId: "alice")
     try await Task.sleep(nanoseconds: 20_000_000)
     #expect(await history.requests.isEmpty)
-    client.syncAutomatically()
+    client.syncAutomatically(onError: failures.add)
     try await eventually { client.isIdentified }
     try client.revoke()
     try await eventually { client.pendingCount == 0 }
     try client.startNewInstallation()
     try await eventually { client.owner?.uid == anonymous }
     #expect(await history.operations == [.enroll, .identify(namespace: "shop", externalId: "alice"), .revoke, .enroll])
+    #expect(failures.all.isEmpty)
 }
 
-@Test func refusedChangesAreReportedOnceAndDoNotDelayTheRest() async throws {
+@Test func refusedChangesDoNotStopTheOthersAndAreAllReported() async throws {
     let sandbox = Sandbox()
     let clock = ManualClock()
+    let history = Recorder()
     let failures = Log<any Error>()
     let client = try sandbox.client(clock: clock) { request, _ in
+        await history.record(request)
         switch request.operation {
         case .enroll: return request.installed()
         case .membership(.publicTopic("news"), _): return .accepted
@@ -145,10 +261,9 @@ import Network
     let topics = ["a", "b", "news"]
     for topic in topics { try client.setSubscription(.publicTopic(topic), subscribed: true) }
     client.syncAutomatically(onError: failures.add)
-    try await eventually {
-        clock.wakeSleepers { $0 == 0 }
-        return client.pendingCount == 0
-    }
+    try await eventually { failures.all.count == 2 }
+    #expect(client.pendingCount == 0)
+    #expect(await history.requests.count == 4)
     let refused = topics.dropLast().map { PushboyError.rejected(.membership(.publicTopic($0), subscribed: true)) }
     #expect(failures.all as? [PushboyError] == refused)
 }
@@ -164,20 +279,22 @@ import Network
     try await eventually { clock.alarms.isEmpty }
 }
 
-@Test func aReleasedClientStopsAndLeavesItsStateToTheNextOne() async throws {
+@Test func aReleasedClientCancelsItsRequestAndLeavesItsStateToTheNextOne() async throws {
     let sandbox = Sandbox()
     let clock = ManualClock()
     let failures = Log<any Error>()
+    let cancelled = Log<Void>()
     var gate: Gate? = Gate()
     let usedByTheSDK = Weak(object: gate)
     var client: PushboyClient? = try sandbox.client(clock: clock) { [gate] request, _ in
-        await gate?.pause()
+        await withTaskCancellationHandler { await gate?.pause() } onCancel: { cancelled.add(()) }
         return request.installed(account, version: 7)
     }
     client?.syncAutomatically(onError: failures.add)
     await gate?.waitUntilPaused()
     client = nil
     let next = try sandbox.client(clock: clock) { request, _ in request.installed() }
+    try await eventually { !cancelled.all.isEmpty }
     try await next.sync()
     await gate?.release()
     gate = nil
@@ -231,7 +348,7 @@ private actor UnreliableServer {
             }
             guard client == nil else { continue }
             client = try sandbox.client(clock: clock) { request, _ in try await server.respond(to: request) }
-            client.syncAutomatically()
+            client.syncAutomatically { _ in }
         }
         await server.recover()
         try await eventually("Changes wait without a next attempt, seed \(seed)") {

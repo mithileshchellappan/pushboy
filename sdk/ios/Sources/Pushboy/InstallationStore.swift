@@ -4,7 +4,7 @@ final class InstallationStore: @unchecked Sendable {
     private let lock = NSLock()
     private let file: URL
     private var state: InstallationState
-    private var isClosed = false
+    private var hasClosed = false
 
     static func file(publicAppKey: String, directory: URL?) throws -> URL {
         let manager = FileManager.default
@@ -39,7 +39,7 @@ final class InstallationStore: @unchecked Sendable {
 
     func update<Value>(_ change: (inout InstallationState) throws -> Value) throws -> Value {
         try lock.withLock {
-            guard !isClosed else { throw CancellationError() }
+            guard !hasClosed else { throw CancellationError() }
             var next = state
             let value = try change(&next)
             if next != state { try save(next) }
@@ -48,8 +48,10 @@ final class InstallationStore: @unchecked Sendable {
         }
     }
 
+    var isClosed: Bool { lock.withLock { hasClosed } }
+
     func close() {
-        lock.withLock { isClosed = true }
+        lock.withLock { hasClosed = true }
     }
 
     func resolve<Value>(_ request: Request, _ change: (inout InstallationState) throws -> Value) throws -> Value? {
