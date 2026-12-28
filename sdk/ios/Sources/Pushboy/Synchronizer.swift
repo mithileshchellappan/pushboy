@@ -41,7 +41,7 @@ actor Synchronizer {
                 let response = try await sent.value
                 outcome = try store.resolve(request) { try $0.apply(response, to: request) }
             } catch {
-                if isOvertaken(request) { continue }
+                if sent.isCancelled || isOvertaken(request) { continue }
                 throw error
             }
             switch outcome {
@@ -75,12 +75,13 @@ actor Synchronizer {
     private func withTimeLimit<Answer: Sendable>(
         _ callback: @escaping @Sendable () async throws -> Answer
     ) async throws -> Answer {
+        try Task.checkCancellation()
         let (answers, stream) = AsyncThrowingStream<Answer, Error>.makeStream()
         let call = Task {
             do { stream.yield(try await callback()) } catch { stream.finish(throwing: error) }
         }
-        let timer = Task {
-            try await sleep(30)
+        let timer = Task { [sleep] in
+            for _ in 1...30 { try await sleep(1) }
             stream.finish(throwing: PushboyError.timedOut)
         }
         defer {

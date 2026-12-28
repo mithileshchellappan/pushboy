@@ -334,7 +334,7 @@ private func callbackThatNeverAnswersIsGivenUpAfter30Seconds(_ stuck: StuckCallb
     try client.identify(namespace: "shop", externalId: "customer")
     let sync = Task { try await client.sync() }
     await gate.waitUntilPaused()
-    try await clock.skip(30)
+    try await clock.tick(30)
     await #expect(throws: PushboyError.timedOut) { try await sync.value }
     #expect(client.pendingCount == 1)
     await gate.release()
@@ -375,7 +375,7 @@ private func callbackThatNeverAnswersIsGivenUpAfter30Seconds(_ stuck: StuckCallb
 }
 
 private enum PushFailure: CaseIterable, Sendable {
-    case offline, hanging, refused, invalidReply, secondConflict
+    case offline, hanging, timedOut, refused, invalidReply, secondConflict
 }
 
 @Test(arguments: PushFailure.allCases)
@@ -383,8 +383,9 @@ private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) asy
     let sandbox = Sandbox()
     let gate = Gate()
     let stuck = Gate()
+    let clock = ManualClock()
     let history = Recorder()
-    let client = try sandbox.client { request, _ in
+    let client = try sandbox.client(clock: clock) { request, _ in
         await history.record(request)
         switch request.operation {
         case .enroll: return request.installed(account)
@@ -396,7 +397,7 @@ private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) asy
         await gate.pause()
         switch failure {
         case .offline: throw Failure.offline
-        case .hanging: await stuck.pause()
+        case .hanging, .timedOut: await stuck.pause()
         case .refused: return .rejected
         case .secondConflict: return .registrationConflict(current: nil)
         case .invalidReply: break
@@ -409,9 +410,40 @@ private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) asy
     try client.logout()
     await gate.release()
     if failure == .hanging { try await client.sync() }
+    if failure == .timedOut { try await clock.tick(30) }
     try await sync.value
     await stuck.release()
     #expect(client.owner?.ownershipVersion == 2)
+    #expect(client.registration?.valid == true)
+}
+
+@Test func requestThatIsWantedAgainAfterItWasDroppedIsSentAgain() async throws {
+    let sandbox = Sandbox()
+    let gate = Gate()
+    let history = Recorder()
+    nonisolated(unsafe) var client: PushboyClient!
+    defer { client = nil }
+    client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify: return request.installed(account, version: 2)
+        default: break
+        }
+        guard await history.requests.count == 3 else { return request.registered() }
+        await withTaskCancellationHandler { await gate.pause() } onCancel: {
+            try? client.identify(namespace: "shop", externalId: "alice")
+        }
+        return .rejected
+    }
+    try client.identify(namespace: "shop", externalId: "alice")
+    try client.didRegisterForRemoteNotifications(deviceToken: Data([1]))
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    try client.identify(namespace: "shop", externalId: "bob")
+    try await client.sync()
+    try await sync.value
+    #expect(client.owner?.uid == account)
     #expect(client.registration?.valid == true)
 }
 

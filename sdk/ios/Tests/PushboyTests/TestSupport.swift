@@ -84,6 +84,12 @@ actor Gate {
 
     func pause() async {
         guard !isOpen else { return }
+        let limit = Task {
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            Issue.record("Nobody opened the gate within 10 seconds")
+            release()
+        }
+        defer { limit.cancel() }
         await withCheckedContinuation {
             paused.append($0)
             waiting?.resume()
@@ -128,16 +134,30 @@ final class ManualClock: @unchecked Sendable {
         }
     }
 
+    func tick(_ seconds: Int) async throws {
+        for _ in 1...seconds { try await skip(1) }
+        try await eventually("Somebody waits for more than \(seconds) seconds") { alarms.isEmpty }
+    }
+
     func skip(_ seconds: Double) async throws {
-        let start = Date()
         var due: [CheckedContinuation<Void, Error>] = []
-        while due.isEmpty, start.timeIntervalSinceNow > -10 {
-            await Task.yield()
+        try await eventually("Nobody sleeps for \(seconds) seconds") {
             due = lock.withLock {
                 sleepers.filter { $0.value.seconds == seconds }.keys.compactMap { sleepers.removeValue(forKey: $0)?.wake }
             }
+            return !due.isEmpty
         }
-        try #require(!due.isEmpty, "Nobody sleeps for \(seconds) seconds, only for \(alarms)")
         for wake in due { wake.resume() }
     }
+}
+
+func eventually(
+    _ expectation: Comment = "Nothing changed", at location: SourceLocation = #_sourceLocation,
+    _ condition: () async throws -> Bool
+) async throws {
+    for _ in 1...2_000 {
+        if try await condition() { return }
+        try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    try #require(await condition(), expectation, sourceLocation: location)
 }
