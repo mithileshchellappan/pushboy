@@ -8,7 +8,7 @@ on:
     paths:
       - sdk/ios/**
       - .github/workflows/ios-sdk.yml
-      - scripts/test-ios-mutants.sh
+      - scripts/test-ios-*.sh
       - Makefile
   workflow_dispatch:
 
@@ -53,6 +53,11 @@ jobs:
           persist-credentials: false
       - name: Run the package tests and build for iOS 15 devices
         run: make check-ios
+      - name: Search every order of three host calls
+        working-directory: sdk/ios
+        env:
+          PUSHBOY_HOST_CALLS: 3
+        run: swift test -c release -Xswiftc -enable-testing --filter everyOrderOfEvents
 
   ios:
     name: iOS on Xcode 26
@@ -92,9 +97,40 @@ jobs:
       - name: Break the SDK and expect the tests to fail
         run: bash scripts/test-ios-mutants.sh
 
+  server:
+    name: Random histories on the server
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: pushboy_test
+          POSTGRES_PASSWORD: pushboy_test
+          POSTGRES_DB: pushboy_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pushboy_test -d pushboy_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      PUSHBOY_TEST_DATABASE_URL: postgres://pushboy_test:pushboy_test@127.0.0.1:5432/pushboy_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Replay random SDK histories on the server router
+        run: bash scripts/test-ios-contract.sh
+
   result:
     name: iOS SDK
-    needs: [changes, package, ios, mutants]
+    needs: [changes, package, ios, mutants, server]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

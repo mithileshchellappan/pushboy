@@ -3,9 +3,13 @@ import Pushboy
 import Testing
 
 @Test func randomHistoriesSettleOnWhatTheHostLastRequested() async throws {
-    let count = ProcessInfo.processInfo.environment["PUSHBOY_HISTORIES"].flatMap(UInt64.init) ?? 400
+    let environment = ProcessInfo.processInfo.environment
+    let count = environment["PUSHBOY_HISTORIES"].flatMap(UInt64.init) ?? 400
+    let recordings = environment["PUSHBOY_RECORDINGS"]
     for seed in 1...count {
-        try await Simulation(seed: seed).run()
+        let simulation = Simulation(seed: seed, isRecorded: recordings != nil)
+        try await simulation.run()
+        if let recordings { try await simulation.record(in: URL(fileURLWithPath: recordings)) }
     }
 }
 
@@ -16,7 +20,7 @@ private actor Simulation {
 
     private let sandbox = Sandbox()
     private var random: SeededGenerator
-    private var backend = Backend()
+    private var backend: Backend
     private var client: PushboyClient!
     private var account: String?
     private var confirmedAccount: String?
@@ -40,9 +44,15 @@ private actor Simulation {
     private var pushIsDown = false
     private var history: [String]
 
-    init(seed: UInt64) {
+    init(seed: UInt64, isRecorded: Bool) {
         random = SeededGenerator(seed: seed)
         history = ["seed \(seed)"]
+        let topics = ["anyone", "guest", "alice", "bob"].flatMap { ["\($0)-news", "\($0)-sport"] }
+        backend = Backend(exchanges: isRecorded ? Exchanges(topics: topics) : nil)
+    }
+
+    func record(in folder: URL) throws {
+        try backend.exchanges?.write(to: folder.appendingPathComponent("\(history[0]).json"))
     }
 
     func run() async throws {
@@ -142,7 +152,7 @@ private actor Simulation {
         case 7:
             try turnPushOff()
         case 8, 9:
-            let topic = "\(oneIn(2) ? audience : "anyone") \(oneIn(2) ? "news" : "sport")"
+            let topic = "\(oneIn(2) ? audience : "anyone")-\(oneIn(2) ? "news" : "sport")"
             let subscribed = oneIn(2)
             history.append("\(topic) \(subscribed)")
             topics[topic] = subscribed
@@ -150,7 +160,7 @@ private actor Simulation {
         case 10:
             try client.setSubscription(.publicTopic("missing"), subscribed: true)
         default:
-            if oneIn(8) {
+            if oneIn(8), backend.exchanges == nil {
                 history.append("revoke")
                 (account, confirmedAccount) = (nil, nil)
                 try client.revoke()
@@ -362,7 +372,7 @@ private actor Simulation {
         history.append("  \(response)")
         if case .membership(.publicTopic(let topic), _) = request.operation, case .accepted = response {
             let audiences = [backend.account(of: request.installationId) ?? "guest", "anyone"]
-            try #require(audiences.contains(String(topic.prefix { $0 != " " })), "\(log)")
+            try #require(audiences.contains(String(topic.prefix { $0 != "-" })), "\(log)")
         }
         try interrupt()
         if isUnreliable, oneIn(5) { throw Failure.offline }

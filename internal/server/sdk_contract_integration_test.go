@@ -84,6 +84,14 @@ func TestIOSInstallationContract(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("find recorded SDK exchanges: %v", err)
 	}
+	if folder := os.Getenv("PUSHBOY_RECORDINGS"); folder != "" {
+		histories, err := filepath.Glob(filepath.Join(folder, "*.json"))
+		if err != nil || len(histories) == 0 {
+			t.Fatalf("find random SDK histories: %v", err)
+		}
+		files = append(files, histories...)
+	}
+	recordedID := regexp.MustCompile(`(?i)[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}`)
 	for _, file := range files {
 		name := strings.TrimSuffix(filepath.Base(file), ".json")
 		t.Run(name, func(t *testing.T) {
@@ -91,6 +99,9 @@ func TestIOSInstallationContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			data = recordedID.ReplaceAllFunc(data, func(id []byte) []byte {
+				return []byte("$" + strings.ToLower(strings.ReplaceAll(string(id), "-", "")))
+			})
 			var exchanges []struct {
 				Method, Path string
 				Body         json.RawMessage
