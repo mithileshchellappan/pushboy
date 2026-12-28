@@ -12,11 +12,15 @@ mutationTestTimeout: 30
 mutationTestWorkers: $(($(sysctl -n hw.ncpu) / 4))
 YAML
 
-export PUSHBOY_HISTORIES=100
+export PUSHBOY_HISTORIES=100 NSUnbufferedIO=YES
 (cd "$work/sdk" && muter run --skip-coverage --skip-update-check --format json --output "$work/report.json")
-jq -er '
-  [ .fileReports[] | .fileName as $file | .appliedOperators[] |
-    { outcome: .testSuiteOutcome, change: "\($file):\(.mutationPoint.position.line) \(.mutationSnapshot.description)" }
+failed=$(grep -al 'recorded an issue' "$work"/sdk_mutated/*.log || true)
+jq -er --arg failed "$failed" '
+  ($failed | split("\n") | map(split("/") | last)) as $failed |
+  [ .fileReports[] | .fileName as $file | .appliedOperators[] | .mutationPoint.position as $at |
+    "\($file)_\(.mutationPoint.mutationOperatorId)_\($at.utf8Offset)_\($at.line)_\($at.column).log" as $log |
+    { outcome: (if .testSuiteOutcome == "buildError" and ($log | IN($failed[])) then "failed" else .testSuiteOutcome end),
+      change: "\($file):\($at.line) \(.mutationSnapshot.description)" }
   ] as $mutants |
   [ $mutants[] | select(.outcome | IN("failed", "runtimeError", "timeout") | not) | "\(.change) (\(.outcome))" ] as $missed |
   [ $mutants[] | select(.outcome == "timeout") ] as $stopped |
