@@ -7,9 +7,19 @@ public final class PushboyClient: Sendable {
     private let store: InstallationStore
     private let synchronizer: Synchronizer
 
-    public init(
+    public convenience init(
         publicAppKey: String, providerConfigId: UUID, storageDirectory: URL? = nil,
         proof: BackendProof? = nil, transport: @escaping Transport
+    ) throws {
+        try self.init(
+            publicAppKey: publicAppKey, providerConfigId: providerConfigId, storageDirectory: storageDirectory,
+            sleep: { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }, proof: proof, transport: transport
+        )
+    }
+
+    init(
+        publicAppKey: String, providerConfigId: UUID, storageDirectory: URL?,
+        sleep: @escaping Sleep, proof: BackendProof?, transport: @escaping Transport
     ) throws {
         guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120 else { throw PushboyError.invalidInput }
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
@@ -17,7 +27,9 @@ public final class PushboyClient: Sendable {
         store = try InstallationStore(file)
         self.providerConfigId = providerConfigId
         hasProof = proof != nil
-        synchronizer = Synchronizer(publicAppKey: publicAppKey, store: store, proof: proof, transport: transport)
+        synchronizer = Synchronizer(
+            publicAppKey: publicAppKey, store: store, sleep: sleep, proof: proof, transport: transport
+        )
     }
 
     public var installationId: UUID { store.read(\.id) }

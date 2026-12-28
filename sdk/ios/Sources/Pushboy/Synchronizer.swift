@@ -1,14 +1,21 @@
+typealias Sleep = @Sendable (_ seconds: Double) async throws -> Void
+
 actor Synchronizer {
     private let publicAppKey: String
     private let store: InstallationStore
+    private let sleep: Sleep
     private let proof: BackendProof?
     private let transport: Transport
     private var running: Task<Void, Error>?
     private var sending: (request: Request, response: Task<Response, Error>)?
 
-    init(publicAppKey: String, store: InstallationStore, proof: BackendProof?, transport: @escaping Transport) {
+    init(
+        publicAppKey: String, store: InstallationStore, sleep: @escaping Sleep,
+        proof: BackendProof?, transport: @escaping Transport
+    ) {
         self.publicAppKey = publicAppKey
         self.store = store
+        self.sleep = sleep
         self.proof = proof
         self.transport = transport
     }
@@ -58,10 +65,29 @@ actor Synchronizer {
         var authorization: String?
         if request.operation.requiresProof {
             guard let proof else { throw PushboyError.proofRequired }
-            authorization = try await proof(request)
+            authorization = try await withTimeLimit { try await proof(request) }
             guard authorization?.isNonBlank == true else { return .rejected }
         }
         guard try store.resolve(request, { $0.willSend(request) }) != nil else { throw CancellationError() }
-        return try await transport(request, authorization)
+        return try await withTimeLimit { [transport, authorization] in try await transport(request, authorization) }
+    }
+
+    private func withTimeLimit<Answer: Sendable>(
+        _ callback: @escaping @Sendable () async throws -> Answer
+    ) async throws -> Answer {
+        let (answers, stream) = AsyncThrowingStream<Answer, Error>.makeStream()
+        let call = Task {
+            do { stream.yield(try await callback()) } catch { stream.finish(throwing: error) }
+        }
+        let timer = Task {
+            try await sleep(30)
+            stream.finish(throwing: PushboyError.timedOut)
+        }
+        defer {
+            call.cancel()
+            timer.cancel()
+        }
+        for try await answer in answers { return answer }
+        throw CancellationError()
     }
 }

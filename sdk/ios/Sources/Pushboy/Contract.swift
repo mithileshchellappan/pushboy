@@ -9,6 +9,7 @@ public enum PushboyError: Error, Equatable {
     case registrationConflict
     case rejected(InstallationOperation)
     case invalidResponse
+    case timedOut
     case revoked
 }
 

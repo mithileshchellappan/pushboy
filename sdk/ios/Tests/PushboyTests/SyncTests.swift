@@ -312,15 +312,51 @@ func loginThatCannotBeApprovedYetStaysPending(hasProof: Bool) async throws {
     #expect(client.isIdentified)
 }
 
+private enum StuckCallback: CaseIterable, Sendable {
+    case proof, transport
+}
+
+@Test(arguments: StuckCallback.allCases)
+private func callbackThatNeverAnswersIsGivenUpAfter30Seconds(_ stuck: StuckCallback) async throws {
+    let sandbox = Sandbox()
+    let gate = Gate()
+    let clock = ManualClock()
+    let history = Recorder()
+    let client = try sandbox.client(clock: clock, proof: { _ in
+        if stuck == .proof { await gate.pause() }
+        return "mock-proof"
+    }) { request, _ in
+        await history.record(request)
+        guard request.operation != .enroll else { return request.installed() }
+        if stuck == .transport { await gate.pause() }
+        return request.installed(account, version: 2)
+    }
+    try client.identify(namespace: "shop", externalId: "customer")
+    let sync = Task { try await client.sync() }
+    await gate.waitUntilPaused()
+    try await clock.skip(30)
+    await #expect(throws: PushboyError.timedOut) { try await sync.value }
+    #expect(client.pendingCount == 1)
+    await gate.release()
+    try await client.sync()
+    #expect(client.owner?.uid == account)
+    #expect(clock.alarms.isEmpty)
+    let logins = await history.requests.dropFirst()
+    #expect(logins.count == (stuck == .proof ? 1 : 2))
+    #expect(logins.first == logins.last)
+}
+
 @Test func logoutDoesNotWaitForAHangingLogin() async throws {
     let sandbox = Sandbox()
     let gate = Gate()
+    let stopped = Gate()
     let history = Recorder()
     let client = try sandbox.client(proof: { _ in
         await gate.pause()
-        try await Task.sleep(nanoseconds: 20_000_000_000)
-        Issue.record("The replaced login was not cancelled")
-        return nil
+        try? await Task.sleep(nanoseconds: 20_000_000_000)
+        #expect(Task.isCancelled)
+        await stopped.release()
+        return "late-proof"
     }) { request, proof in
         #expect(proof == nil)
         await history.record(request)
@@ -329,10 +365,10 @@ func loginThatCannotBeApprovedYetStaysPending(hasProof: Bool) async throws {
     try client.identify(namespace: "shop", externalId: "customer")
     let sync = gate.sync(client)
     await gate.waitUntilPaused()
-    await gate.release()
     try client.logout()
     try await client.sync()
     try await sync.value
+    await stopped.pause()
     #expect(await history.operations == [.enroll, .logout])
     #expect(client.owner?.ownershipVersion == 2)
     #expect(!client.isIdentified)
@@ -346,6 +382,7 @@ private enum PushFailure: CaseIterable, Sendable {
 private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) async throws {
     let sandbox = Sandbox()
     let gate = Gate()
+    let stuck = Gate()
     let history = Recorder()
     let client = try sandbox.client { request, _ in
         await history.record(request)
@@ -359,7 +396,7 @@ private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) asy
         await gate.pause()
         switch failure {
         case .offline: throw Failure.offline
-        case .hanging: try await Task.sleep(nanoseconds: 20_000_000_000)
+        case .hanging: await stuck.pause()
         case .refused: return .rejected
         case .secondConflict: return .registrationConflict(current: nil)
         case .invalidReply: break
@@ -373,6 +410,7 @@ private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) asy
     await gate.release()
     if failure == .hanging { try await client.sync() }
     try await sync.value
+    await stuck.release()
     #expect(client.owner?.ownershipVersion == 2)
     #expect(client.registration?.valid == true)
 }

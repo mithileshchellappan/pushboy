@@ -1,5 +1,5 @@
 import Foundation
-import Pushboy
+@testable import Pushboy
 import Testing
 
 let route = UUID(uuidString: "aaaa0000-0000-4000-8000-000000000001")!
@@ -19,6 +19,13 @@ final class Sandbox: Sendable {
         try PushboyClient(
             publicAppKey: key, providerConfigId: route, storageDirectory: directory,
             proof: proof, transport: transport
+        )
+    }
+
+    func client(clock: ManualClock, proof: BackendProof? = nil, transport: @escaping Transport) throws -> PushboyClient {
+        try PushboyClient(
+            publicAppKey: "app", providerConfigId: route, storageDirectory: directory,
+            sleep: clock.sleep, proof: proof, transport: transport
         )
     }
 
@@ -94,5 +101,43 @@ actor Gate {
         for continuation in paused { continuation.resume() }
         waiting?.resume()
         (paused, waiting) = ([], nil)
+    }
+}
+
+final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sleepers: [UUID: (seconds: Double, wake: CheckedContinuation<Void, Error>)] = [:]
+
+    var alarms: [Double] { lock.withLock { sleepers.values.map(\.seconds) } }
+
+    @Sendable func sleep(_ seconds: Double) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (wake: CheckedContinuation<Void, Error>) in
+                lock.withLock {
+                    if Task.isCancelled {
+                        wake.resume(throwing: CancellationError())
+                    } else {
+                        sleepers[id] = (seconds, wake)
+                    }
+                }
+            }
+        } onCancel: {
+            let sleeper = lock.withLock { sleepers.removeValue(forKey: id) }
+            sleeper?.wake.resume(throwing: CancellationError())
+        }
+    }
+
+    func skip(_ seconds: Double) async throws {
+        let start = Date()
+        var due: [CheckedContinuation<Void, Error>] = []
+        while due.isEmpty, start.timeIntervalSinceNow > -10 {
+            await Task.yield()
+            due = lock.withLock {
+                sleepers.filter { $0.value.seconds == seconds }.keys.compactMap { sleepers.removeValue(forKey: $0)?.wake }
+            }
+        }
+        try #require(!due.isEmpty, "Nobody sleeps for \(seconds) seconds, only for \(alarms)")
+        for wake in due { wake.resume() }
     }
 }
