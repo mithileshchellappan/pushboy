@@ -25,17 +25,23 @@ if any([$base,$head][]; length != $rounds * ($arrivals | length)) then error("Mi
   metrics[] as $metric |
   [range($rounds) as $i | ($head[$i][$metric] - $base[$i][$metric])] as $deltas |
   ($deltas | median) as $change |
-  ($base | map(.[$metric]) | median) as $baseline |
-  {arrival:$arrival, metric: $metric, base_ms: $baseline,
+  ($base | map(.[$metric])) as $values |
+  ($values | median) as $baseline |
+  (if $pr and $rounds == 8 then [$baseline, ($values[:4] | median)] | min else $baseline end) as $gate |
+  {arrival:$arrival, metric: $metric, base_ms: $baseline, gate_base_ms: $gate,
    candidate_ms: ($head | map(.[$metric]) | median), paired_ms: $deltas, median_change_ms: $change,
    result: (if $calibration then "calibration"
             elif $change <= 0 then "pass"
-            elif $pr and ($change < 5 or $change < $baseline * 0.1) then "review"
+            elif $pr and ($change < 5 or $change < $gate * 0.1) then "review"
             elif $rounds >= 3 and all($deltas[]; . > 0) then "slower in every pair"
+            elif $pr and $rounds == 8 then "blocked"
             else "inconclusive" end)}
 ] as $rows |
 $rows[],
 (if $calibration then "Same revision. Timing variation only."
  elif any($rows[]; .result == "slower in every pair") then error("Consistent slowdown. Investigate before merging.")
- elif any($rows[]; .result == "inconclusive") then error("Positive paired median. Collect more pairs before merging.")
+ elif any($rows[]; .result == "blocked") then error("Slowdown still reaches both thresholds after eight pairs.")
+ elif any($rows[]; .result == "inconclusive") then
+   if $pr and $rounds == 4 then "Inconclusive after four pairs. Confirm with four more pairs per arrival.\n" | halt_error(42)
+   else error("Positive paired median. Collect more pairs before merging.") end
  else true end)
