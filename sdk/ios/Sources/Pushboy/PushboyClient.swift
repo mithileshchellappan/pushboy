@@ -14,6 +14,8 @@ public final class PushboyClient: Sendable {
     /// ``sync()`` sends it.
     ///
     /// `proof` and `transport` each have 30 seconds to answer. Do not block their thread or call ``sync()`` in them.
+    /// When the time is up, or when a newer login or logout replaces the request, their task is cancelled. Stop the
+    /// request then, as the async methods of `URLSession` do. Otherwise an old change can arrive after a newer one.
     ///
     /// - Parameters:
     ///   - publicAppKey: The public key of your app in Pushboy. Never put a server key in an app.
@@ -68,8 +70,12 @@ public final class PushboyClient: Sendable {
 
     /// Signs the installation in to an account. The latest call of this method or ``logout()`` wins.
     ///
-    /// `proof` has to approve the login. If another account is signed in, it is signed out first, even if the new login
-    /// has to wait. A refused login leaves the installation signed out, unless it repeats the current account.
+    /// `proof` has to approve the login. Until it is approved or refused, the device token and all other changes wait
+    /// too. A refused login leaves the installation signed out, unless it repeats the current account.
+    ///
+    /// If another account is signed in, it is signed out first, even if the new login has to wait. The client does not
+    /// know about an account that your backend assigned itself, so call ``logout()`` first in that case. Call
+    /// ``sync()`` afterwards if the change should not wait for the pause after an earlier error.
     ///
     /// - Parameters:
     ///   - namespace: Tells apart IDs from different systems, for example `store`. At most 128 Unicode scalars and not
@@ -96,10 +102,14 @@ public final class PushboyClient: Sendable {
         try change { $0.changeOwner(.logout) }
     }
 
-    /// Subscribes to a topic or unsubscribes from it.
+    /// Subscribes to a topic or unsubscribes from it. A private topic needs a confirmed login, see ``isIdentified``,
+    /// and approval from `proof`.
     ///
-    /// The change is dropped if the app leaves the account before it is sent. A private topic needs a confirmed login,
-    /// see ``isIdentified``, and approval from `proof`.
+    /// Topics belong to the account or guest, not to the phone. A change applies to all phones of the account, and the
+    /// topics of a guest do not carry over to an account that already exists.
+    ///
+    /// An unsent change is dropped without an error of its own if the app leaves the account, if the login before it is
+    /// refused, or if the account was changed outside this app.
     ///
     /// - Parameters:
     ///   - topic: The public or private topic. Its name has at most 128 Unicode scalars.

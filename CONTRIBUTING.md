@@ -28,14 +28,14 @@ For the CI container setup, use Docker Compose 2.24.4 or later with `compose.yam
 
 ### iOS SDK Verification
 
-Use a Mac with Xcode 26 or later. `make check-ios` runs the package tests and builds the SDK for iOS 15 devices.
+Use a Mac with Xcode 26 or later. `make check-ios` runs the package tests, builds the SDK for iOS 15 devices and checks the names and links in its documentation.
 
 ```bash
 make check-ios
 cd sdk/ios && xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
-The public methods have documentation comments that Xcode shows to app developers. Update them together with the README. `xcodebuild docbuild -scheme Pushboy -destination generic/platform=iOS OTHER_DOCC_FLAGS=--warnings-as-errors` in `sdk/ios` finds wrong names and links.
+The public methods of `PushboyClient` have documentation comments that Xcode shows to app developers. Update them together with the README.
 
 When you change the SDK's logic, also run the deeper checks:
 
