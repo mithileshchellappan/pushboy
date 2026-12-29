@@ -352,7 +352,26 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 		headers["apns-expiration"] = strconv.FormatInt(expiration, 10)
 	}
 
-	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, false)
+	if payload.ExpiresAt != nil {
+		expiration := payload.ExpiresAt.Unix()
+		if current, err := strconv.ParseInt(headers["apns-expiration"], 10, 64); err == nil {
+			expiration = min(expiration, current)
+		}
+		headers["apns-expiration"] = strconv.FormatInt(expiration, 10)
+	}
+	err = c.sendWithRetryAdmission(ctx, endpoint, payloadBytes, headers, admit, true)
+	var refusal *responseError
+	if errors.As(err, &refusal) {
+		if refusal.status == http.StatusBadRequest && refusal.reason == "DeviceTokenNotForTopic" {
+			return model.ErrProviderMismatch
+		}
+		if refusal.status == http.StatusGone && errors.Is(err, model.ErrProviderInvalidToken) {
+			now := time.Now()
+			if refusal.timestamp > now.UnixMilli() && refusal.timestamp <= now.Add(time.Second).UnixMilli() {
+				return &model.TokenInvalidSince{Time: now.Add(-time.Second)}
+			}
+		}
+	}
 	return safeAdmittedError(err)
 }
 
@@ -367,11 +386,11 @@ func safeAdmittedError(err error) error {
 	return model.SafeProviderError(err)
 }
 
-func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, headers map[string]string, admit model.ProviderAdmission, private bool) error {
+func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payloadBytes []byte, headers map[string]string, admit model.ProviderAdmission, durable bool) error {
 	backoff := initialBackoff
 	retriedJWT := false
 	maxRetries := c.maxRetries
-	if private {
+	if durable {
 		maxRetries = 0
 	}
 
@@ -416,11 +435,14 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 			return nil
 		}
 
-		if private && providerhttp.IsTransientRefusal(resp.StatusCode) {
+		if durable && providerhttp.IsTransientRefusal(resp.StatusCode) {
 			now := time.Now()
 			retryAt := providerhttp.RetryAfter(resp, now)
 			if minimum := now.Add(15 * time.Minute); resp.StatusCode >= http.StatusInternalServerError && retryAt.Before(minimum) {
 				retryAt = minimum
+			}
+			if headers["apns-push-type"] != "liveactivity" && newResponseError(resp.StatusCode, body).reason == "TooManyProviderTokenUpdates" && retryAt.Before(now.Add(20*time.Minute)) {
+				retryAt = now.Add(20 * time.Minute)
 			}
 			if retryAt.IsZero() {
 				return model.ErrProviderTransientRefusal
@@ -457,7 +479,7 @@ func (c *Client) sendWithRetryAdmission(ctx context.Context, url string, payload
 		providerErr := newResponseError(resp.StatusCode, body)
 		if providerErr.status == http.StatusForbidden && providerErr.reason == "ExpiredProviderToken" {
 			c.evictJWT(usedJWT)
-			if !private && !retriedJWT {
+			if !durable && !retriedJWT {
 				retriedJWT = true
 				continue
 			}

@@ -105,7 +105,6 @@ func main() {
 	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, cfg.WorkerCount, store.RecordTenantPushFanoutFailure)
 	batchPipeline := newPushBatchPipeline(cfg.JobQueueSize, cfg.WorkerCount)
 	taskPipeline := newPushTaskPipeline(cfg.TaskQueueSize, cfg.SenderCount)
-	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
 
 	if cfg.PerfDiagnostics {
 		var planner, scanner, sender, provider timing
@@ -116,8 +115,7 @@ func main() {
 		defer func() { reportPerformance(store.PoolStats(), &planner, &scanner, &sender, &provider) }()
 	}
 
-	pushScheduler := scheduler.New(store, jobPipeline, 10)
-	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
+	pushScheduler := scheduler.New(store, jobPipeline, 1)
 	scheduledJobs := pushScheduler.JobPipeline()
 	httpServer := server.New(store, scheduledJobs, service.NewTenantLAChannels(store, tenantRoutes), tenantProviders)
 	httpServer.OnPushScheduled = pushScheduler.NotifyScheduledPush
@@ -144,8 +142,9 @@ func main() {
 		master.StartShared(workerCtx, cfg.WorkerCount+1)
 	}()
 
-	scanner := workers.NewMaster(batchPipeline, taskPipeline, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
-		return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, batch, trackPushTask(pushScheduler, batch.Job.ID, emit))
+	scanner := workers.NewMaster(batchPipeline, taskPipeline, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, workers.PushTask) error) error {
+		batch.RetryLimit = cfg.MaxRetryNotification
+		return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, cfg.SenderCount, batch, emit)
 	})
 	scanner.SetOnStart(pushScheduler.BatchDequeued)
 	scanner.SetOnSettled(func(batch model.PushBatch) {
@@ -159,13 +158,9 @@ func main() {
 
 	for range cfg.SenderCount {
 		senderWg.Add(1)
-		sender := workers.NewSender(taskPipeline, func(ctx context.Context, task model.SendTask) error {
-			return workers.DispatchTenantPush(ctx, store, tenantRoutes, task, dlqPipeline)
-		})
-		sender.SetOnSettled(func(task model.SendTask) {
-			if task.Job != nil {
-				pushScheduler.TaskComplete(task.Job.ID)
-			}
+		sender := workers.NewSender(taskPipeline, func(_ context.Context, task workers.PushTask) error {
+			workers.DispatchTenantPush(store, tenantRoutes, task)
+			return nil
 		})
 		go func() {
 			defer senderWg.Done()
@@ -173,16 +168,8 @@ func main() {
 		}()
 	}
 
-	outcomeWorker := workers.NewPushOutcomeWorker(store, dlqPipeline, cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds)
-	var outcomeWg sync.WaitGroup
-	outcomeWg.Add(1)
-	go func(o workers.OutcomeWorker[model.SendOutcome]) {
-		defer outcomeWg.Done()
-		o.Start(workerCtx)
-	}(outcomeWorker)
-
 	laJobPipeline, laStages, stopLAScheduler := startPrivateLiveActivity(workerCtx, cfg, store, tenantRoutes)
-	handoffRelay := scheduler.NewHandoffRelay(store, scheduledJobs, laJobPipeline)
+	handoffRelay := scheduler.NewHandoffRelay(store, laJobPipeline)
 	handoffRelay.Start(workerCtx)
 
 	go func() {
@@ -214,7 +201,6 @@ func main() {
 			{name: "job pipeline", pipe: jobPipeline, workers: &masterWg},
 			{name: "batch pipeline", pipe: batchPipeline, workers: &scannerWg},
 			{name: "task pipeline", pipe: taskPipeline, workers: &senderWg},
-			{name: "outcome pipeline", pipe: dlqPipeline, workers: &outcomeWg},
 		}, laStages...),
 		store.Close,
 	) {
@@ -238,26 +224,15 @@ func trackPushBatch(sched *scheduler.Scheduler, emit func(context.Context, model
 	}
 }
 
-func trackPushTask(sched *scheduler.Scheduler, jobID string, emit func(context.Context, model.SendTask) error) func(context.Context, model.SendTask) error {
-	return func(ctx context.Context, item model.SendTask) error {
-		sched.TaskQueued(jobID)
-		if err := emit(ctx, item); err != nil {
-			sched.TaskComplete(jobID)
-			return err
-		}
-		return nil
-	}
-}
-
 func newPushBatchPipeline(size, readers int) *pipeline.TenantPipeline[model.PushBatch] {
 	return pipeline.NewTenantPipeline(size, readers, func(batch model.PushBatch) uuid.UUID {
 		return batch.Job.TenantID
 	}, nil)
 }
 
-func newPushTaskPipeline(size, readers int) *pipeline.TenantPipeline[model.SendTask] {
-	return pipeline.NewTenantPipeline(size, readers, func(task model.SendTask) uuid.UUID {
-		return task.Job.TenantID
+func newPushTaskPipeline(size, readers int) *pipeline.TenantPipeline[workers.PushTask] {
+	return pipeline.NewTenantPipeline(size, readers, func(task workers.PushTask) uuid.UUID {
+		return task.Batch.Job.TenantID
 	}, nil)
 }
 

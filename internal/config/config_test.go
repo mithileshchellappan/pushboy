@@ -36,11 +36,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.WorkerCount != 10 || cfg.SenderCount != 2000 || cfg.JobQueueSize != 1000 || cfg.BatchSize != 5000 {
 		t.Fatalf("worker defaults = %d/%d/%d/%d", cfg.WorkerCount, cfg.SenderCount, cfg.JobQueueSize, cfg.BatchSize)
 	}
-	if cfg.TaskQueueSize != 10000 || cfg.DLQQueueSize != 50000 {
-		t.Fatalf("queue defaults = %d/%d, want 10000/50000", cfg.TaskQueueSize, cfg.DLQQueueSize)
-	}
-	if cfg.OutcomeBatchSize != 1000 || cfg.OutcomeFlushSeconds != 10 {
-		t.Fatalf("outcome defaults = %d/%d, want 1000/10", cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds)
+	if cfg.TaskQueueSize != 10000 {
+		t.Fatalf("queue defaults = %d, want 10000", cfg.TaskQueueSize)
 	}
 	if cfg.ShutdownTimeoutSecs != 120 {
 		t.Fatalf("ShutdownTimeoutSecs = %d, want 120", cfg.ShutdownTimeoutSecs)
@@ -77,10 +74,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 		"SENDER_COUNT":                      "3",
 		"JOB_QUEUE_SIZE":                    "4",
 		"TASK_QUEUE_SIZE":                   "40",
-		"DLQ_QUEUE_SIZE":                    "41",
 		"BATCH_SIZE":                        "5",
-		"OUTCOME_BATCH_SIZE":                "6",
-		"OUTCOME_FLUSH_SECONDS":             "7",
 		"SHUTDOWN_TIMEOUT_SECONDS":          "8",
 		"LA_WORKER_COUNT":                   "18",
 		"LA_SENDER_COUNT":                   "19",
@@ -109,10 +103,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 		cfg.SenderCount != 3 ||
 		cfg.JobQueueSize != 4 ||
 		cfg.TaskQueueSize != 40 ||
-		cfg.DLQQueueSize != 41 ||
 		cfg.BatchSize != 5 ||
-		cfg.OutcomeBatchSize != 6 ||
-		cfg.OutcomeFlushSeconds != 7 ||
 		cfg.ShutdownTimeoutSecs != 8 ||
 		cfg.LAWorkerCount != 18 ||
 		cfg.LASenderCount != 19 ||
@@ -144,10 +135,7 @@ func TestLoadInvalidEnvFallsBack(t *testing.T) {
 		"SENDER_COUNT":             "",
 		"JOB_QUEUE_SIZE":           "1.5",
 		"TASK_QUEUE_SIZE":          "-1",
-		"DLQ_QUEUE_SIZE":           "-1",
 		"BATCH_SIZE":               " ",
-		"OUTCOME_BATCH_SIZE":       "-1",
-		"OUTCOME_FLUSH_SECONDS":    "0",
 		"SHUTDOWN_TIMEOUT_SECONDS": "0",
 		"LA_WORKER_COUNT":          "0",
 		"LA_SENDER_COUNT":          "-1",
@@ -173,11 +161,11 @@ func TestLoadInvalidEnvFallsBack(t *testing.T) {
 	if cfg.WorkerCount != 10 || cfg.SenderCount != 2000 || cfg.JobQueueSize != 1000 || cfg.BatchSize != 5000 {
 		t.Fatalf("invalid integer envs should fall back, got %d/%d/%d/%d", cfg.WorkerCount, cfg.SenderCount, cfg.JobQueueSize, cfg.BatchSize)
 	}
-	if cfg.TaskQueueSize != 10000 || cfg.DLQQueueSize != 50000 {
-		t.Fatalf("invalid queue envs should fall back, got %d/%d", cfg.TaskQueueSize, cfg.DLQQueueSize)
+	if cfg.TaskQueueSize != 10000 {
+		t.Fatalf("invalid queue envs should fall back, got %d", cfg.TaskQueueSize)
 	}
-	if cfg.OutcomeBatchSize != 1000 || cfg.OutcomeFlushSeconds != 10 || cfg.ShutdownTimeoutSecs != 120 {
-		t.Fatalf("invalid timing envs should fall back, got %d/%d/%d", cfg.OutcomeBatchSize, cfg.OutcomeFlushSeconds, cfg.ShutdownTimeoutSecs)
+	if cfg.ShutdownTimeoutSecs != 120 {
+		t.Fatalf("invalid timing envs should fall back, got %d", cfg.ShutdownTimeoutSecs)
 	}
 	if cfg.LAWorkerCount != 5 || cfg.LASenderCount != 300 {
 		t.Fatalf("LA worker counts = %d/%d, want 5/300", cfg.LAWorkerCount, cfg.LASenderCount)

@@ -182,8 +182,12 @@ measure() {
     tee -a "$private/$2-$perf.jsonl"
   sql -d bench -c "SELECT 'eligibility', sum(calls), sum(plans), round(sum(total_plan_time)::numeric,1),
     round(sum(total_exec_time)::numeric,1) FROM pg_stat_statements
-    WHERE (query LIKE '%WITH receipt AS MATERIALIZED%' OR query LIKE '%WITH locked_job AS MATERIALIZED%UPDATE delivery_receipts%')
+    WHERE (query LIKE '%WITH receipt AS MATERIALIZED%' OR query LIKE '%WITH locked_job AS MATERIALIZED%UPDATE delivery_receipts%'
+      OR query LIKE '%WITH recipient AS MATERIALIZED%JOIN push_windows%' OR query LIKE '%FROM push_batches b JOIN push_windows w%jsonb_array_elements(w.slots)%')
     AND query NOT LIKE '%pg_stat_statements%'"
+  sql -d bench -c "SELECT 'checkpoint', coalesce(sum(calls),0), coalesce(sum(plans),0), round(sum(total_plan_time)::numeric,1),
+    round(sum(total_exec_time)::numeric,1) FROM pg_stat_statements
+    WHERE query LIKE '%UPDATE push_batches SET success_count%' AND query NOT LIKE '%pg_stat_statements%'"
   sql -d bench -c "SELECT 'provider_version', coalesce(sum(calls),0) FROM pg_stat_statements
     WHERE query LIKE '%SELECT pc.credential_version%FROM provider_configs%' AND query NOT LIKE '%pg_stat_statements%'"
 }

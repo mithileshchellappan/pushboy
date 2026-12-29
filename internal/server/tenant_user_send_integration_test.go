@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +24,6 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/config"
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
 	"github.com/mithileshchellappan/pushboy/internal/model"
-	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 	"github.com/mithileshchellappan/pushboy/internal/workers"
 )
@@ -384,7 +382,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	healthyToken := strings.Repeat("a3", 32)
 	secrets = append(secrets, aPhoneToken, aTabletToken, bPhoneToken, healthyToken)
 	aPhone, aPhoneReg := enroll(a, phoneID, aPhoneToken)
-	aTablet, aTabletReg := enroll(a, tabletID, aTabletToken)
+	aTablet, _ := enroll(a, tabletID, aTabletToken)
 	bPhone, bPhoneReg := enroll(b, phoneID, bPhoneToken)
 	if bPhone.UID == aPhone.UID || bPhoneReg.ID == aPhoneReg.ID {
 		t.Fatal("tenants with the same installation UUID share an owner or registration")
@@ -518,6 +516,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	submit := func(f tenantFixture, body string) model.JobItem {
 		t.Helper()
 		var queue struct {
+			JobStatus      string `json:"job_status"`
 			ID             string `json:"job_id"`
 			NotificationID string `json:"notification_id"`
 			Status         string `json:"status"`
@@ -531,56 +530,34 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		if err := d.Ack(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := uuid.Parse(queue.ID); err != nil || job.ID != queue.ID || queue.NotificationID != job.ID || queue.Status != "queued" || job.TenantID != f.id || job.UserID != f.uid.String() {
+		if _, err := uuid.Parse(queue.ID); err != nil || job.ID != queue.ID || queue.NotificationID != job.ID || queue.Status != "queued" || queue.JobStatus != "QUEUED" || job.TenantID != f.id {
 			t.Fatal("HTTP response and queued tenant job disagree")
 		}
 		status := diagnoseJob(job.ID, f.bearer)
-		if status.NotificationID != job.ID || status.Status != model.NotificationJobStatusQueued || status.TotalCount != 0 || status.SkippedCount != 0 {
+		if status.UserID != f.uid.String() || status.Coverage != "pending" || status.PendingCount != 0 || status.NotificationID != job.ID || status.Status != model.NotificationJobStatusQueued || status.TotalCount != 0 || status.SkippedCount != 0 {
 			t.Fatalf("unexpected tenant job before dispatch: %+v", status)
 		}
 		return job
 	}
-	fanout := func(job model.JobItem, recipients int) []model.SendTask {
+	dispatchJob := func(job model.JobItem, before func()) {
 		t.Helper()
-		var tasks []model.SendTask
-		err := fanoutPushJob(ctx, store, job, func(_ context.Context, task model.SendTask) error {
-			tasks = append(tasks, task)
+		if err := fanoutPushJob(ctx, store, job, func(_ context.Context, task workers.PushTask) error {
+			if task.Batch.Job.Payload.Data["notification_id"] != job.ID {
+				t.Fatal("missing notification_id on queued task")
+			}
+			if before != nil {
+				before()
+				before = nil
+			}
+			workers.DispatchTenantPush(store, routes, task)
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatal(err)
 		}
-		for _, task := range tasks {
-			if task.Job.Payload.Data["notification_id"] != job.ID {
-				t.Fatalf("missing notification_id on queued task for %s", job.ID)
-			}
-		}
-		if len(tasks) != recipients {
-			t.Fatalf("fanout emitted %d tasks, want %d", len(tasks), recipients)
-		}
-		return tasks
-	}
-	dispatchTasks := func(tasks []model.SendTask) {
-		t.Helper()
-		outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](len(tasks))
-		for _, task := range tasks {
-			if err := workers.DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
-				t.Fatal(err)
-			}
-		}
-		var receipts []model.DeliveryReceipt
-		for range tasks {
-			d, err := outcomes.Receive(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			receipts = append(receipts, d.Get().Receipt)
-		}
-		if err := store.ApplyPushOutcomeBatch(ctx, receipts); err != nil {
-			t.Fatal(err)
+		if before != nil {
+			t.Fatal("expected a reservation")
 		}
 	}
-
 	validBody := `{"title":"tenant A"}`
 	request(http.MethodPost, userSendPath(a.uid.String()), a.bearer, `{}`, http.StatusBadRequest, nil)
 	request(http.MethodPost, userSendPath(a.uid.String()), "", validBody, http.StatusUnauthorized, nil)
@@ -614,36 +591,25 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPatch, firstProperties, writeKey, firstUpdate, http.StatusNoContent, nil)
 	request(http.MethodPatch, secondProperties, writeKey, secondUpdate, http.StatusNoContent, nil)
 
-	aTasks := fanout(aJob, 2)
 	var loggedOut, moved, refreshed, returned storage.TenantInstallation
-	logoutPhone := ownershipBody(aPhone.OwnershipVersion, uuid.Nil)
-	request(http.MethodPost, phonePath+"/logout", devicesKey, logoutPhone, http.StatusOK, &loggedOut)
-	if loggedOut.ID != phoneID || loggedOut.UID == uuid.Nil || loggedOut.UID == a.uid ||
-		loggedOut.UID == secondAccount.uid || loggedOut.OwnershipVersion != aPhone.OwnershipVersion+1 {
-		t.Fatalf("logout did not put installation under a new anonymous owner: %+v", loggedOut)
-	}
-	identifySecond := fmt.Sprintf(`{"operationId":%q,"expectedOwnershipVersion":%d,"identity":%s}`,
-		uuid.New(), loggedOut.OwnershipVersion, linkedIdentity)
-	request(http.MethodPost, phonePath+"/identify", a.bearer, identifySecond, http.StatusOK, &moved)
-	if moved.ID != phoneID || moved.UID != secondAccount.uid || moved.OwnershipVersion != loggedOut.OwnershipVersion+1 {
-		t.Fatalf("identify did not move the phone to the existing account: %+v", moved)
-	}
-	request(http.MethodPatch, firstProperties, writeKey, `{"traits":{"subscriptionLevel":"premium"}}`, http.StatusNoContent, nil)
+	var logoutPhone, identifySecond string
+	dispatchJob(aJob, func() {
+		logoutPhone = ownershipBody(aPhone.OwnershipVersion, uuid.Nil)
+		request(http.MethodPost, phonePath+"/logout", devicesKey, logoutPhone, http.StatusOK, &loggedOut)
+		if loggedOut.ID != phoneID || loggedOut.UID == uuid.Nil || loggedOut.UID == a.uid ||
+			loggedOut.UID == secondAccount.uid || loggedOut.OwnershipVersion != aPhone.OwnershipVersion+1 {
+			t.Fatalf("logout did not put installation under a new anonymous owner: %+v", loggedOut)
+		}
+		identifySecond = fmt.Sprintf(`{"operationId":%q,"expectedOwnershipVersion":%d,"identity":%s}`,
+			uuid.New(), loggedOut.OwnershipVersion, linkedIdentity)
+		request(http.MethodPost, phonePath+"/identify", a.bearer, identifySecond, http.StatusOK, &moved)
+		if moved.ID != phoneID || moved.UID != secondAccount.uid || moved.OwnershipVersion != loggedOut.OwnershipVersion+1 {
+			t.Fatalf("identify did not move the phone to the existing account: %+v", moved)
+		}
+		request(http.MethodPatch, firstProperties, writeKey, `{"traits":{"subscriptionLevel":"premium"}}`, http.StatusNoContent, nil)
 
-	var pendingID string
-	queueUnavailable := errors.New("task queue unavailable")
-	err = fanoutPushJob(ctx, store, bJob, func(_ context.Context, task model.SendTask) error {
-		pendingID = task.Target.ReceiptID
-		return queueUnavailable
 	})
-	if !errors.Is(err, queueUnavailable) || pendingID == "" {
-		t.Fatalf("first fanout did not reach a pending recipient: id=%q err=%v", pendingID, err)
-	}
-	retried := fanout(bJob, 1)
-	if retried[0].Target.ReceiptID != pendingID {
-		t.Fatalf("retry selected receipt %q, want %q", retried[0].Target.ReceiptID, pendingID)
-	}
-	dispatchTasks(append(aTasks, retried...))
+	dispatchJob(bJob, nil)
 	confirmedPhone := replaceRegistration(a, phoneID, aPhoneToken, aPhoneReg)
 	if confirmedPhone.ID != aPhoneReg.ID {
 		t.Fatalf("refresh changed the registration ID: before=%s after=%s", aPhoneReg.ID, confirmedPhone.ID)
@@ -655,11 +621,11 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	assertProperties(firstProperties, `{"subscriptionLevel":"premium"}`, `{"theme":"light"}`)
 	assertProperties(secondProperties, `{"subscriptionLevel":"trial"}`, `{"theme":"dark"}`)
 	movedJob := submit(secondAccount, fmt.Sprintf(`{"title":%q}`, movedTitle))
-	dispatchTasks(fanout(movedJob, 1))
+	dispatchJob(movedJob, nil)
 	lostJob := submit(b, fmt.Sprintf(`{"title":%q}`, lostTitle))
-	dispatchTasks(fanout(lostJob, 1))
+	dispatchJob(lostJob, nil)
 	retryJob := submit(a, fmt.Sprintf(`{"title":%q}`, retryTitle))
-	dispatchTasks(fanout(retryJob, 1))
+	dispatchJob(retryJob, nil)
 
 	request(http.MethodPost, phonePath+"/identify", a.bearer, ownershipBody(moved.OwnershipVersion, a.uid), http.StatusOK, &returned)
 	if returned.ID != phoneID || returned.UID != a.uid || returned.OwnershipVersion != moved.OwnershipVersion+1 {
@@ -694,57 +660,24 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		{retryJob, a.bearer, 0, 1, 0},
 	} {
 		status := diagnoseJob(check.job.ID, check.bearer)
-		if status.Status != model.NotificationJobStatusCompleted || status.CompletedAt == "" ||
+		if status.Status != model.NotificationJobStatusCompleted || status.CompletedAt == "" || status.Coverage != "complete" || status.PendingCount != 0 ||
 			status.TotalCount != check.success+check.skipped+check.unknown || status.SuccessCount != check.success || status.SkippedCount != check.skipped || status.UnknownCount != check.unknown || status.FailureCount != 0 {
 			t.Errorf("job %s has unexpected status or delivery counters: %+v", check.job.ID, status)
 		}
 	}
 
 	aReceipts := jobPath(aJob.ID) + "/receipts"
-	var page1, page2 listResponse[storage.TenantJobReceipt]
-	request(http.MethodGet, aReceipts+"?limit=1", a.bearer, "", http.StatusOK, &page1)
-	if len(page1.Items) != 1 || !page1.HasMore || page1.NextCursor != page1.Items[0].ID {
-		t.Fatalf("unexpected first receipt page: %+v", page1)
-	}
-	request(http.MethodGet, aReceipts+"?limit=1&cursor="+url.QueryEscape(page1.NextCursor), a.bearer, "", http.StatusOK, &page2)
-	if len(page2.Items) != 1 || page2.HasMore || page2.NextCursor != "" || page1.Items[0].ID == page2.Items[0].ID {
-		t.Fatalf("unexpected second receipt page: %+v", page2)
-	}
-	receipts := map[uuid.UUID]storage.TenantJobReceipt{
-		page1.Items[0].DeviceID: page1.Items[0],
-		page2.Items[0].DeviceID: page2.Items[0],
-	}
-	assertReceipt := func(receipt storage.TenantJobReceipt, deviceID, regID uuid.UUID, status model.DeliveryStatus, reason string) {
-		t.Helper()
-		if receipt.DeviceID != deviceID || receipt.RegistrationID != regID || receipt.Status != status ||
-			receipt.StatusReason != reason || receipt.DispatchedAt == nil {
-			t.Errorf("unexpected %s receipt: %+v", status, receipt)
-		}
-	}
-	assertReceipt(receipts[phoneID], phoneID, aPhoneReg.ID, model.DeliveryStatusSkipped, model.TenantPushReasonRecipientStale)
-	assertReceipt(receipts[tabletID], tabletID, aTabletReg.ID, model.DeliveryStatusSuccess, "")
-	var retryReceipts listResponse[storage.TenantJobReceipt]
-	request(http.MethodGet, jobPath(retryJob.ID)+"/receipts", a.bearer, "", http.StatusOK, &retryReceipts)
-	if len(retryReceipts.Items) != 1 {
-		t.Fatalf("unexpected retry job receipt count: %d", len(retryReceipts.Items))
-	}
-	assertReceipt(retryReceipts.Items[0], tabletID, aTabletReg.ID, model.DeliveryStatusSkipped, model.TenantPushReasonRecipientStale)
-	for _, check := range []struct {
-		jobID, bearer string
-		registration  uuid.UUID
-		status        model.DeliveryStatus
-		reason        string
-	}{
-		{bJob.ID, b.bearer, bPhoneReg.ID, model.DeliveryStatusSuccess, ""},
-		{movedJob.ID, secondAccount.bearer, confirmedPhone.ID, model.DeliveryStatusSuccess, ""},
-		{lostJob.ID, b.bearer, bPhoneReg.ID, model.DeliveryStatusUnknown, model.TenantPushReasonDeliveryUnknown},
-	} {
+	for _, pair := range [][2]string{{aJob.ID, a.bearer}, {retryJob.ID, a.bearer}, {movedJob.ID, a.bearer}, {bJob.ID, b.bearer}} {
 		var page listResponse[storage.TenantJobReceipt]
-		request(http.MethodGet, jobPath(check.jobID)+"/receipts", check.bearer, "", http.StatusOK, &page)
-		if len(page.Items) != 1 {
-			t.Fatalf("unexpected receipt count for %s: %d", check.jobID, len(page.Items))
+		request(http.MethodGet, jobPath(pair[0])+"/receipts?limit=1", pair[1], "", http.StatusOK, &page)
+		if page.Items == nil || len(page.Items) != 0 || page.HasMore {
+			t.Fatalf("successful or skipped individual result: %+v", page)
 		}
-		assertReceipt(page.Items[0], phoneID, check.registration, check.status, check.reason)
+	}
+	var unresolved listResponse[storage.TenantJobReceipt]
+	request(http.MethodGet, jobPath(lostJob.ID)+"/receipts", b.bearer, "", http.StatusOK, &unresolved)
+	if len(unresolved.Items) != 1 || unresolved.Items[0].DeviceID != phoneID || unresolved.Items[0].RegistrationID != bPhoneReg.ID || unresolved.Items[0].Status != model.DeliveryStatusUnknown || unresolved.Items[0].StatusReason != model.TenantPushReasonDeliveryUnknown || unresolved.Items[0].DispatchedAt == nil {
+		t.Fatalf("lost response: %+v", unresolved)
 	}
 	if registration := getRegistration(b, phoneID); registration != bPhoneReg {
 		t.Fatalf("unknown outcome changed tenant B registration: %+v", registration)
@@ -757,7 +690,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		t.Helper()
 		invalidSince.Store(ts)
 		job := submit(b, `{"title":"expired"}`)
-		dispatchTasks(fanout(job, 1))
+		dispatchJob(job, nil)
 		current := getRegistration(b, phoneID)
 		if current.Valid != preserve || diagnoseJob(job.ID, b.bearer).FailureCount != 1 {
 			t.Fatalf("APNs 410 timestamp %d: valid=%t, want %t", ts, current.Valid, preserve)
@@ -779,7 +712,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodGet, aReceipts+"?cursor=not-a-uuid", a.bearer, "", http.StatusBadRequest, nil)
 
 	rejectedJob := submit(a, fmt.Sprintf(`{"title":%q}`, providerRejectedTitle))
-	dispatchTasks(fanout(rejectedJob, 1))
+	dispatchJob(rejectedJob, nil)
 	request(http.MethodGet, aProviderPath, readKey, "", http.StatusOK, &route)
 	if route.Ready || route.ReadinessReason != "provider_authorization_failed" ||
 		!getRegistration(a, phoneID).Valid || diagnoseJob(rejectedJob.ID, a.bearer).FailureCount != 1 {
@@ -795,12 +728,12 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	request(http.MethodPost, providersPath, manageKey, createProviderBody(healthyBundle, nextCredentials), http.StatusCreated, &healthyRoute)
 	healthy.routeID = healthyRoute.ID
 	healthyID := uuid.New()
-	_, healthyRegistration := enroll(healthy, healthyID, healthyToken)
+	enroll(healthy, healthyID, healthyToken)
 	assertMixedReadiness := func(reason string) {
 		t.Helper()
 		before := healthyCalls.Load()
 		job := submit(a, fmt.Sprintf(`{"title":%q}`, mixedReadinessTitle))
-		dispatchTasks(fanout(job, 1))
+		dispatchJob(job, nil)
 		status := diagnoseJob(job.ID, a.bearer)
 		if status.Status != model.NotificationJobStatusCompleted || status.TotalCount != 2 ||
 			status.SuccessCount != 1 || status.SkippedCount != 1 || status.FailureCount != 0 || healthyCalls.Load()-before != 1 {
@@ -808,15 +741,9 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		}
 		var page listResponse[storage.TenantJobReceipt]
 		request(http.MethodGet, jobPath(job.ID)+"/receipts", a.bearer, "", http.StatusOK, &page)
-		if len(page.Items) != 2 {
-			t.Fatalf("unexpected mixed delivery receipt count: %d", len(page.Items))
+		if len(page.Items) != 0 {
+			t.Fatalf("unexpected exceptions: %+v", page)
 		}
-		results := map[uuid.UUID]storage.TenantJobReceipt{
-			page.Items[0].DeviceID: page.Items[0],
-			page.Items[1].DeviceID: page.Items[1],
-		}
-		assertReceipt(results[phoneID], phoneID, confirmedPhone.ID, model.DeliveryStatusSkipped, reason)
-		assertReceipt(results[healthyID], healthyID, healthyRegistration.ID, model.DeliveryStatusSuccess, "")
 		if !getRegistration(a, phoneID).Valid {
 			t.Fatalf("skipping %s invalidated the registration", reason)
 		}
@@ -852,14 +779,15 @@ func TestTenantUserSendIsolation(t *testing.T) {
 
 	request(http.MethodPost, phonePath+"/identify", a.bearer, ownershipBody(returned.OwnershipVersion, secondAccount.uid), http.StatusOK, &moved)
 	pending := submit(a, `{"title":"erase this payload","data":{"account":"shared-customer"}}`)
-	fanout(pending, 1)
 	otherRegistration := getRegistration(b, phoneID)
+	dispatchJob(pending, func() {
 
-	for range 2 {
-		if res := request(http.MethodDelete, aUserPath, writeKey, "", http.StatusNoContent, nil); res.Body.Len() != 0 {
-			t.Fatalf("delete returned a response body: %s", res.Body)
+		for range 2 {
+			if res := request(http.MethodDelete, aUserPath, writeKey, "", http.StatusNoContent, nil); res.Body.Len() != 0 {
+				t.Fatalf("delete returned a response body: %s", res.Body)
+			}
 		}
-	}
+	})
 	request(http.MethodDelete, aUserPath, b.bearer, "", http.StatusNotFound, nil)
 	request(http.MethodGet, aUserPath, readKey, "", http.StatusNotFound, nil)
 	request(http.MethodGet, firstProperties, readKey, "", http.StatusNotFound, nil)
@@ -886,10 +814,9 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 	var redactedReceipts listResponse[storage.TenantJobReceipt]
 	request(http.MethodGet, jobPath(pending.ID)+"/receipts", a.bearer, "", http.StatusOK, &redactedReceipts)
-	if len(redactedReceipts.Items) != 1 {
+	if len(redactedReceipts.Items) != 0 {
 		t.Fatalf("unexpected receipt count after account deletion: %d", len(redactedReceipts.Items))
 	}
-	assertReceipt(redactedReceipts.Items[0], healthyID, healthyRegistration.ID, model.DeliveryStatusSkipped, model.TenantPushReasonRecipientStale)
 	if status := diagnoseJob(bJob.ID, b.bearer); status.Payload == nil || status.SuccessCount != 1 {
 		t.Fatalf("account deletion changed the other tenant's job: %+v", status)
 	}
@@ -902,10 +829,25 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	}
 }
 
-func fanoutPushJob(ctx context.Context, store *storage.PostgresStore, job model.JobItem, emit func(context.Context, model.SendTask) error) error {
-	return workers.PlanTenantPush(ctx, store, job, func(ctx context.Context, batch model.PushBatch) error {
-		return workers.FanoutTenantPush(ctx, store, 1, batch, emit)
-	})
+func fanoutPushJob(ctx context.Context, store *storage.PostgresStore, job model.JobItem, emit func(context.Context, workers.PushTask) error) error {
+	for {
+		err := workers.PlanTenantPush(ctx, store, job, func(ctx context.Context, batch model.PushBatch) error {
+			batch.RetryLimit = 1
+			return workers.FanoutTenantPush(ctx, store, 500, 50, batch, emit)
+		})
+		if err != nil {
+			return err
+		}
+		state, err := store.GetTenantJob(ctx, job.TenantID, job.ID)
+		if err != nil || state.CompletedAt != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 }
 
 func openTenantUserSendTestStore(t *testing.T, ctx context.Context) *storage.PostgresStore {
@@ -1075,26 +1017,22 @@ func TestPushRetryAdmission(t *testing.T) {
 			}))
 			defer mock.Close()
 			routes := dispatch.NewTenantChannelRouter(providers, &config.Config{APNSEndpoint: mock.URL, APNSClientPool: 1, APNSMaxConcurrent: 1, MaxRetryNotification: 1})
-			outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
-			if err := fanoutPushJob(ctx, store, job, func(ctx context.Context, task model.SendTask) error {
-				return workers.DispatchTenantPush(ctx, store, routes, task, outcomes)
+			if err := fanoutPushJob(ctx, store, job, func(_ context.Context, task workers.PushTask) error {
+				workers.DispatchTenantPush(store, routes, task)
+				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			outcome, err := outcomes.Receive(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			result := outcome.Get().Receipt
-			if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{result}); err != nil {
-				t.Fatal(err)
+			state, err := store.GetTenantJob(ctx, tenant, job.ID)
+			if err != nil || state.TotalCount != 1 || state.CompletedAt == nil {
+				t.Fatalf("state=%+v err=%v", state, err)
 			}
 			if change == "direct" || change == "topic" {
-				if result.Status != model.DeliveryStatusSuccess || calls.Load() != 2 {
-					t.Fatalf("retry = %+v after %d calls", result, calls.Load())
+				if state.SuccessCount != 1 || calls.Load() != 2 {
+					t.Fatalf("retry = %+v after %d calls", state, calls.Load())
 				}
-			} else if result.Status != model.DeliveryStatusSkipped || result.StatusReason != model.TenantPushReasonRecipientStale || calls.Load() != 1 {
-				t.Fatalf("stale retry = %+v after %d calls", result, calls.Load())
+			} else if state.SkippedCount != 1 || calls.Load() != 1 {
+				t.Fatalf("stale retry = %+v after %d calls", state, calls.Load())
 			}
 		})
 	}

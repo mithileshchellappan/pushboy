@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -66,17 +67,18 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected := map[string]bool{}
+	expected := map[string]uuid.UUID{}
 	for i := 1; i <= 3; i++ {
 		device, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), storage.InstallationObservations{}, &user.UID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		token := fmt.Sprintf("%064x", i)
-		if _, err := store.RegisterPush(ctx, tenant, device.ID, storage.TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route.ID, Token: token}); err != nil {
+		reg, err := store.RegisterPush(ctx, tenant, device.ID, storage.TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route.ID, Token: token})
+		if err != nil {
 			t.Fatal(err)
 		}
-		expected["/3/device/"+token] = true
+		expected["/3/device/"+token] = reg.ID
 	}
 	router := New(store, newTenantJobQueue(1), nil, providers).setupRouter()
 	request := func(method, path, body string, want int, result any) {
@@ -101,6 +103,7 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 
 	var mu sync.Mutex
 	calls := 0
+	var interruptedRegistration uuid.UUID
 	interrupted := make(chan struct{})
 	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
@@ -112,8 +115,11 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 		mu.Lock()
 		calls++
 		n := calls
-		if !expected[r.URL.Path] || r.Method != "POST" || r.Header.Get("apns-topic") != appID {
+		if expected[r.URL.Path] == uuid.Nil || r.Method != "POST" || r.Header.Get("apns-topic") != appID {
 			t.Errorf("wrong or duplicate APNs identity on request %d", n)
+		}
+		if n == 2 {
+			interruptedRegistration = expected[r.URL.Path]
 		}
 		delete(expected, r.URL.Path)
 		mu.Unlock()
@@ -133,7 +139,7 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 		cmd := exec.CommandContext(ctx, binary)
 		cmd.Env = []string{
 			"DATABASE_URL=" + dsn, "SERVER_PORT=127.0.0.1:0", "WORKER_COUNT=1",
-			"SENDER_COUNT=1", "LA_SENDER_COUNT=1", "OUTCOME_BATCH_SIZE=1",
+			"SENDER_COUNT=1", "LA_SENDER_COUNT=1",
 			"APNS_ENDPOINT=" + apns.URL, "PROVIDER_ENCRYPTION_ACTIVE_KEY_ID=test-key",
 			"PROVIDER_ENCRYPTION_KEYS=" + encryptionKeys, "GORACE=halt_on_error=1",
 		}
@@ -185,6 +191,24 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 	if err := first.Wait(); err == nil || first.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 		t.Fatalf("expected killed server: %v", err)
 	}
+	pending, err := store.GetTenantJob(ctx, tenant, jobID)
+	if err != nil || pending.SuccessCount != 1 || pending.UnknownCount != 0 || pending.CompletedAt != nil {
+		t.Fatalf("interrupted send settled before lease expiration: %+v %v", pending, err)
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var reserved, settled string
+	if err := db.QueryRowContext(ctx, `UPDATE push_batches SET lease_until=now()-interval '1 second'
+       WHERE tenant_id=$1 AND job_id=$2 AND lease_until>now() RETURNING reserved::text,settled::text`, tenant, jobID).Scan(&reserved, &settled); err != nil || reserved != "110" || settled != "100" {
+		t.Fatalf("interrupted progress = %s/%s %v", reserved, settled, err)
+	}
 	second := start()
 	waitForSuccess(2)
 	if err := second.Process.Signal(syscall.SIGTERM); err != nil {
@@ -194,19 +218,18 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	apns.Close()
-	pending, err := store.GetTenantJob(ctx, tenant, jobID)
-	if err != nil {
-		t.Fatal(err)
+	var exceptions listResponse[storage.TenantJobReceipt]
+	request("GET", "notifications/"+jobID+"/receipts", "", http.StatusOK, &exceptions)
+	if len(exceptions.Items) != 1 || exceptions.Items[0].RegistrationID != interruptedRegistration || exceptions.Items[0].Status != model.DeliveryStatusUnknown || exceptions.HasMore {
+		t.Fatalf("exceptions = %+v", exceptions)
 	}
-	if pending.SuccessCount != 2 || pending.UnknownCount != 0 || pending.CompletedAt != nil {
-		t.Fatalf("interrupted send settled before claim expiration: %+v", pending)
-	}
-	if err := store.ReconcileTenantPushJobs(ctx, time.Millisecond, 0, 10); err != nil {
-		t.Fatal(err)
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM delivery_receipts WHERE job_id=$1)+(SELECT count(*) FROM push_batches WHERE job_id=$1)+(SELECT count(*) FROM queue_handoffs WHERE dedupe_key=$1)`, jobID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("retained %d transient or receipt rows: %v", count, err)
 	}
 	var final publishJobResponse
 	request("GET", "notifications/"+jobID, "", http.StatusOK, &final)
-	if calls != 3 || len(expected) != 0 || final.ID != jobID ||
+	if final.Coverage != "complete" || final.PendingCount != 0 || calls != 3 || len(expected) != 0 || final.ID != jobID ||
 		final.Status != model.NotificationJobStatusCompleted || final.TotalCount != 3 || final.SuccessCount != 2 ||
 		final.UnknownCount != 1 || final.FailureCount != 0 || final.SkippedCount != 0 || final.CompletedAt == "" {
 		t.Fatalf("requests=%d missing=%d job=%+v", calls, len(expected), final)

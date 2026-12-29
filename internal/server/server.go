@@ -293,17 +293,14 @@ func (s *Server) handleSendNotification(w http.ResponseWriter, r *http.Request, 
 		status = "queued"
 		s.enqueueImmediateJob(r, model.JobItem{
 			ID:       job.ID,
-			JobType:  model.JobTypePush,
 			Payload:  &payload,
 			TenantID: tenantID,
-			UserID:   job.UserID,
-			TopicID:  job.TopicID,
 		})
 	} else if s.OnPushScheduled != nil {
 		s.OnPushScheduled()
 	}
 
-	s.respond(w, r, map[string]string{"status": status, "job_id": job.ID, "notification_id": job.ID}, http.StatusAccepted)
+	s.respond(w, r, map[string]string{"status": status, "job_id": job.ID, "notification_id": job.ID, "job_status": string(job.Status)}, http.StatusAccepted)
 }
 
 func (s *Server) handleGetJobStatus(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {

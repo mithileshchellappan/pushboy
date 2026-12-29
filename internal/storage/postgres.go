@@ -24,8 +24,7 @@ type PostgresStore struct {
 	scanSlots     dbSlots
 	pushSlots     dbSlots
 	pushRange     preparedStatement
-	pushPage      preparedStatement
-	pushClaim     preparedStatement
+	pushTargets   preparedStatement
 	pushAdmission preparedStatement
 }
 
@@ -162,6 +161,22 @@ func prepareSchema(db *sql.DB, upgrade bool) error {
 			return fmt.Errorf("schema %d requires an offline upgrade; stop old processes and run pushboy migrate", version)
 		}
 	}
+	if version > 0 && version < 49 {
+		if err := m.Migrate(49); err != nil {
+			return err
+		}
+		version = 49
+	}
+	if version == 49 {
+		var active bool
+		if err := conn.QueryRowContext(context.Background(), `SELECT EXISTS (SELECT FROM publish_jobs WHERE tenant_id IS NOT NULL AND completed_at IS NULL
+        AND (batch_count>0 OR scan_complete OR total_count>0))`).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			return errors.New("drain selected normal push jobs before upgrading")
+		}
+	}
 	err = m.Up()
 	if errors.Is(err, migrate.ErrNoChange) {
 		return nil
@@ -193,6 +208,7 @@ func scanPublishJob(scanner interface{ Scan(dest ...any) error }) (*PublishJob, 
 		&job.SkippedCount,
 		&job.UnknownCount,
 		&job.ExpiresAt,
+		&job.Coverage,
 	)
 	if err != nil {
 		return nil, err
@@ -230,46 +246,14 @@ func (s *PostgresStore) NextScheduledPush(ctx context.Context) (time.Duration, b
 }
 
 func (s *PostgresStore) GetScheduledJobs(ctx context.Context) ([]PublishJob, error) {
-	query := `
-		WITH promoted AS (
-			UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
-				SELECT id FROM publish_jobs
-				WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW()
-				ORDER BY scheduled_at ASC, id ASC
-				LIMIT $1
-				FOR UPDATE SKIP LOCKED
-			) RETURNING id, COALESCE(tenant_topic_id, '') AS tenant_topic_id, COALESCE(user_uid::text, '') AS user_uid_text, payload,
-				status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
-		), handoffs AS (
-			INSERT INTO queue_handoffs (id, tenant_id, lane, stage, dedupe_key, payload, status, attempt_count, max_attempts, next_attempt_at)
-			SELECT gen_random_uuid(), p.tenant_id, 'push', 'job', p.id,
-				jsonb_build_object('jobId', p.id, 'tenantId', p.tenant_id::text),
-				'PENDING', 0, $2, clock_timestamp()
-			FROM promoted p
-			ON CONFLICT (lane, stage, dedupe_key) DO NOTHING
-		)
-		SELECT id, tenant_topic_id, user_uid_text, payload,
-			status, total_count, success_count, failure_count, created_at, completed_at, scheduled_at, tenant_id, skipped_count, unknown_count, expires_at
-		FROM promoted`
-
-	rows, err := s.db.QueryContext(ctx, query, ScheduledJobsBatchLimit, DefaultQueueHandoffMaxAttempts)
-
-	if err != nil {
-		return nil, fmt.Errorf("error fetching pending jobs: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var jobs []PublishJob
-	for rows.Next() {
-		job, err := scanPublishJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("error scanning job: %w", err)
-		}
-		jobs = append(jobs, *job)
-	}
-
-	return jobs, rows.Err()
-
+	return readPushOffers(s.db.QueryContext(ctx, `
+		UPDATE publish_jobs SET status = 'QUEUED' WHERE id IN (
+			SELECT id FROM publish_jobs
+			WHERE tenant_id IS NOT NULL AND status = 'SCHEDULED' AND scheduled_at <= NOW()
+			ORDER BY scheduled_at, id
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		) RETURNING id, payload, tenant_id`, ScheduledJobsBatchLimit))
 }
 
 func (s *PostgresStore) PoolStats() sql.DBStats {
@@ -277,5 +261,5 @@ func (s *PostgresStore) PoolStats() sql.DBStats {
 }
 
 func (s *PostgresStore) Close() error {
-	return errors.Join(s.subscribe.close(), s.pushRange.close(), s.pushPage.close(), s.pushClaim.close(), s.pushAdmission.close(), s.db.Close())
+	return errors.Join(s.subscribe.close(), s.pushRange.close(), s.pushTargets.close(), s.pushAdmission.close(), s.db.Close())
 }

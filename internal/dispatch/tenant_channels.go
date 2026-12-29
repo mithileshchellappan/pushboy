@@ -233,7 +233,7 @@ func (r *TenantChannelRouter) resolveDelivery(ctx context.Context, ref model.Pro
 		if liveActivity {
 			pool, maxConcurrent = cfg.LAFCMClientPool, cfg.LAFCMMaxConcurrent
 		}
-		client, err = fcm.NewClientForProject(ctx, credential, namespace.ApplicationID, pool, maxConcurrent, cfg.MaxRetryNotification)
+		client, err = fcm.NewClientForProject(ctx, credential, namespace.ApplicationID, pool, maxConcurrent)
 	}
 	if err != nil {
 		return tenantDeliveryClient{}, storage.ErrProviderRouteUnavailable

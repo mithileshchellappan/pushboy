@@ -1,6 +1,9 @@
 package model
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 type Platform string
 
@@ -21,8 +24,9 @@ const (
 )
 
 type NotificationPayload struct {
-	OS       *string   `json:"os,omitempty"`
-	Provider *Platform `json:"provider,omitempty"`
+	ExpiresAt *time.Time `json:"-"`
+	OS        *string    `json:"os,omitempty"`
+	Provider  *Platform  `json:"provider,omitempty"`
 
 	Title string `json:"title"`
 	Body  string `json:"body"`

@@ -38,8 +38,8 @@ func TestParseFCMError(t *testing.T) {
 		{"typed unregistered", unregisteredBody, http.StatusNotFound, true, "registration-token-not-registered"},
 		{"wrong status", unregisteredBody, http.StatusBadRequest, false, "provider request failed"},
 		{"wrong detail type", `{"error":{"details":[{"errorCode":"UNREGISTERED"}]}}`, http.StatusNotFound, false, "provider request failed"},
-		{"third-party auth rejection", `{"error":{"status":"UNAUTHENTICATED","details":[{` + fcmDetails + `,"errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}`, http.StatusUnauthorized, false, "provider request failed"},
-		{"wrong namespace", `{"error":{"status":"PERMISSION_DENIED","details":[{` + fcmDetails + `,"errorCode":"SENDER_ID_MISMATCH"}]}}`, http.StatusForbidden, false, "provider request failed"},
+		{"third-party auth rejection", `{"error":{"status":"UNAUTHENTICATED","details":[{` + fcmDetails + `,"errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}`, http.StatusUnauthorized, false, "third-party authorization failed"},
+		{"wrong namespace", `{"error":{"status":"PERMISSION_DENIED","details":[{` + fcmDetails + `,"errorCode":"SENDER_ID_MISMATCH"}]}}`, http.StatusForbidden, false, "registration mismatch"},
 		{"provider message only", `{"error":{"message":"secret-body-sentinel UNREGISTERED","status":"secret-status-sentinel"}}`, http.StatusNotFound, false, "provider request failed"},
 		{"malformed json", `secret-error-sentinel`, http.StatusInternalServerError, false, "provider request failed"},
 	} {
@@ -66,7 +66,7 @@ func TestSendWithAdmissionAndroidPayload(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var got FcmRequest
-			client := newClient("project", 1, 1, 0)
+			client := newClient("project", 1, 1)
 			client.httpClients[0].Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				if err := json.NewDecoder(req.Body).Decode(&got); err != nil {
 					t.Fatal(err)
@@ -83,7 +83,7 @@ func TestSendWithAdmissionAndroidPayload(t *testing.T) {
 	}
 }
 
-func TestSendMessageUsesConfiguredRetryLimit(t *testing.T) {
+func TestSendMessageLeavesRetryToRange(t *testing.T) {
 	var attempts, admissions atomic.Int32
 	client := &Client{
 		httpClients: []*http.Client{{
@@ -97,10 +97,10 @@ func TestSendMessageUsesConfiguredRetryLimit(t *testing.T) {
 				}, nil
 			}),
 		}},
-		sem:        make(chan struct{}, 1),
-		projectID:  "project",
-		maxRetries: 1,
-		oauthGate:  make(chan struct{}, 1),
+		sem:       make(chan struct{}, 1),
+		projectID: "project",
+
+		oauthGate: make(chan struct{}, 1),
 		loadToken: func(context.Context) (*oauth2.Token, error) {
 			return &oauth2.Token{AccessToken: "fixture"}, nil
 		},
@@ -111,12 +111,12 @@ func TestSendMessageUsesConfiguredRetryLimit(t *testing.T) {
 		return nil
 	})
 	if !errors.Is(err, model.ErrProviderTransientRefusal) {
-		t.Fatalf("SendWithAdmission error = %v, want transient refusal after retry exhaustion", err)
+		t.Fatalf("SendWithAdmission error = %v, want transient refusal after one attempt", err)
 	}
-	if got := attempts.Load(); got != 2 {
-		t.Fatalf("attempts = %d, want initial attempt plus one retry", got)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want one attempt", got)
 	}
-	if got := admissions.Load(); got != 2 {
+	if got := admissions.Load(); got != 1 {
 		t.Fatalf("admissions = %d, want one check per attempt", got)
 	}
 }
@@ -149,20 +149,26 @@ func TestSendWithAdmissionRunsAfterCapacityAndCredentialsAndBeforeRetry(t *testi
 		loadToken: func(context.Context) (*oauth2.Token, error) {
 			return &oauth2.Token{AccessToken: "synthetic"}, nil
 		},
-		projectID:  "configured-project",
-		sem:        sem,
-		maxRetries: 1,
+		projectID: "configured-project",
+		sem:       sem,
 	}
-	err := client.SendWithAdmission(ctx, "device-token-sentinel", &model.NotificationPayload{Body: "secret-payload-sentinel"}, func(context.Context) error {
-		if len(sem) != 1 {
-			t.Fatal("admission ran before capacity was acquired")
-		}
-		checks++
-		if checks == 2 {
-			return errors.New("secret-admission-database-sentinel")
-		}
-		return nil
-	})
+	send := func() error {
+		return client.SendWithAdmission(ctx, "device-token-sentinel", &model.NotificationPayload{Body: "secret-payload-sentinel"}, func(context.Context) error {
+			if len(sem) != 1 {
+				t.Fatal("admission ran before capacity was acquired")
+			}
+			checks++
+			if checks == 2 {
+				return errors.New("secret-admission-database-sentinel")
+			}
+			return nil
+		})
+	}
+	err := send()
+	if !errors.Is(err, model.ErrProviderTransientRefusal) {
+		t.Fatalf("first attempt %v", err)
+	}
+	err = send()
 	if !errors.Is(err, model.ErrProviderAdmissionCheck) || checks != 2 || attempts != 1 || len(sem) != 0 {
 		t.Fatalf("dispatch returned %v, checks=%d attempts=%d capacity=%d", err, checks, attempts, len(sem))
 	}
@@ -201,14 +207,20 @@ func TestFCMTenantPushClassifiesFinalProviderRefusal(t *testing.T) {
 				loadToken: func(context.Context) (*oauth2.Token, error) {
 					return &oauth2.Token{AccessToken: "synthetic"}, nil
 				},
-				sem:        make(chan struct{}, 1),
-				projectID:  "configured-project",
-				maxRetries: 1,
+				sem:       make(chan struct{}, 1),
+				projectID: "configured-project",
 			}
-			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error {
-				checks++
-				return nil
-			})
+			send := func() error {
+				return client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error {
+					checks++
+					return nil
+				})
+			}
+			err := send()
+			if !errors.Is(err, model.ErrProviderTransientRefusal) {
+				t.Fatalf("first attempt %v", err)
+			}
+			err = send()
 			if !errors.Is(err, test.want) || attempts != 2 || checks != 2 {
 				t.Fatalf("send returned %v with %d attempts and %d admission checks, want %v and 2 each",
 					err, attempts, checks, test.want)
@@ -235,7 +247,7 @@ func TestFCMRejectedBearerRefresh(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts, checks, exchanges := 0, 0, 0
-			client := newClient("target-project", 1, 1, 0)
+			client := newClient("target-project", 1, 1)
 			client.oauthGate = make(chan struct{}, 1)
 			client.loadToken = func(context.Context) (*oauth2.Token, error) {
 				exchanges++
@@ -259,16 +271,25 @@ func TestFCMRejectedBearerRefresh(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			err := client.SendWithAdmission(t.Context(), "registration", &model.NotificationPayload{}, func(context.Context) error {
-				checks++
-				if exchanges == 0 || len(client.sem) != 1 {
-					t.Fatal("admission ran before OAuth credentials or capacity were ready")
+			send := func() error {
+				return client.SendWithAdmission(t.Context(), "registration", &model.NotificationPayload{}, func(context.Context) error {
+					checks++
+					if exchanges == 0 || len(client.sem) != 1 {
+						t.Fatal("admission ran before OAuth credentials or capacity were ready")
+					}
+					if tc.stale && checks == 2 {
+						return model.ErrProviderAdmission
+					}
+					return nil
+				})
+			}
+			err := send()
+			if !tc.denied {
+				if !errors.Is(err, model.ErrProviderUnavailable) {
+					t.Fatalf("first attempt %v", err)
 				}
-				if tc.stale && checks == 2 {
-					return model.ErrProviderAdmission
-				}
-				return nil
-			})
+				err = send()
+			}
 			if !errors.Is(err, tc.want) || attempts != tc.attempts || checks != tc.checks || exchanges != tc.exchanges {
 				t.Fatalf("send returned %v, attempts=%d checks=%d exchanges=%d", err, attempts, checks, exchanges)
 			}
@@ -332,9 +353,8 @@ func TestFCMLostReplyDoesNotRetryOrLoseUncertainty(t *testing.T) {
 		loadToken: func(context.Context) (*oauth2.Token, error) {
 			return &oauth2.Token{AccessToken: "synthetic"}, nil
 		},
-		sem:        make(chan struct{}, 1),
-		projectID:  "configured-project",
-		maxRetries: 2,
+		sem:       make(chan struct{}, 1),
+		projectID: "configured-project",
 	}
 	err := client.SendWithAdmission(t.Context(), "device-token-sentinel", &model.NotificationPayload{}, func(context.Context) error {
 		checks++
@@ -399,7 +419,7 @@ func TestFCMOAuthCredentialRejection(t *testing.T) {
 				return resp, err
 			})
 			raw := oauthTestServiceAccount(t, endpoint)
-			client, err := newClientForProject(t.Context(), raw, "routed-project", 1, 1, 0, transport)
+			client, err := newClientForProject(t.Context(), raw, "routed-project", 1, 1, transport)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -460,7 +480,7 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 	defer close(release)
 
 	raw := oauthTestServiceAccount(t, auth.URL)
-	client, err := NewClientForProject(t.Context(), raw, "routed-project", 1, 2, 0)
+	client, err := NewClientForProject(t.Context(), raw, "routed-project", 1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,16 +532,14 @@ func TestFCMOAuthRefreshAndWaitingSendersCanBeCanceled(t *testing.T) {
 
 	cancelWait, second := sendAsync()
 	defer cancelWait()
-	for len(client.sem) != 2 {
-		select {
-		case <-ctx.Done():
-			t.Fatal("second sender did not acquire capacity before waiting for OAuth")
-		case <-time.After(time.Millisecond):
-		}
+	select {
+	case err := <-second:
+		t.Fatalf("send did not wait for OAuth: %v", err)
+	case <-time.After(20 * time.Millisecond):
 	}
 	cancelWait()
 	waitCanceled(second)
-	if len(client.sem) != 1 || exchanges.Load() != 1 {
+	if len(client.sem) != 0 || exchanges.Load() != 1 {
 		t.Fatalf("waiting sender leaked capacity or started another exchange: capacity=%d exchanges=%d", len(client.sem), exchanges.Load())
 	}
 
@@ -577,9 +595,8 @@ func TestPrivateLiveActivityFCMReturnsRetryableRefusalAfterOneSubmission(t *test
 		loadToken: func(context.Context) (*oauth2.Token, error) {
 			return &oauth2.Token{AccessToken: "synthetic"}, nil
 		},
-		projectID:  "tenant-project",
-		sem:        make(chan struct{}, 1),
-		maxRetries: 1,
+		projectID: "tenant-project",
+		sem:       make(chan struct{}, 1),
 	}
 	request := &model.LiveActivityRequest{
 		Action: model.LiveActivityActionUpdate, ActivityID: "order", ActivityType: "Order", Private: &identity,
@@ -685,20 +702,14 @@ func TestLiveActivityFCMCollapseKey(t *testing.T) {
 	}
 }
 
-func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
+func TestFCMRetryAfterWithoutInlineRetry(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		status       int
-		retryAfter   string
-		wantErr      error
-		wantAttempts int
-		minElapsed   time.Duration
-		maxElapsed   time.Duration
+		name       string
+		status     int
+		retryAfter string
+		delay      time.Duration
 	}{
-		{"zero Retry-After retries without default backoff", http.StatusServiceUnavailable, "0", nil, 2, 0, 400 * time.Millisecond},
-		{"short Retry-After within inline cap waits and retries", http.StatusTooManyRequests, "1", nil, 2, 900 * time.Millisecond, 2 * time.Second},
-		{"long Retry-After stops inline retry immediately", http.StatusTooManyRequests, "60", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
-		{"429 without Retry-After stops inline retry immediately", http.StatusTooManyRequests, "", model.ErrProviderTransientRefusal, 1, 0, 500 * time.Millisecond},
+		{"zero", 503, "0", 0}, {"short", 429, "1", time.Second}, {"long", 429, "60", time.Minute}, {"fallback", 429, "", time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts := 0
@@ -722,21 +733,21 @@ func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 				loadToken: func(context.Context) (*oauth2.Token, error) {
 					return &oauth2.Token{AccessToken: "synthetic"}, nil
 				},
-				sem:        make(chan struct{}, 1),
-				projectID:  "project",
-				maxRetries: 2,
+				sem:       make(chan struct{}, 1),
+				projectID: "project",
 			}
 			start := time.Now()
 			err := client.SendWithAdmission(t.Context(), "token", &model.NotificationPayload{}, func(context.Context) error { return nil })
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("SendWithAdmission error = %v, want %v", err, tc.wantErr)
+			var hint *model.ProviderRetryAfter
+			if !errors.As(err, &hint) || attempts != 1 || time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("hint %v attempts %d", err, attempts)
 			}
-			if attempts != tc.wantAttempts {
-				t.Fatalf("attempts = %d, want %d", attempts, tc.wantAttempts)
-			}
-			elapsed := time.Since(start)
-			if elapsed < tc.minElapsed || elapsed > tc.maxElapsed {
-				t.Fatalf("elapsed = %v, want between %v and %v", elapsed, tc.minElapsed, tc.maxElapsed)
+			if tc.retryAfter == "" {
+				if !hint.Time.IsZero() || hint.Backoff != tc.delay {
+					t.Fatalf("fallback %+v", hint)
+				}
+			} else if hint.Time.Before(start.Add(tc.delay)) || hint.Time.After(time.Now().Add(tc.delay)) {
+				t.Fatalf("retry at %s", hint.Time)
 			}
 		})
 	}
@@ -744,7 +755,7 @@ func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 
 func TestFCMNotificationPayloadLimitAndRetry(t *testing.T) {
 	id := uuid.NewString()
-	client := newClient("target-project", 1, 1, 1)
+	client := newClient("target-project", 1, 1)
 	client.oauthGate = make(chan struct{}, 1)
 	client.loadToken = func(context.Context) (*oauth2.Token, error) {
 		return &oauth2.Token{AccessToken: "synthetic"}, nil
@@ -770,11 +781,63 @@ func TestFCMNotificationPayloadLimitAndRetry(t *testing.T) {
 	const empty = `{"data":{"notification_id":"","text":""},"android":{"collapse_key":"thread","priority":"NORMAL"}}`
 	payload.Data["text"] = strings.Repeat("x", 4096-len(empty)-len(id))
 	admit := func(context.Context) error { checks++; return nil }
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); !errors.Is(err, model.ErrProviderTransientRefusal) || attempts != 1 {
+		t.Fatalf("first attempt %v", err)
+	}
 	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); err != nil {
 		t.Fatal(err)
 	}
 	payload.Data["text"] += "x"
 	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); !errors.Is(err, model.ErrProviderFailed) || attempts != 2 || checks != 2 {
 		t.Fatalf("oversize FCM payload = %v, %d attempts, %d admissions", err, attempts, checks)
+	}
+}
+
+func TestFCMExpiryWaitingForCapacity(t *testing.T) {
+	client := newClient("project", 1, 1)
+	client.oauthGate = make(chan struct{}, 1)
+	client.loadToken = func(context.Context) (*oauth2.Token, error) { return &oauth2.Token{AccessToken: "synthetic"}, nil }
+	client.sem <- struct{}{}
+	client.httpClients[0].Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("expired request reached provider")
+		return nil, nil
+	})
+	expires := time.Now().Add(25 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := client.SendWithAdmission(ctx, "device", &model.NotificationPayload{ExpiresAt: &expires}, func(context.Context) error {
+		t.Fatal("expired request admitted")
+		return nil
+	})
+	if !errors.Is(err, model.ErrProviderAdmission) || ctx.Err() != nil {
+		t.Fatalf("expiry before admission = %v", err)
+	}
+}
+
+func TestFCMExpiryWaitingForRefresh(t *testing.T) {
+	client := newClient("project", 1, 1)
+	client.oauthGate = make(chan struct{}, 1)
+	var exchanges atomic.Int32
+	client.loadToken = func(ctx context.Context) (*oauth2.Token, error) {
+		exchanges.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	results := make(chan error, 50)
+	expires := time.Now().Add(100 * time.Millisecond)
+	for range cap(results) {
+		go func() {
+			results <- client.SendWithAdmission(ctx, "device", &model.NotificationPayload{ExpiresAt: &expires}, nil)
+		}()
+	}
+	for range cap(results) {
+		if err := <-results; !errors.Is(err, model.ErrProviderAdmission) {
+			t.Fatalf("expiry during refresh = %v", err)
+		}
+	}
+	if got := exchanges.Load(); got != 1 {
+		t.Fatalf("expected one exchange before expiry, got %d", got)
 	}
 }

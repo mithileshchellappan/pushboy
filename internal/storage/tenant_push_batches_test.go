@@ -52,9 +52,6 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, job.ID); err != nil {
-		t.Fatal(err)
-	}
 	runConcurrently(3, func(_ int) {
 		if got, err := store.PlanTenantPush(ctx, tenant, job.ID); err != nil || got.RouteVersions[route] != 1 || !slices.Equal(got.Ordinals, []int{0, 1, 2, 3}) {
 			t.Errorf("concurrent plan = %v, %v", got, err)
@@ -81,9 +78,8 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 	if epochs[0]+epochs[1] != 1 {
 		t.Fatalf("duplicate claims %v", epochs)
 	}
-	if ids, done, err := store.ScanTenantPushPage(ctx, batch, 1, 1); err != nil || done || len(ids) != 1 {
-		t.Fatalf("first page %v, %v, %v", ids, done, err)
-	}
+	batch.Generation = 1
+	reserveTargets(t, store, batch, 1, 1, 1)
 	if err := store.RecordTenantPushFanoutFailure(ctx, tenant, job.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +98,7 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 	if jobs, err := store.GetRecoverableTenantPushJobs(ctx, 0, 10, job.ID); err != nil || len(jobs) != 1 || jobs[0].ID != job.ID {
 		t.Fatalf("recovery alongside healthy siblings = %v, %v", jobs, err)
 	}
-	if got, err := store.PlanTenantPush(ctx, tenant, job.ID); err != nil || !slices.Equal(got.Ordinals, []int{model.PushBatchReplay, 3}) {
+	if got, err := store.PlanTenantPush(ctx, tenant, job.ID); err != nil || !slices.Equal(got.Ordinals, []int{3}) {
 		t.Fatalf("recovery plan %v, %v", got, err)
 	}
 	if ok, err := store.RenewTenantPushBatch(ctx, batch, 1, time.Minute); err != nil || ok {
@@ -111,8 +107,8 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 	if epoch, err := store.ClaimTenantPushBatch(ctx, batch, time.Minute); err != nil || epoch != 2 {
 		t.Fatalf("takeover = %d, %v", epoch, err)
 	}
-	if ids, done, err := store.ScanTenantPushPage(ctx, batch, 1, 2); err != nil || !done || len(ids) > 0 {
-		t.Fatalf("stale worker %v, %v, %v", ids, done, err)
+	if !reserveTargets(t, store, batch, 2, 2, 0).Done {
+		t.Fatal("expired owner still active")
 	}
 	if ok, err := store.RenewTenantPushBatch(ctx, batch, 1, time.Minute); err != nil || ok {
 		t.Fatalf("stale renewal %v %v", ok, err)
@@ -126,15 +122,30 @@ func TestPostgresPushRangeRecovery(t *testing.T) {
 			epoch = 2
 		}
 		b := model.PushBatch{Job: item, Ordinal: i, RouteVersions: batch.RouteVersions}
-		ids, done, err := store.ScanTenantPushPage(ctx, b, epoch, 2)
-		if err != nil || !done || len(ids) != 1 {
-			t.Errorf("range %d = %v, %v, %v", i, ids, done, err)
+		b.Generation = epoch
+		if i == 3 {
+			if r, err := store.ReserveTenantPush(ctx, b, uuid.New(), 2, 2); err != nil || len(r.Targets) > 0 {
+				t.Errorf("recover pending %v %v", r, err)
+				return
+			}
+		}
+		r, err := store.ReserveTenantPush(ctx, b, uuid.New(), 2, 2)
+		if err != nil || len(r.Targets) != 1 {
+			t.Errorf("range %d: %v %v", i, r, err)
+			return
+		}
+		if err := store.CheckpointTenantPush(ctx, b, r.ID, []PushResult{{Slot: 0, Status: model.DeliveryStatusSuccess}}); err != nil {
+			t.Error(err)
+			return
+		}
+		if r, err := store.ReserveTenantPush(ctx, b, uuid.New(), 2, 2); err != nil || !r.Done {
+			t.Errorf("close range %v %v", r, err)
 		}
 	})
 	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || got.TotalCount != 5 || got.Status != model.NotificationJobStatusDispatched {
+	if got, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || got.TotalCount != 5 || got.Status != model.NotificationJobStatusCompleted || got.SuccessCount != 4 || got.UnknownCount != 1 {
 		t.Fatalf("final job = %+v, %v", got, err)
 	}
 }
@@ -151,9 +162,7 @@ func TestPostgresPushRangeFailureBudget(t *testing.T) {
 	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
 	for i := range 4 {
 		if i == 1 {
-			if ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 1); err != nil || done || len(ids) != 1 {
-				t.Fatalf("page %v, %v, %v", ids, done, err)
-			}
+			acceptTargets(t, store, batch, reserveTargets(t, store, batch, 1, 1, 1))
 			if err := store.RecordTenantPushBatchFailure(ctx, batch, epoch-1); err != nil {
 				t.Fatal(err)
 			}
@@ -163,19 +172,23 @@ func TestPostgresPushRangeFailureBudget(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		if claim, err := store.ClaimTenantPushBatch(ctx, batch, time.Minute); err != nil || claim != 0 {
-			t.Fatalf("claimed during backoff %d, %v", claim, err)
-		}
-		if _, err := store.db.ExecContext(ctx, `UPDATE push_batches SET available_at=now() WHERE job_id=$1`, job.ID); err != nil {
-			t.Fatal(err)
+		if i < 3 {
+			if claim, err := store.ClaimTenantPushBatch(ctx, batch, time.Minute); err != nil || claim != 0 {
+				t.Fatalf("claimed during backoff %d, %v", claim, err)
+			}
+			if _, err := store.db.ExecContext(ctx, `UPDATE push_batches SET available_at=now() WHERE job_id=$1`, job.ID); err != nil {
+				t.Fatal(err)
+			}
 		}
 		epoch, err = store.ClaimTenantPushBatch(ctx, batch, time.Minute)
-		if err != nil || (i < 3 && epoch == 0) || (i == 3 && epoch != 0) {
+		if err != nil || epoch == 0 {
 			t.Fatalf("after failure %d got generation %d, %v", i, epoch, err)
 		}
+		batch.Generation = epoch
 	}
+	finishBatch(t, store, batch)
 	failed, err := store.GetTenantJob(ctx, tenant, job.ID)
-	if err != nil || failed.Status != model.NotificationJobStatusFailed || failed.SkippedCount != 1 || failed.CompletedAt == nil {
+	if err != nil || failed.Status != model.NotificationJobStatusFailed || failed.SuccessCount != 1 || failed.Coverage != "partial" || failed.CompletedAt == nil {
 		t.Fatalf("failed range job = %+v, %v", failed, err)
 	}
 }
@@ -199,9 +212,12 @@ func TestPostgresPushRangeMigration(t *testing.T) {
 	if err := m.Steps(1); err != nil {
 		t.Fatal(err)
 	}
-	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
-	if page, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 2); err != nil || !done || len(page) != 1 {
-		t.Fatalf("resumed page %v, %t, %v", page, done, err)
+	var carried bool
+	if err := db.QueryRowContext(ctx, `SELECT cursor_uid=$1 AND cursor_device=(SELECT id FROM devices WHERE user_uid=$1 ORDER BY id LIMIT 1) FROM push_batches WHERE job_id=$2`, user, job.ID).Scan(&carried); err != nil || !carried {
+		t.Fatalf("lost cursor %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE publish_jobs SET remaining_batches=0,scan_complete=true WHERE id=$1`, job.ID); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.Steps(-1); err != nil {
 		t.Fatal(err)
@@ -229,7 +245,7 @@ func TestPostgresPushRangeExpiryDuringUserDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch, generation := claimScanBatch(t, store, tenant, job.ID)
+	batch, _ := claimScanBatch(t, store, tenant, job.ID)
 	if _, err := store.db.ExecContext(ctx, "UPDATE publish_jobs SET expires_at=now()-interval '1 minute' WHERE id=$1", job.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -247,11 +263,11 @@ func TestPostgresPushRangeExpiryDuringUserDeletion(t *testing.T) {
 	deleting := waitForPrivateLALock(t, ctx, store.db, pid)
 	store.scanSlots = make(chan struct{}, 1)
 	scan := make(chan error, 1)
-	go func() { _, _, err := store.ScanTenantPushPage(ctx, batch, generation, 5); scan <- err }()
+	go func() { _, err := store.ReserveTenantPush(ctx, batch, uuid.New(), 5, 5); scan <- err }()
 	waitForPrivateLALock(t, ctx, store.db, deleting)
 	waiting, stop := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer stop()
-	if _, _, err := store.ScanTenantPushPage(waiting, batch, generation+1, 5); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := store.ReserveTenantPush(waiting, batch, uuid.New(), 5, 5); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("scan waiting for capacity: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
@@ -263,13 +279,16 @@ func TestPostgresPushRangeExpiryDuringUserDeletion(t *testing.T) {
 	if err := <-scan; err != nil {
 		t.Fatal(err)
 	}
+	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
+		t.Fatal(err)
+	}
 	status, err := store.GetTenantJob(ctx, tenant, job.ID)
 	if err != nil || status.Status != model.NotificationJobStatusCompleted {
 		t.Fatalf("expired scan altered redacted job: %+v %v", status, err)
 	}
 }
 
-func TestPostgresRecoverySkipsLeasedRangesWithoutPendingReceipts(t *testing.T) {
+func TestPostgresRecoverySkipsLeasedRanges(t *testing.T) {
 	ctx := t.Context()
 	store := tenantKeyManagementStore(t)
 	tenant := tenantPushJobTestTenant(t, store)
@@ -280,14 +299,42 @@ func TestPostgresRecoverySkipsLeasedRangesWithoutPendingReceipts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.AcknowledgeTenantPushJobPublication(ctx, tenant, job.ID); err != nil {
-			t.Fatal(err)
-		}
 		return job.ID
 	}
 	claimScanBatch(t, store, tenant, ready())
 	lost := ready()
 	if jobs, err := store.GetRecoverableTenantPushJobs(ctx, 0, 1); err != nil || len(jobs) != 1 || jobs[0].ID != lost {
 		t.Fatalf("healthy range displaced the lost job: %v, %v", jobs, err)
+	}
+}
+
+func TestPostgresPushRecoveryLimitsDistinctJobs(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	if _, err := store.CreateTenantTopic(ctx, tenant, "due", "Due"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO topic_subscriber_counts(tenant_id,topic_id,shard,subscribers) VALUES($1,'due',0,129)`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.CreateTenantTopicJob(ctx, tenant, "due", &model.NotificationPayload{Title: "Two due"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := store.PlanTenantPush(ctx, tenant, a.ID); err != nil || len(p.Ordinals) != 2 {
+		t.Fatalf("older ranges %v %v", p, err)
+	}
+	uid := enrollScanDevices(t, store, tenant, 1)
+	b, err := store.CreateTenantUserJob(ctx, tenant, uid, &model.NotificationPayload{Title: "One due"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := store.PlanTenantPush(ctx, tenant, b.ID); err != nil || len(p.Ordinals) != 1 {
+		t.Fatalf("later range %v %v", p, err)
+	}
+	jobs, err := store.GetRecoverableTenantPushJobs(ctx, 0, 2, a.ID)
+	if err != nil || len(jobs) != 2 || jobs[0].ID != a.ID || jobs[1].ID != b.ID {
+		t.Fatalf("two due jobs, got %v %v", jobs, err)
 	}
 }

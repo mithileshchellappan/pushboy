@@ -102,28 +102,23 @@ func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 	}
 
 	jobs, err := store.GetScheduledJobs(ctx)
-	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID || jobs[0].TopicID != topicID ||
-		jobs[0].UserID != "" || jobs[0].Status != model.NotificationJobStatusQueued {
+	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID || jobs[0].TenantID != tenant {
 		t.Fatalf("queued topic jobs = %+v, %v", jobs, err)
 	}
-	scanTenantPushJob(t, store, tenant, job.ID, 4)
-	list, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 10)
-	if err != nil || len(list) != 4 {
-		t.Fatalf("topic receipts = %+v, %v", list, err)
+	if queued, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || queued.TopicID != topicID ||
+		queued.UserID != "" || queued.Status != model.NotificationJobStatusQueued {
+		t.Fatalf("promoted topic job = %+v, %v", queued, err)
 	}
-	receipts := make(map[uuid.UUID]string)
-	for _, receipt := range list {
-		receipts[receipt.DeviceID] = receipt.ID
+	b, _ := claimScanBatch(t, store, tenant, job.ID)
+	r := reserveTargets(t, store, b, 500, 50, 4)
+	slots := map[string]int{}
+	for _, target := range r.Targets {
+		slots[target.Token[:2]] = target.Slot
 	}
-	for _, device := range []TenantInstallation{retained, rejoined, moved, joining} {
-		if receipts[device.ID] == "" {
-			t.Fatalf("missing receipt for %s: %+v", device.ID, list)
+	for _, prefix := range []string{"a1", "a2", "a3", "a4"} {
+		if _, ok := slots[prefix]; !ok {
+			t.Fatalf("missing %s", prefix)
 		}
-	}
-
-	rejoinedClaim := uuid.New()
-	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipts[rejoined.ID], rejoinedClaim); err != nil {
-		t.Fatal(err)
 	}
 	t.Run("admission waits for unsubscribe", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -144,7 +139,7 @@ func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 		}
 		admission := make(chan error, 1)
 		go func() {
-			_, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, receipts[rejoined.ID], rejoinedClaim)
+			_, err := store.CheckTenantPushRecipient(ctx, b, r.Targets[slots["a2"]])
 			admission <- err
 		}()
 		poll := time.NewTicker(10 * time.Millisecond)
@@ -179,7 +174,7 @@ func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 		}
 	})
 	set(tenant, rejoined.UID, TopicMembershipLaneNormal, true)
-	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, receipts[rejoined.ID], rejoinedClaim); !errors.Is(err, ErrTenantPushRecipientStale) {
+	if _, err := store.CheckTenantPushRecipient(ctx, b, r.Targets[slots["a2"]]); !errors.Is(err, ErrTenantPushRecipientStale) {
 		t.Fatalf("rejoined recipient admission = %v", err)
 	}
 
@@ -194,37 +189,27 @@ func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 	}, InstallationIdentification{UID: &moved.UID}); err != nil {
 		t.Fatal(err)
 	}
-	movedClaim := uuid.New()
-	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipts[moved.ID], movedClaim); !errors.Is(err, ErrTenantPushRecipientStale) {
+	if _, err := store.CheckTenantPushRecipient(ctx, b, r.Targets[slots["a3"]]); !errors.Is(err, ErrTenantPushRecipientStale) {
 		t.Fatalf("former owner after round trip = %v", err)
 	}
 
-	retainedClaim := uuid.New()
-	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipts[retained.ID], retainedClaim); err != nil {
-		t.Fatal(err)
-	}
-	if attempt, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, receipts[retained.ID], retainedClaim); err != nil ||
+	if attempt, err := store.CheckTenantPushRecipient(ctx, b, r.Targets[slots["a1"]]); err != nil ||
 		attempt.Token != strings.Repeat("a1", 32) || attempt.ProviderRef.TenantID != tenant || attempt.ProviderRef.RouteID != route {
 		t.Fatalf("retained normal recipient = %+v, %v", attempt, err)
 	}
-	joiningClaim := uuid.New()
-	if attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipts[joining.ID], joiningClaim); err != nil || attempt.Token != strings.Repeat("a4", 32) {
+	if attempt, err := store.CheckTenantPushRecipient(ctx, b, r.Targets[slots["a4"]]); err != nil || attempt.Token != strings.Repeat("a4", 32) {
 		t.Fatalf("subscriber added after scheduling = %+v, %v", attempt, err)
 	}
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{
-		{TenantID: tenant, JobID: job.ID, ID: receipts[retained.ID], ClaimID: retainedClaim, Status: model.DeliveryStatusSuccess},
-		{TenantID: tenant, JobID: job.ID, ID: receipts[joining.ID], ClaimID: joiningClaim, Status: model.DeliveryStatusSuccess},
-		{TenantID: tenant, JobID: job.ID, ID: receipts[rejoined.ID], ClaimID: rejoinedClaim, Status: model.DeliveryStatusSkipped},
-		{TenantID: tenant, JobID: job.ID, ID: receipts[moved.ID], ClaimID: movedClaim, Status: model.DeliveryStatusSkipped},
+	if err := store.CheckpointTenantPush(ctx, b, r.ID, []PushResult{
+		{Slot: slots["a1"], Status: model.DeliveryStatusSuccess}, {Slot: slots["a4"], Status: model.DeliveryStatusSuccess},
+		{Slot: slots["a2"], Status: model.DeliveryStatusSkipped}, {Slot: slots["a3"], Status: model.DeliveryStatusSkipped},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if pending, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || pending.Status != model.NotificationJobStatusQueued || pending.CompletedAt != nil {
+	if pending, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || pending.Status != model.NotificationJobStatusInProgress || pending.CompletedAt != nil {
 		t.Fatalf("outcomes before finalization = %+v, %v", pending, err)
 	}
-	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishBatch(t, store, b)
 	if finished, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || finished.TopicID != topicID ||
 		finished.Status != model.NotificationJobStatusCompleted || finished.SuccessCount != 2 || finished.SkippedCount != 2 {
 		t.Fatalf("completed topic job = %+v, %v", finished, err)
@@ -234,7 +219,8 @@ func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 	if err != nil || oldJob.TotalCount != 0 {
 		t.Fatalf("immediate topic job = %+v, %v", oldJob, err)
 	}
-	scanTenantPushJob(t, store, tenant, oldJob.ID, 4)
+	b, _ = claimScanBatch(t, store, tenant, oldJob.ID)
+	r = reserveTargets(t, store, b, 500, 50, 4)
 	if err := store.DeleteTenantTopic(ctx, tenant, topicID); err != nil {
 		t.Fatal(err)
 	}
@@ -243,12 +229,8 @@ func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 	if readJob, err := store.GetTenantJob(ctx, tenant, oldJob.ID); err != nil || readJob.TopicID != topicID {
 		t.Fatalf("read job after topic deletion = %+v, %v", readJob, err)
 	}
-	list, err = store.ListTenantJobReceipts(ctx, tenant, oldJob.ID, "", 10)
-	if err != nil || len(list) != 4 {
-		t.Fatalf("topic receipts after deletion = %+v, %v", list, err)
-	}
-	for _, receipt := range list {
-		if _, err := store.ClaimTenantPushRecipient(ctx, tenant, oldJob.ID, receipt.ID, uuid.New()); !errors.Is(err, ErrTenantPushRecipientStale) {
+	for _, target := range r.Targets {
+		if _, err := store.CheckTenantPushRecipient(ctx, b, target); !errors.Is(err, ErrTenantPushRecipientStale) {
 			t.Fatalf("recipient from deleted topic = %v", err)
 		}
 	}
@@ -278,38 +260,29 @@ func TestPostgresTenantTopicInvalidRegistrationAfterUnsubscribe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scanTenantPushJob(t, store, tenant, job.ID, 1)
-	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 2)
-	if err != nil || len(ids) != 1 {
-		t.Fatalf("topic recipients = %v, %v", ids, err)
-	}
-	claim := uuid.New()
-	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); err != nil {
-		t.Fatal(err)
-	}
+	b, _ := claimScanBatch(t, store, tenant, job.ID)
+	r := reserveTargets(t, store, b, 500, 50, 1)
 	if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{
 		OperationID: uuid.New(), ProviderConfigID: route, Token: "topic-endpoint",
 		ExpectedRegistrationID: &registration.ID, ExpectedRegistrationVersion: registration.RegistrationVersion,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	admitted, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim)
+	admitted, err := store.CheckTenantPushRecipient(ctx, b, r.Targets[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SetTenantTopicMembership(ctx, tenant, device.UID, topicID, TopicMembershipLaneNormal, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
-		TenantID: tenant, JobID: job.ID, ID: ids[0], ClaimID: claim, Status: model.DeliveryStatusFailed,
-		StatusReason: model.TenantPushReasonInvalidRegistration, InvalidateRegistration: true,
-		AdmittedRegistrationVersion: admitted.RegistrationVersion,
-	}}); err != nil {
+	if err := store.CheckpointTenantPush(ctx, b, r.ID, []PushResult{{Slot: 0, Status: model.DeliveryStatusFailed, Reason: model.TenantPushReasonInvalidRegistration, AdmittedVersion: admitted.RegistrationVersion}}); err != nil {
 		t.Fatal(err)
 	}
 	direct, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, PushSchedule{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	scanTenantPushJob(t, store, tenant, direct.ID, 0)
+	b, _ = claimScanBatch(t, store, tenant, direct.ID)
+	reserveTargets(t, store, b, 500, 50, 0)
+	finishBatch(t, store, b)
 }

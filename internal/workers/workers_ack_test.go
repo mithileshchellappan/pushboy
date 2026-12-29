@@ -67,22 +67,22 @@ func TestPushWorkersSettleOnlyAfterFinalAttempt(t *testing.T) {
 				t.Fatalf("successful job dead-lettered: %+v", letters)
 			}
 
-			tasks := pipeline.NewTenantPipeline(1, 1, func(task model.SendTask) uuid.UUID {
-				return task.Job.TenantID
+			tasks := pipeline.NewTenantPipeline(1, 1, func(task PushTask) uuid.UUID {
+				return task.Batch.Job.TenantID
 			}, nil)
 			sends, completed := 0, 0
-			sender := NewSender(tasks, func(context.Context, model.SendTask) error {
+			sender := NewSender(tasks, func(context.Context, PushTask) error {
 				sends++
 				if sends <= tt.failures {
 					return failure
 				}
 				return nil
 			})
-			sender.SetOnSettled(func(model.SendTask) {
+			sender.SetOnSettled(func(PushTask) {
 				completed++
 				cancel()
 			})
-			if err := tasks.Submit(ctx, model.SendTask{Job: &job}); err != nil {
+			if err := tasks.Submit(ctx, PushTask{Batch: &model.PushBatch{Job: job}}); err != nil {
 				t.Fatal(err)
 			}
 			sender.Start(ctx)
@@ -90,37 +90,5 @@ func TestPushWorkersSettleOnlyAfterFinalAttempt(t *testing.T) {
 				t.Fatalf("sender attempts=%d settled=%d", sends, completed)
 			}
 		})
-	}
-}
-
-func TestOutcomeWorkerAcksSucceededAndNacksPoisonItems(t *testing.T) {
-	ackedOK, nackedOK := 0, 0
-	ackedPoison, nackedPoison := 0, 0
-
-	writer := tenantPushOutcomeWriterFunc(func(_ context.Context, receipts []model.DeliveryReceipt) error {
-		for _, r := range receipts {
-			if r.JobID == "poison" {
-				return errors.New("poison")
-			}
-		}
-		return nil
-	})
-	worker := NewPushOutcomeWorker(writer, nil, 4, 10)
-	queue := [][]pendingOutcome[model.SendOutcome]{{
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{id: "d-ok", outcome: sendOutcome("ok"), acked: &ackedOK, nacked: &nackedOK}},
-		{delivery: fakeOutcomeDelivery[model.SendOutcome]{id: "d-poison", outcome: sendOutcome("poison"), acked: &ackedPoison, nacked: &nackedPoison}},
-	}}
-
-	for range maxOutcomeFlushAttempts + 1 {
-		queue = worker.processChunkQueue(context.Background(), queue)
-	}
-	if len(queue) != 0 {
-		t.Fatalf("remaining queue = %d, want 0", len(queue))
-	}
-	if ackedOK != 1 || nackedOK != 0 {
-		t.Fatalf("ok delivery acked=%d nacked=%d, want 1/0", ackedOK, nackedOK)
-	}
-	if ackedPoison != 0 || nackedPoison != 1 {
-		t.Fatalf("poison delivery acked=%d nacked=%d, want 0/1", ackedPoison, nackedPoison)
 	}
 }

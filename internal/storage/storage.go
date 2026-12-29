@@ -54,6 +54,7 @@ type PushSchedule struct {
 }
 
 type PublishJob struct {
+	Coverage     string
 	TenantID     uuid.UUID
 	ID           string
 	TopicID      string

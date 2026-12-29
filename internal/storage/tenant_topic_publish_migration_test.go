@@ -84,6 +84,8 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 					LIKE '% USING btree (tenant_id, job_id, id) WHERE (tenant_id IS NOT NULL)'`)
 		}
 	}
+	exec(`UPDATE delivery_receipts SET status='SKIPPED',dispatched_at=now() WHERE id='direct-receipt';
+ UPDATE publish_jobs SET status='COMPLETED',skipped_count=1,completed_at=now() WHERE id='direct-job'`)
 	if err := m.Up(); err != nil {
 		t.Fatal(err)
 	}
@@ -104,23 +106,13 @@ func TestPostgresTenantTopicPublishMigration(t *testing.T) {
 	if err != nil || job.TopicID != "shared-topic" {
 		t.Fatalf("publish after migration = %+v, %v", job, err)
 	}
-	scanTenantPushJob(t, store, tenant, job.ID, 1)
-	receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 2)
-	if err != nil || len(receipts) != 1 || receipts[0].DeviceID != device.ID {
-		t.Fatalf("migrated subscription receipts = %+v, %v", receipts, err)
+	b, _ := claimScanBatch(t, store, tenant, job.ID)
+	r := reserveTargets(t, store, b, 500, 50, 1)
+	if r.Targets[0].Token != "migration-endpoint" {
+		t.Fatal("missing migrated subscriber")
 	}
-	claim := uuid.New()
-	if attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipts[0].ID, claim); err != nil || attempt.Token != "migration-endpoint" {
-		t.Fatalf("migrated subscriber claim = %+v, %v", attempt, err)
-	}
-	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{{
-		TenantID: tenant, JobID: job.ID, ID: receipts[0].ID, ClaimID: claim, Status: model.DeliveryStatusSuccess,
-	}}); err != nil {
-		t.Fatal(err)
-	}
+	acceptTargets(t, store, b, r)
+	finishBatch(t, store, b)
 	if err := m.Migrate(33); err != nil {
 		t.Fatal(err)
 	}

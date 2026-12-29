@@ -26,6 +26,10 @@ func retryTenantPushDBWithin(ctx context.Context, budget time.Duration, operatio
 	return retryTenantPushDB(ctx, operation, shouldRetry)
 }
 
+func RetryTenantPushReservation(ctx context.Context, operation func(context.Context) error) error {
+	return retryTenantPushDBWithin(ctx, tenantPushDBRetryBudget, operation, retryableTenantPushWriteError)
+}
+
 func RetryTenantPushClaimOrOutcome(ctx context.Context, operation func(context.Context) error) error {
 	return retryTenantPushDB(ctx, func(ctx context.Context) error {
 		attemptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -84,7 +88,7 @@ func retryableTenantPushDBError(err error) bool {
 }
 
 func retryableTenantPushWriteError(err error) bool {
-	if err == nil || errors.Is(err, ErrTenantPushRecipientDone) || errors.Is(err, ErrTenantPushRecipientStale) ||
+	if err == nil || errors.Is(err, ErrTenantPushRecipientStale) ||
 		errors.Is(err, ErrInvalidTenantResource) {
 		return false
 	}

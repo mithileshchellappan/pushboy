@@ -83,7 +83,7 @@ expect_status 404 GET "$channel" "${tenant[@]}"
 expect_status 400 PUT "$channel" "${tenant[@]}" --json '{"public":false}'
 
 payload='{"title":"Pushboy HTTP smoke check"}'
-job=$(curl -fsS "${tenant[@]}" --json "$payload" "$api/users/$uid/send" | jq -er 'select(.status == "queued" and .notification_id == .job_id) | .job_id | strings | select(length > 0)')
+job=$(curl -fsS "${tenant[@]}" --json "$payload" "$api/users/$uid/send" | jq -er 'select(.status == "queued" and .job_status == "QUEUED" and .notification_id == .job_id) | .job_id | strings | select(length > 0)')
 for ((attempt=0; attempt<30; attempt++)); do
   state=$(curl -fsS "${tenant[@]}" "$api/notifications/$job")
   if jq -e '.Status == "COMPLETED"' <<<"$state" >/dev/null; then
@@ -91,10 +91,10 @@ for ((attempt=0; attempt<30; attempt++)); do
   fi
   sleep 1
 done
-jq -e --arg uid "$uid" --arg job "$job" '.UserID == $uid and .ID == $job and .NotificationID == $job and .Status == "COMPLETED" and .TotalCount == 0' <<<"$state" >/dev/null
+jq -e --arg uid "$uid" --arg job "$job" '.UserID == $uid and .ID == $job and .NotificationID == $job and .Status == "COMPLETED" and .TotalCount == 0 and .Coverage == "complete" and .PendingCount == 0 and .SuccessCount == 0 and .FailureCount == 0' <<<"$state" >/dev/null
 curl -fsS "${tenant[@]}" "$api/notifications/$job/receipts" | jq -e '.items == [] and .has_more == false' >/dev/null
 curl -fsS "${tenant[@]}" "$api/users/$uid/notifications" |
-  jq -e --arg job "$job" 'any(.items[]; .ID == $job)' >/dev/null
+  jq -e --arg job "$job" 'any(.items[]; .ID == $job and .Coverage == "complete" and .PendingCount == 0)' >/dev/null
 
 for path in "users/$uid" "users/$uid/notifications" "notifications/$job" "notifications/$job/receipts"; do
   expect_status 404 GET "$path" "${other[@]}"
@@ -110,7 +110,7 @@ curl -fsS "${tenant[@]}" "$api/topics/$topic" | jq -e '.NormalSubscriberCount ==
 expect_status 404 GET "users/$uid/notifications" "${tenant[@]}"
 expect_status 404 POST "users/$uid/send" "${tenant[@]}" --json "$payload"
 curl -fsS "${tenant[@]}" "$api/notifications/$job" |
-  jq -e --arg uid "$uid" '.UserID == $uid and .Status == "COMPLETED" and .TotalCount == 0 and has("Payload") and .Payload == null' >/dev/null
+  jq -e --arg uid "$uid" '.UserID == $uid and .Status == "COMPLETED" and .TotalCount == 0 and .Coverage == "complete" and .PendingCount == 0 and .SuccessCount == 0 and .FailureCount == 0 and has("Payload") and .Payload == null' >/dev/null
 curl -fsS "${tenant[@]}" "$api/notifications/$job/receipts" | jq -e '.items == [] and .has_more == false' >/dev/null
 curl -fsS "${tenant[@]}" --json "$create" "$api/users" |
   jq -e --arg uid "$uid" '.kind == "identified" and (.uid | type == "string" and length > 0) and .uid != $uid' >/dev/null

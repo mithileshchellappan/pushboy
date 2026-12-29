@@ -27,17 +27,14 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `SERVER_PORT` | `:8080` | HTTP bind address. |
 | `ADMIN_ORIGIN` | empty | Enables the [operator admin API](docs/setup.md#operator-admin-api) at this exact HTTPS origin. |
 | `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by migration, bootstrap, operator, and backfill commands. Set it explicitly for backfill. |
-| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. Push page scans, receipt claims and admission queries together use at most half the pool, rounded down with a minimum of one. |
+| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. Push reservations and admission queries together use at most half the pool, rounded down with a minimum of one. |
 | `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
 | `WORKER_COUNT` | `10` | Shared concurrency for job planning and for range scanning. Each stage can run one additional assignment for a tenant with no active work there. Concurrent page reads use one quarter of `DATABASE_MAX_OPEN_CONNS`, rounded down and clamped to 2–8, subject to the shared query and connection limits. |
 | `SENDER_COUNT` | `2000` | Push sender workers. |
 | `JOB_QUEUE_SIZE` | `1000` | Waiting capacity for each shared job and range queue. Zero requires a waiting reader. See [queue limits](docs/recovery.md#recovery-during-push-dispatch). |
-| `TASK_QUEUE_SIZE` | `10000` | Waiting capacity for receipts between range workers and senders. Zero requires a waiting sender. |
-| `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
-| `BATCH_SIZE` | `5000` | Page size for pending push receipts and Live Activities. Push scans page up to 500 members independently of device windows. The first window offers up to 64 eligible devices for estimates above 1,024 members or 128 otherwise, capped by this setting. Later windows offer up to 2,048. |
-| `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
-| `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
+| `TASK_QUEUE_SIZE` | `10000` | Waiting capacity for reserved targets between range workers and senders. Zero requires a waiting sender. |
+| `BATCH_SIZE` | `5000` | Live Activity page size and initial push window limit. Push scans page up to 500 members independently of device windows. The first window offers up to 64 eligible devices for estimates above 1,024 members or 128 otherwise, capped by this setting. Later windows hold at most 500 devices. Groups reserve up to 50 at a time, capped by sender count. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |
 | `PUSHBOY_PERF` | `0` | Set to `1` to print aggregate diagnostics to stdout on graceful shutdown. Reports mean push queue waits and provider HTTP response time, cumulative database pool wait, allocation count and allocated bytes. A mean of −1 indicates no samples. |
 | `LA_WORKER_COUNT` | `5` | Live Activity fanout workers. |
@@ -117,7 +114,7 @@ curl -X POST http://localhost:8080/v1/topics/broadcast/publish \
 <details>
 <summary>Schedule a future notification</summary>
 
-Set `PUSHBOY_SCHEDULED_AT` to a future RFC3339 timestamp. Use the returned `job_id` to read the job or its receipts with a key that has `read` scope.
+Set `PUSHBOY_SCHEDULED_AT` to a future RFC3339 timestamp. Use the returned `job_id` to read the job or its [delivery exceptions](docs/setup.md#tenant-user-api) with a key that has `read` scope.
 
 ```bash
 curl -X POST http://localhost:8080/v1/topics/broadcast/publish \
@@ -143,11 +140,11 @@ flowchart LR
     DB --> Activities["Live Activity scheduler and workers"]
     Push --> Providers["Tenant APNs and FCM routes"]
     Activities --> Providers
-    Push --> Outcomes["Push outcome worker"] --> DB
+    Push -->|checkpoint groups| DB
     Activities -->|settle attempts| DB
 ```
 
-PostgreSQL stores jobs, recipients, and receipts. One Pushboy process runs separate queues and worker pools for normal push and Live Activities. Each send rechecks its provider route and recipient before calling APNs or FCM. The channel management routes provision and delete APNs broadcast channels directly.
+PostgreSQL stores normal push totals and exceptions, temporary recovery windows and Live Activity receipts. One Pushboy process runs separate queues and worker pools for normal push and Live Activities. Each send rechecks its provider route and recipient before calling APNs or FCM. The channel management routes provision and delete APNs broadcast channels directly.
 
 ## Comparison
 
@@ -160,7 +157,7 @@ PostgreSQL stores jobs, recipients, and receipts. One Pushboy process runs separ
 | FCM support | Yes | Native | Yes | Yes | Yes |
 | Topic fanout | App-owned topic table | FCM topics and conditions | Audiences/segments/tags | SNS topics with mobile endpoints | No persisted app topic model |
 | User-token-topic ownership | Built in | You build it | Platform-owned | You build app user mapping on top | You supply tokens per request |
-| Persisted jobs and receipts | Built in | Provider message ids and Firebase tooling | Platform analytics | CloudWatch/SNS delivery status options | Stats/metrics focus |
+| Persisted jobs and outcomes | Built in | Provider message ids and Firebase tooling | Platform analytics | CloudWatch/SNS delivery status options | Stats/metrics focus |
 | Live Activities | Yes, with unified activity sends | Yes | Yes | Yes | No |
 | SDK dependency | None required for server callers | Client SDK and Admin SDK are the normal path; HTTP v1 also exists | SDK-centered for identity, delivery tracking, and Live Activities; REST API for sends | AWS SDK/API centered | REST API and CLI |
 

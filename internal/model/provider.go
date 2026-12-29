@@ -15,6 +15,8 @@ var (
 	ErrProviderRouteUnavailable = errors.New("tenant provider route unavailable")
 	ErrProviderAdmission        = errors.New("provider delivery is no longer eligible")
 	ErrProviderAdmissionCheck   = errors.New("provider delivery eligibility check failed")
+	ErrProviderMismatch         = errors.New("registration mismatch")
+	ErrThirdPartyAuth           = errors.New("third-party authorization failed")
 	ErrProviderInvalidToken     = errors.New("provider rejected the registration token")
 	ErrProviderFailed           = errors.New("provider request failed")
 	ErrProviderOutcomeUnknown   = errors.New("provider delivery outcome unknown")
@@ -68,7 +70,7 @@ func SafeProviderError(err error) error {
 	}
 	for _, safe := range []error{
 		ErrProviderOutcomeUnknown, ErrProviderAdmission, ErrProviderAdmissionCheck, ErrProviderAuthorization,
-		ErrProviderRouteUnavailable, ErrProviderUnavailable, ErrProviderTransientRefusal, ErrProviderInvalidToken,
+		ErrProviderRouteUnavailable, ErrProviderUnavailable, ErrProviderTransientRefusal, ErrProviderInvalidToken, ErrProviderMismatch, ErrThirdPartyAuth,
 	} {
 		if errors.Is(err, safe) {
 			return safe
