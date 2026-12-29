@@ -111,6 +111,24 @@ func TestTenantTopicCRUD(t *testing.T) {
 	if got := request(http.MethodGet, topic, b, "", http.StatusOK); got != topicJSON {
 		t.Fatalf("subscription leaked to another tenant: %s", got)
 	}
+	oldID := strings.Repeat("a", 129)
+	if _, err := db.ExecContext(ctx, `INSERT INTO topics (tenant_id, id, name) VALUES ($1, '', 'Imported empty'), ($1, $2, 'Imported long')`, actor.TenantID, oldID); err != nil {
+		t.Fatal(err)
+	}
+	path := topics + "?limit=1"
+	for i, want := range []storage.Topic{
+		{Name: "Imported empty"},
+		{ID: oldID, Name: "Imported long"},
+		{ID: "release/%notes", Name: "Release notes", NormalSubscriberCount: 1},
+	} {
+		page, next := readTopicPage[storage.Topic](t, router, path, readKey)
+		if len(page) != 1 || page[0] != want || (next != nil) != (i < 2) {
+			t.Fatalf("imported topic page = %+v, next = %v, expected %+v", page, next, want)
+		}
+		if next != nil {
+			path = next.RequestURI()
+		}
+	}
 	request(http.MethodDelete, topic, readKey, "", http.StatusForbidden)
 	request(http.MethodDelete, topic, a, "", http.StatusNoContent)
 	request(http.MethodGet, topic, a, "", http.StatusNotFound)
