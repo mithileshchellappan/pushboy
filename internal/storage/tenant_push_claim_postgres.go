@@ -70,10 +70,10 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 		SELECT d.user_uid, source.id, source.user_uid
 		FROM devices d
 		LEFT JOIN tokens t ON t.tenant_id = d.tenant_id AND t.registration_id = $3
-		  AND t.provider_config_id = $4 AND t.superseded_at IS NULL AND NOT t.is_deleted
+		  AND t.provider_config_id = $4 AND t.registration_version = $5 AND t.superseded_at IS NULL AND NOT t.is_deleted
 		LEFT JOIN devices source ON source.tenant_id = t.tenant_id AND source.id = t.device_id
 		WHERE d.tenant_id = $1 AND d.id = $2
-	`, tenantID, targetID, claim.Source.RegistrationID, providerConfigID).Scan(&targetOwner, &sourceID, &sourceOwner)
+	`, tenantID, targetID, claim.Source.RegistrationID, providerConfigID, claim.Source.RegistrationVersion).Scan(&targetOwner, &sourceID, &sourceOwner)
 	if errors.Is(err, sql.ErrNoRows) {
 		if mobile != nil {
 			return uuid.Nil, ErrTenantInstallationRetired
@@ -100,6 +100,7 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 	defer rows.Close()
 	targetFound := false
 	var eligibleSourceID uuid.UUID
+	var sourceErr error
 	for rows.Next() {
 		var id, owner uuid.UUID
 		var ownershipVersion int64
@@ -125,7 +126,8 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 		} else if (origin == "registered" || owner == targetOwner) && !retired && users[owner] != "" &&
 			ownershipVersion == claim.Source.OwnershipVersion {
 			if mobile != nil && verifyMobileCredential(hash, mobile.SourceHash, nil) != nil {
-				return uuid.Nil, ErrMobileAccess
+				sourceErr = ErrMobileAccess
+				continue
 			}
 			eligibleSourceID = id
 		}
@@ -136,7 +138,7 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 	if !targetFound {
 		return uuid.Nil, ErrPushRegistrationConflict
 	}
-	return eligibleSourceID, nil
+	return eligibleSourceID, sourceErr
 }
 
 func invalidatePushClaimSource(ctx context.Context, tx *sql.Tx, tenantID, deviceID, providerConfigID uuid.UUID, source TenantPushClaimSource, fingerprint []byte, token string) error {

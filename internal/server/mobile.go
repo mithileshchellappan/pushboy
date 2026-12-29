@@ -146,6 +146,8 @@ func (s *Server) mobileError(w http.ResponseWriter, r *http.Request, err error) 
 		}
 	case errors.Is(err, storage.ErrInvalidTenantResource):
 		status = http.StatusBadRequest
+	case errors.Is(err, storage.ErrMobileUnavailable):
+		status, code = http.StatusServiceUnavailable, "retry"
 	case errors.Is(err, storage.ErrMobileAccess):
 	default:
 		logAPIError(r, "Mobile installation", apiErrorCause(err), uuid.Nil)

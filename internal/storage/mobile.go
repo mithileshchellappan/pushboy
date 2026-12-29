@@ -23,7 +23,10 @@ type MobileInstallation struct {
 	Kind string `json:"kind"`
 }
 
-var ErrMobileAccess = errors.New("mobile access denied")
+var (
+	ErrMobileAccess      = errors.New("mobile access denied")
+	ErrMobileUnavailable = errors.New("mobile app unavailable")
+)
 
 func (s *PostgresStore) SetMobileEnabled(ctx context.Context, actor ServerKeyAccess, enabled bool) error {
 	return s.manageMobile(ctx, actor, `UPDATE tenants SET mobile_enabled = $2 WHERE id = $1`, enabled)
@@ -59,7 +62,7 @@ func lockMobileApp(ctx context.Context, tx *sql.Tx, appKey uuid.UUID) error {
 	err := tx.QueryRowContext(ctx, `
 		SELECT mobile_enabled FROM tenants WHERE id = $1 AND disabled_at IS NULL FOR SHARE`, appKey).Scan(&enabled)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !enabled {
-		return ErrMobileAccess
+		return ErrMobileUnavailable
 	}
 	return err
 }

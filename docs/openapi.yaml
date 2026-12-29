@@ -2198,7 +2198,8 @@ components:
         (404 on write) means the route is unavailable in this app. registration_conflict
         (409) means refresh before making a new change. token_held (409) supplies a
         claim source. installation_gone (410) means missing, retired or without mobile
-        access. retry (503) means retry the same request later.
+        access. retry (503) means keep the pending request and retry it unchanged
+        later. Suspended and unknown apps both return this response.
       content:
         application/json:
           schema:

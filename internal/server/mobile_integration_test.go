@@ -78,7 +78,7 @@ func TestMobileInstallationHTTP(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		check(send(client, "PUT", path, enroll), 403, "rejected")
+		check(send(client, "PUT", path, enroll), 503, "retry")
 		var app struct{ PublicAppKey string }
 		check(send(server, "PUT", settings, enable), 200, &app)
 		if app.PublicAppKey != client.app {
@@ -148,6 +148,13 @@ func TestMobileInstallationHTTP(t *testing.T) {
 	check(send(client, "GET", path+suffix, ""), 404, "registration_missing")
 	check(send(client, "PUT", path+suffix, register(foreignRoute, "01")), 404, "provider_not_found")
 	initial := register(route, "01")
+	check(send(server, "PUT", settings, `{"enabled":false}`), 200, nil)
+	check(send(client, "PUT", path+suffix, initial), 503, "retry")
+	check(send(client, "GET", path+suffix, ""), 503, "retry")
+	check(send(phone(uuid.NewString()), "GET", path, ""), 503, "retry")
+	check(send(server, "PUT", settings, enable), 200, nil)
+	check(send(phone(client.app), "PUT", path+suffix, initial), 403, "rejected")
+	check(send(client, "GET", path+suffix, ""), 404, "registration_missing")
 	var registered, current storage.TenantPushRegistration
 	check(send(client, "PUT", path+suffix, initial), 200, &registered)
 	check(send(client, "PUT", path+suffix, initial), 200, &current)
@@ -160,8 +167,8 @@ func TestMobileInstallationHTTP(t *testing.T) {
 	if current.Valid || current.ID != registered.ID || current.RegistrationVersion != 1 {
 		t.Fatalf("lost reply restored invalidated token: %+v", current)
 	}
-	for _, token := range []string{"02", "03"} {
-		body := fmt.Sprintf(`{"operationId":%q,"providerConfigId":%q,"token":%q,"expectedRegistrationId":%q,"expectedRegistrationVersion":1}`, uuid.New(), route, token, registered.ID)
+	for range 2 {
+		body := fmt.Sprintf(`{"operationId":%q,"providerConfigId":%q,"token":"00abff","expectedRegistrationId":%q,"expectedRegistrationVersion":1}`, uuid.New(), route, registered.ID)
 		go func() { results <- send(client, "PUT", path+suffix, body) }()
 	}
 	first, second = <-results, <-results
@@ -179,12 +186,15 @@ func TestMobileInstallationHTTP(t *testing.T) {
 	}
 
 	next := phone(client.app)
-	target := "/v1/mobile/devices/" + uuid.NewString()
+	target := "/v1/mobile/devices/10000000-0000-4000-8000-000000000001"
 	check(send(next, "PUT", target, enroll), 201, nil)
 	check(send(client, "GET", target+suffix, ""), 403, "rejected")
 	check(send(next, "PUT", path+suffix, initial), 403, "rejected")
 	confirm := fmt.Sprintf(`{"operationId":%q,"providerConfigId":%q,"token":"00abff","expectedRegistrationId":%q,"expectedRegistrationVersion":2}`, uuid.New(), route, rotated.ID)
 	check(send(client, "PUT", path+suffix, confirm), 200, &current)
+	if current.ID != rotated.ID || current.RegistrationVersion != 3 || !current.Valid {
+		t.Fatalf("same-token reconfirmation: %+v", current)
+	}
 	var held struct {
 		Code   string
 		Source storage.TenantPushClaimSource
@@ -219,9 +229,6 @@ func TestMobileInstallationHTTP(t *testing.T) {
 	}
 	check(send(other, "DELETE", backend+"/mobile-credential", ""), 204, nil)
 	check(send(client, "GET", path, ""), 200, nil)
-	check(send(server, "PUT", settings, `{"enabled":false}`), 200, nil)
-	check(send(client, "GET", path+suffix, ""), 403, "rejected")
-	check(send(server, "PUT", settings, enable), 200, nil)
 	check(send(server, "DELETE", backend+"/mobile-credential", ""), 204, nil)
 	check(send(client, "PUT", path, enroll), 410, "installation_gone")
 	check(send(client, "PUT", path+suffix, initial), 410, "installation_gone")
@@ -275,16 +282,34 @@ func TestMobileInstallationHTTP(t *testing.T) {
 	}), 410, "installation_gone")
 	check(send(other, "GET", backend+suffix, ""), 404, nil)
 	reinstall := phone(client.app)
-	newPath := "/v1/mobile/devices/" + uuid.NewString()
-	check(send(reinstall, "PUT", newPath, enroll), 201, nil)
+	newPath := "/v1/mobile/devices/10000000-0000-4000-8000-000000000002"
+	var destination storage.MobileInstallation
+	check(send(reinstall, "PUT", newPath, enroll), 201, &destination)
 	check(send(reinstall, "PUT", newPath+suffix, register(route, "00abff")), 409, &held)
 	reinstall.source = next.bearer
 	claim = fmt.Sprintf(`{"operationId":%q,"providerConfigId":%q,"token":"00abff","expectedRegistrationVersion":0,"expectedOwnershipVersion":1,"source":{"registrationId":%q,"registrationVersion":1,"ownershipVersion":1}}`, uuid.New(), route, held.Source.RegistrationID)
+	var claimed, reconfirmed storage.TenantPushRegistration
+	check(send(reinstall, "POST", newPath+suffix+"/claim", claim), 200, &claimed)
+	invalidate = fmt.Sprintf("/v1/users/%s/tokens/%s?ownershipVersion=1&registrationVersion=1", destination.UID, claimed.ID)
+	check(send(server, "DELETE", invalidate, ""), 204, nil)
+	confirm = fmt.Sprintf(`{"operationId":%q,"providerConfigId":%q,"token":"00abff","expectedRegistrationId":%q,"expectedRegistrationVersion":2}`, uuid.New(), route, held.Source.RegistrationID)
+	check(send(next, "PUT", target+suffix, confirm), 200, &reconfirmed)
+	if reconfirmed.ID != held.Source.RegistrationID || reconfirmed.RegistrationVersion != 3 || !reconfirmed.Valid {
+		t.Fatalf("source reconfirmation: %+v", reconfirmed)
+	}
+	freshClaim := fmt.Sprintf(`{"operationId":%q,"providerConfigId":%q,"token":"00abff","expectedRegistrationId":%q,"expectedRegistrationVersion":1,"expectedOwnershipVersion":1,"source":{"registrationId":%q,"registrationVersion":3,"ownershipVersion":1}}`, uuid.New(), route, claimed.ID, reconfirmed.ID)
 	check(revokeDuring(client.app, guest.ID, func() *httptest.ResponseRecorder {
-		return send(reinstall, "POST", newPath+suffix+"/claim", claim)
+		return send(reinstall, "POST", newPath+suffix+"/claim", freshClaim)
 	}), 403, "rejected")
-	check(send(reinstall, "GET", newPath+suffix, ""), 404, "registration_missing")
-	check(send(reinstall, "GET", newPath, ""), 200, &guest)
-	check(send(server, "DELETE", "/v1/users/"+guest.UID.String(), ""), 204, nil)
+	var invalid, lost, unchanged storage.TenantPushRegistration
+	check(send(reinstall, "GET", newPath+suffix, ""), 200, &invalid)
+	check(send(reinstall, "POST", newPath+suffix+"/claim", claim), 200, &lost)
+	check(send(server, "GET", strings.Replace(target, "/mobile", "", 1)+suffix, ""), 200, &unchanged)
+	if invalid.Valid || invalid.ID != claimed.ID || invalid.RegistrationVersion != 1 || lost != invalid || unchanged != reconfirmed {
+		t.Fatalf("lost claim replay: %+v, source: %+v", lost, unchanged)
+	}
+	check(send(server, "DELETE", "/v1/devices/"+destination.ID.String()+"/mobile-credential", ""), 204, nil)
+	check(send(reinstall, "POST", newPath+suffix+"/claim", freshClaim), 410, "installation_gone")
+	check(send(server, "DELETE", "/v1/users/"+destination.UID.String(), ""), 204, nil)
 	check(send(reinstall, "PUT", newPath, enroll), 410, "installation_gone")
 }
