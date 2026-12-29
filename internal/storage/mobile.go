@@ -1,0 +1,144 @@
+package storage
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"errors"
+	"slices"
+
+	"github.com/google/uuid"
+)
+
+type MobileAccess struct {
+	AppKey         uuid.UUID
+	DeviceID       uuid.UUID
+	CredentialHash [sha256.Size]byte
+	SourceHash     [sha256.Size]byte
+}
+
+type MobileInstallation struct {
+	TenantInstallation
+	Kind string `json:"kind"`
+}
+
+var ErrMobileAccess = errors.New("mobile access denied")
+
+func (s *PostgresStore) SetMobileEnabled(ctx context.Context, actor ServerKeyAccess, enabled bool) error {
+	return s.manageMobile(ctx, actor, `UPDATE tenants SET mobile_enabled = $2 WHERE id = $1`, enabled)
+}
+
+func (s *PostgresStore) RevokeMobileCredential(ctx context.Context, actor ServerKeyAccess, deviceID uuid.UUID) error {
+	return s.manageMobile(ctx, actor, `
+		UPDATE devices SET mobile_enrollment_id = NULL, mobile_credential_hash = NULL
+		WHERE tenant_id = $1 AND id = $2 AND mobile_credential_hash IS NOT NULL`, deviceID)
+}
+
+func (s *PostgresStore) manageMobile(ctx context.Context, actor ServerKeyAccess, query string, value any) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	auth, err := lockKeyManagement(ctx, tx, actor)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(auth.scopes, "devices:write") {
+		return ErrInsufficientKeyScope
+	}
+	if _, err := tx.ExecContext(ctx, query, actor.TenantID, value); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func lockMobileApp(ctx context.Context, tx *sql.Tx, appKey uuid.UUID) error {
+	var enabled bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT mobile_enabled FROM tenants WHERE id = $1 AND disabled_at IS NULL FOR SHARE`, appKey).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !enabled {
+		return ErrMobileAccess
+	}
+	return err
+}
+
+func (s *PostgresStore) MobileInstallation(ctx context.Context, access MobileAccess, operationID uuid.UUID, os *string) (MobileInstallation, bool, error) {
+	var device MobileInstallation
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return device, false, err
+	}
+	defer tx.Rollback()
+	if err := lockMobileApp(ctx, tx, access.AppKey); err != nil {
+		return device, false, err
+	}
+	if operationID != uuid.Nil {
+		if err := lockEnrollment(ctx, tx, access.AppKey, access.DeviceID); err != nil {
+			return device, false, err
+		}
+	}
+
+	var enrolled uuid.NullUUID
+	var hash []byte
+	device.ID = access.DeviceID
+	err = tx.QueryRowContext(ctx, `
+		SELECT d.user_uid, d.ownership_version, u.kind, d.mobile_enrollment_id,
+		       CASE WHEN d.retired_at IS NULL AND u.deleted_at IS NULL THEN d.mobile_credential_hash END
+		FROM devices d JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid
+		WHERE d.tenant_id = $1 AND d.id = $2`, access.AppKey, device.ID).
+		Scan(&device.UID, &device.OwnershipVersion, &device.Kind, &enrolled, &hash)
+	if errors.Is(err, sql.ErrNoRows) && operationID != uuid.Nil {
+		device.Kind = "anonymous"
+		device.UID, err = createInstallationOwner(ctx, tx, access.AppKey, device.Kind)
+		if err != nil {
+			return MobileInstallation{}, false, err
+		}
+		err = tx.QueryRowContext(ctx, `
+			INSERT INTO devices (tenant_id, id, user_uid, origin, last_seen_at, mobile_enrollment_id, mobile_credential_hash, os)
+			VALUES ($1, $2, $3, 'registered', clock_timestamp(), $4, $5, $6)
+			RETURNING ownership_version`, access.AppKey, device.ID, device.UID, operationID, access.CredentialHash[:], os).
+			Scan(&device.OwnershipVersion)
+		if err != nil {
+			return MobileInstallation{}, false, err
+		}
+		return device, true, tx.Commit()
+	}
+	if err := verifyMobileCredential(hash, access.CredentialHash, err); err != nil {
+		return MobileInstallation{}, false, err
+	}
+	if operationID != uuid.Nil && enrolled.UUID != operationID {
+		return MobileInstallation{}, false, ErrMobileAccess
+	}
+	return device, false, nil
+}
+
+func verifyMobileCredential(hash []byte, expected [sha256.Size]byte, err error) error {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && len(hash) == 0 {
+		return ErrTenantInstallationRetired
+	}
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(hash, expected[:]) != 1 {
+		return ErrMobileAccess
+	}
+	return nil
+}
+
+func (s *PostgresStore) GetMobilePushRegistration(ctx context.Context, access MobileAccess) (TenantPushRegistration, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TenantPushRegistration{}, err
+	}
+	defer tx.Rollback()
+	if err := lockMobileApp(ctx, tx, access.AppKey); err != nil {
+		return TenantPushRegistration{}, err
+	}
+	return getPushRegistration(ctx, tx.QueryRowContext, access.AppKey, access.DeviceID, &access)
+}
+
+func (s *PostgresStore) RegisterMobilePush(ctx context.Context, access MobileAccess, change TenantPushRegistrationChange, claim *TenantPushClaim) (TenantPushRegistration, error) {
+	return s.registerPush(ctx, access.AppKey, access.DeviceID, change, claim, &access)
+}

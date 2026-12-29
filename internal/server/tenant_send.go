@@ -15,6 +15,11 @@ import (
 )
 
 type tenantStore interface {
+	SetMobileEnabled(context.Context, storage.ServerKeyAccess, bool) error
+	RevokeMobileCredential(context.Context, storage.ServerKeyAccess, uuid.UUID) error
+	MobileInstallation(context.Context, storage.MobileAccess, uuid.UUID, *string) (storage.MobileInstallation, bool, error)
+	GetMobilePushRegistration(context.Context, storage.MobileAccess) (storage.TenantPushRegistration, error)
+	RegisterMobilePush(context.Context, storage.MobileAccess, storage.TenantPushRegistrationChange, *storage.TenantPushClaim) (storage.TenantPushRegistration, error)
 	EnrollInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationObservations, *uuid.UUID) (storage.TenantInstallation, bool, error)
 	IdentifyInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange, storage.InstallationIdentification) (storage.TenantInstallation, error)
 	LogoutInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange) (storage.TenantInstallation, error)
