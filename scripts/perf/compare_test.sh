@@ -105,9 +105,9 @@ export GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY=$objects
 
 with_line() {
   local blob tree
-  blob=$({ git show "HEAD:$1"; echo "$2"; } | git hash-object -w --stdin)
+  blob=$({ git show "HEAD:$1" 2>/dev/null || true; echo "$2"; } | git hash-object -w --stdin)
   GIT_INDEX_FILE=$objects/index git read-tree HEAD
-  GIT_INDEX_FILE=$objects/index git update-index --cacheinfo "100644,$blob,$1"
+  GIT_INDEX_FILE=$objects/index git update-index --add --cacheinfo "100644,$blob,$1"
   tree=$(GIT_INDEX_FILE=$objects/index git write-tree)
   git -c user.name=test -c user.email=test@localhost commit-tree -m "$1" "$tree"
 }
@@ -118,9 +118,10 @@ expect_timings() {
 }
 
 output=$(SCENARIO=pr ROUNDS=4 bash scripts/perf/run.sh HEAD "$(with_line README.md text)")
-[[ $output == *'same server'*$'\n'true ]]
+[[ $output == *'same server'*$'\n'true ]] || exit 1
 expect_timings calibration HEAD
+expect_timings mixed "$(with_line README.md text)"
 expect_timings pr "$(with_line cmd/pushboy/main.go 'func init() { println() }')"
-for file in db/migrations/postgres/000001_init_schema.up.sql scripts/perf/seed.sql .github/workflows/performance.yml; do
-  expect_timings pr "$(with_line "$file" 'SELECT 1;')"
+for file in .env .gitattributes go.mod db/migrations/postgres/000001_init_schema.up.sql scripts/perf/seed.sql .github/workflows/performance.yml; do
+  expect_timings pr "$(with_line "$file" '// text')"
 done

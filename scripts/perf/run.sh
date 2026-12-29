@@ -68,8 +68,8 @@ build() {
 build "$base"
 if [[ $base != "$head" ]]; then build "$head"; fi
 if [[ $scenario == pr ]] && cmp -s "$work/$base/pushboy" "$work/$head/pushboy" &&
-  git diff --quiet "$base" "$head" -- db/migrations scripts/perf .github/workflows/performance.yml; then
-  echo "Both commits ship the same server, so there is nothing to compare."
+  git diff --quiet "$base" "$head" -- .env .gitattributes go.mod db scripts/perf .github/workflows/performance.yml; then
+  echo "Both commits build the same server, so there is nothing to compare."
   echo true
   exit 0
 fi
