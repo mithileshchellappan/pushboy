@@ -50,6 +50,7 @@ public final class PushboyClient: Sendable {
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
         claim = try FileClaim(file)
         store = try InstallationStore(file)
+        try store.update { $0.pending.removeAll { !supports($0.operation) } }
         self.providerConfigId = providerConfigId
         self.supports = supports
         hasProof = proof != nil
@@ -100,7 +101,8 @@ public final class PushboyClient: Sendable {
     /// The unsent topic changes of the account are dropped. Call ``sync()`` afterwards if the logout should not wait
     /// for the pause after an earlier error.
     ///
-    /// - Throws: ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func logout() throws {
         try change { $0.changeOwner(.logout) }
     }
@@ -119,7 +121,8 @@ public final class PushboyClient: Sendable {
     ///   - subscribed: `true` to subscribe, `false` to unsubscribe.
     /// - Throws: ``PushboyError/invalidInput``, ``PushboyError/identificationRequired`` for a private topic without a
     ///   confirmed login, ``PushboyError/proofRequired`` for a private topic if the client has no `proof`,
-    ///   ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    ///   ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func setSubscription(_ topic: Topic, subscribed: Bool) throws {
         try change { state in
             let id: String
@@ -155,14 +158,16 @@ public final class PushboyClient: Sendable {
     ///
     /// An app that keeps push off must not pass the token at its next launch.
     ///
-    /// - Throws: ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func invalidateRegistration() throws {
         try change { $0.invalidateRegistration() }
     }
 
     /// Reports whether the user allows notifications. Call it on every launch and when the permission changes.
     ///
-    /// - Throws: ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func updateNotificationPermission(_ permission: NotificationPermission) throws {
         try change { $0.updatePermission(permission) }
     }
@@ -171,7 +176,7 @@ public final class PushboyClient: Sendable {
     ///
     /// After the revocation has been sent, ``startNewInstallation()`` enrolls the app again.
     ///
-    /// - Throws: A file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, or a file error.
     public func revoke() throws {
         try update { $0.revoke() }
     }

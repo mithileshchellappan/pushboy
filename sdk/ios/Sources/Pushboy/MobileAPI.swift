@@ -54,7 +54,7 @@ struct MobileAPI: Sendable {
         guard let secret = try current?.secret ?? newSecret(for: request) else { return .revoked }
         guard case .claim = request.operation else { return try await send(request, secret) }
         let previous = saved.filter { $0.installationId != request.installationId }.sorted { $0.created > $1.created }
-        for source in previous {
+        for source in previous.prefix(10) {
             let response = try await send(request, secret, source: source.secret)
             if case .rejected = response { continue }
             return response
@@ -91,7 +91,8 @@ struct MobileAPI: Sendable {
             case ("rejected", _), ("provider_not_found", _): return .rejected
             case ("installation_gone", _): return .revoked
             case ("token_held", let source?): return .bound(source)
-            case ("registration_conflict", _): return try await answer(readCurrent, onConflict: readCurrent)
+            case ("registration_conflict", _):
+                return try await answer(readCurrent, onConflict: { throw PushboyError.invalidResponse })
             case ("registration_missing", _): return .registrationConflict(current: nil)
             case ("retry", _): throw PushboyError.unavailable
             default: throw PushboyError.invalidResponse
@@ -112,10 +113,11 @@ struct MobileAPI: Sendable {
             call.setValue("application/json", forHTTPHeaderField: "Content-Type")
             call.httpBody = try JSONEncoder().encode(Change(request))
         }
-        let (body, _) = try await session.data(for: call, delegate: NoRedirects())
+        let (body, response) = try await session.data(for: call, delegate: NoRedirects())
         if let reply = try? JSONDecoder().decode(Reply.self, from: body) { return reply }
         if let refusal = try? JSONDecoder().decode(Refusal.self, from: body) { throw refusal }
-        throw PushboyError.invalidResponse
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        throw status == 429 || status >= 500 ? PushboyError.unavailable : PushboyError.invalidResponse
     }
 }
 

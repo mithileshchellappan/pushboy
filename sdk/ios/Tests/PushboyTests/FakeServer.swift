@@ -2,9 +2,9 @@
 import Foundation
 @testable import Pushboy
 
-final class FakeServer: URLProtocol, @unchecked Sendable {
+final class FakeServer: URLProtocol {
     typealias Answer = @Sendable (URLRequest) async throws -> (status: Int, body: Data)
-    private typealias Call = @Sendable (Answer) async -> Void
+    private struct Call: @unchecked Sendable { let server: FakeServer }
 
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -13,22 +13,32 @@ final class FakeServer: URLProtocol, @unchecked Sendable {
     }()
     private static let lock = NSLock()
     nonisolated(unsafe) private static var servers: [String: AsyncStream<Call>.Continuation] = [:]
+    private var answering: Task<Void, Never>?
 
     static func start(_ answer: @escaping Answer) -> URL {
         let host = UUID().uuidString.lowercased()
         let (calls, server) = AsyncStream<Call>.makeStream()
         lock.withLock { servers[host] = server }
-        Task { for await call in calls { await call(answer) } }
+        Task {
+            for await call in calls {
+                let answering = Task { await call.server.finish(answer) }
+                lock.withLock { call.server.answering = answering }
+                await answering.value
+            }
+        }
         return URL(string: "https://\(host)/push")!
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
 
     override func startLoading() {
         let server = Self.lock.withLock { Self.servers[request.url?.host ?? ""] }
-        server?.yield { await self.finish($0) }
+        server?.yield(Call(server: self))
+    }
+
+    override func stopLoading() {
+        Self.lock.withLock { answering }?.cancel()
     }
 
     private func finish(_ answer: Answer) async {
@@ -78,11 +88,12 @@ final class SavedCredentials: CredentialStore, @unchecked Sendable {
 
 extension Sandbox {
     func phone(
-        of server: URL, _ credentials: SavedCredentials = SavedCredentials(), providerConfigId: UUID = route
+        of server: URL, _ credentials: any CredentialStore = SavedCredentials(),
+        sleep: @escaping Sleep = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
     ) throws -> PushboyClient {
         let api = MobileAPI(url: server, session: FakeServer.session, credentials: credentials)
         return try PushboyClient(
-            publicAppKey: "app", providerConfigId: providerConfigId, storageDirectory: directory,
+            publicAppKey: "app", providerConfigId: route, storageDirectory: directory, sleep: sleep,
             supports: MobileAPI.supports, proof: nil, transport: api.respond
         )
     }
