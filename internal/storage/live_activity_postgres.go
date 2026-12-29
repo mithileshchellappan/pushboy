@@ -392,7 +392,7 @@ const snapshotPrivateLAStarts = `
 	           t.id AS token_id, t.registration_version, t.provider_config_id, t.platform,
 	           p.credential_version, settings.binding_version, target.la_membership_id, target.job_id, target.activity_id
 	    FROM targets target
-	    JOIN tenant_devices d ON d.tenant_id = target.tenant_id AND d.user_uid = target.user_uid
+	    JOIN devices d ON d.tenant_id = target.tenant_id AND d.user_uid = target.user_uid
 	        AND d.origin = 'registered' AND d.retired_at IS NULL
 	    JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid AND u.deleted_at IS NULL
 	    JOIN device_live_activity_settings settings ON settings.tenant_id = d.tenant_id AND settings.device_id = d.id
@@ -431,7 +431,7 @@ const snapshotPrivateLAUpdates = `
 	    i.ownership_version, t.id, t.id::uuid, t.registration_version, t.provider_config_id, p.credential_version, 'PENDING'
 	FROM live_activity_token_activities i
 	JOIN live_activity_jobs j ON j.tenant_id = i.tenant_id AND j.id = i.job_id
-	JOIN tenant_devices d ON d.tenant_id = i.tenant_id AND d.id = i.device_id AND d.origin = 'registered'
+	JOIN devices d ON d.tenant_id = i.tenant_id AND d.id = i.device_id AND d.origin = 'registered'
 	    AND d.retired_at IS NULL AND d.user_uid = i.original_user_uid AND d.ownership_version = i.ownership_version
 	    AND d.notification_permission IN ('authorized', 'provisional', 'ephemeral')
 	JOIN live_activity_tokens t ON t.tenant_id = i.tenant_id AND t.id = i.update_token_id
@@ -452,7 +452,7 @@ const hasPendingPrivateLAStart = `
 	    JOIN tenants tenant ON tenant.id = j.tenant_id AND tenant.disabled_at IS NULL
 	    JOIN live_activity_token_activities i ON i.tenant_id = j.tenant_id AND i.job_id = j.id
 	        AND i.state = 'start_requested'
-	    JOIN tenant_devices d ON d.tenant_id = i.tenant_id AND d.id = i.device_id AND d.origin = 'registered'
+	    JOIN devices d ON d.tenant_id = i.tenant_id AND d.id = i.device_id AND d.origin = 'registered'
 	        AND d.retired_at IS NULL AND d.user_uid = i.original_user_uid AND d.ownership_version = i.ownership_version
 	        AND d.notification_permission IN ('authorized', 'provisional', 'ephemeral')
 	    JOIN users u ON u.tenant_id = d.tenant_id AND u.uid = d.user_uid AND u.deleted_at IS NULL

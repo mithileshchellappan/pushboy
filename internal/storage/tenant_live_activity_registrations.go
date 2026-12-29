@@ -60,7 +60,7 @@ func (s *PostgresStore) ListLiveActivityRegistrations(ctx context.Context, tenan
 		       COALESCE(t.platform, ''), COALESCE(t.token_type, ''), COALESCE(t.registration_version, 0),
 		       t.invalidated_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > statement_timestamp()),
 		       COALESCE(t.supports_broadcast_channels, false), t.last_seen_at, t.invalidated_at
-		FROM tenant_devices d
+		FROM devices d
 		LEFT JOIN live_activity_tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id
 		    AND t.superseded_at IS NULL AND d.origin = 'registered'
 		WHERE d.tenant_id = $1 AND d.id = $2
@@ -314,7 +314,7 @@ func lockLARegistrationDevice(ctx context.Context, tx *sql.Tx, tenantID, deviceI
 	var retired bool
 	var version int64
 	err := tx.QueryRowContext(ctx, `
-		SELECT origin, retired_at IS NOT NULL, ownership_version FROM tenant_devices
+		SELECT origin, retired_at IS NOT NULL, ownership_version FROM devices
 		WHERE tenant_id = $1 AND id = $2 FOR UPDATE
 	`, tenantID, deviceID).Scan(&origin, &retired, &version)
 	if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
@@ -328,7 +328,7 @@ func lockLARegistrationDevice(ctx context.Context, tx *sql.Tx, tenantID, deviceI
 
 func recordLARegistrationOperation(ctx context.Context, tx *sql.Tx, tenantID, deviceID, operationID uuid.UUID, digest [32]byte) (bool, error) {
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+		INSERT INTO push_registration_operations (tenant_id, device_id, operation_id, request_digest)
 		VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING
 	`, tenantID, deviceID, operationID, digest[:])
 	if err != nil {
@@ -340,7 +340,7 @@ func recordLARegistrationOperation(ctx context.Context, tx *sql.Tx, tenantID, de
 	}
 	var previous []byte
 	err = tx.QueryRowContext(ctx, `
-		SELECT request_digest FROM tenant_push_registration_operations
+		SELECT request_digest FROM push_registration_operations
 		WHERE tenant_id = $1 AND device_id = $2 AND operation_id = $3
 	`, tenantID, deviceID, operationID).Scan(&previous)
 	if err != nil {

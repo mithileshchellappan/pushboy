@@ -16,6 +16,8 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
+var ObserveResponse func(time.Duration)
+
 func Attempt(client *http.Client, req *http.Request, admit model.ProviderAdmission) (*http.Response, bool, error) {
 	var connecting, connected atomic.Bool
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
@@ -28,8 +30,15 @@ func Attempt(client *http.Client, req *http.Request, admit model.ProviderAdmissi
 	if err := admit.Check(req.Context()); err != nil {
 		return nil, false, err
 	}
+	var started time.Time
+	if ObserveResponse != nil {
+		started = time.Now()
+	}
 	response, err := oneShot.Do(req)
 	if err == nil {
+		if ObserveResponse != nil {
+			ObserveResponse(time.Since(started))
+		}
 		return response, false, nil
 	}
 	var dialErr *net.OpError

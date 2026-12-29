@@ -48,7 +48,7 @@ func privateLAToken(t *testing.T, store *PostgresStore, tenant, device, route uu
 		query string
 		args  []any
 	}{
-		{`INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+		{`INSERT INTO push_registration_operations (tenant_id, device_id, operation_id, request_digest)
 		   VALUES ($1, $2, $3, $4)`, []any{tenant, device, op, digest[:]}},
 		{`INSERT INTO live_activity_tokens (id, tenant_id, device_id, provider_config_id, platform, token_type,
 		    token, token_fingerprint, registration_operation_id, registration_version, created_at, last_seen_at)
@@ -911,7 +911,7 @@ func TestPostgresPrivateLATopicDeleteDuringBinding(t *testing.T) {
 	}
 	defer func() { _ = guard.Rollback() }()
 	var guardPID int
-	if err := guard.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM tenant_devices
+	if err := guard.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM devices
 		WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, tenant, device.ID).Scan(&guardPID); err != nil {
 		t.Fatal(err)
 	}

@@ -168,14 +168,14 @@ func TestTenantTopicMembershipHTTP(t *testing.T) {
 				t.Fatalf("second page = %+v, next = %v", second, last)
 			}
 			request(http.MethodGet, tc.otherPath+"?cursor="+next.Query().Get("cursor"), otherKey, "", http.StatusBadRequest)
-			request(http.MethodGet, tc.path+"?cursor=invalid!", readKey, "", http.StatusBadRequest)
-			for _, idMember := range []string{"", `,"id":null`} {
+			for _, invalid := range []string{"cursor=invalid!", "cursor=x&cursor=y", "limit=0", "limit=201", "limit=1&limit=2", "limit=%zz"} {
+				request(http.MethodGet, tc.path+"?"+invalid, readKey, "", http.StatusBadRequest)
+			}
+			for _, idMember := range []string{"", `,"id":null`, `,"id":"bad\u0000id"`} {
 				cursorJSON := fmt.Sprintf(`{"v":1,"route":%q%s}`, tc.path+"?tenant="+actor.TenantID.String(), idMember)
 				cursor := base64.RawURLEncoding.EncodeToString([]byte(cursorJSON))
 				request(http.MethodGet, tc.path+"?cursor="+cursor, readKey, "", http.StatusBadRequest)
 			}
-			request(http.MethodGet, tc.path+"?limit=201", readKey, "", http.StatusBadRequest)
-			request(http.MethodGet, tc.path+"?limit=1&limit=2", readKey, "", http.StatusBadRequest)
 			all, next := readTopicPage[map[string]any](t, router, tc.path, readKey)
 			if len(all) != 2 || next != nil {
 				t.Fatalf("unpaged array = %v, next = %v", all, next)
@@ -183,7 +183,17 @@ func TestTenantTopicMembershipHTTP(t *testing.T) {
 		})
 	}
 
+	_, next := readTopicPage[storage.TenantTopicMembership](t, router, topics+"?limit=1", readKey)
+	if next == nil {
+		t.Fatal("missing membership continuation")
+	}
+	request(http.MethodDelete, topics+"/second", writeKey, "", http.StatusNoContent)
+	remaining, last := readTopicPage[storage.TenantTopicMembership](t, router, next.RequestURI(), readKey)
+	if len(remaining) != 0 || last != nil {
+		t.Fatalf("memberships after unsubscribe = %+v, next = %v", remaining, last)
+	}
 	request(http.MethodDelete, user, admin, "", http.StatusNoContent)
+	request(http.MethodGet, next.RequestURI(), readKey, "", http.StatusNotFound)
 	request(http.MethodGet, topics, readKey, "", http.StatusNotFound)
 	request(http.MethodPut, member, writeKey, "", http.StatusNotFound)
 	request(http.MethodDelete, member, writeKey, "", http.StatusNotFound)

@@ -34,7 +34,7 @@ const (
 type Client struct {
 	httpClients []*http.Client
 	next        atomic.Uint32
-	sem         chan struct{} // caps in-flight requests; nil = unlimited
+	sem         chan struct{}
 	keyID       string
 	teamID      string
 	bundleID    string
@@ -162,7 +162,6 @@ func NewClient(p8KeyBytes []byte, keyID string, teamID string, bundleID string, 
 		maxRetries = 0
 	}
 
-	// Size idle pools for HTTP/1.1 proxies that cannot multiplex requests.
 	idlePerClient := maxConcurrent/poolSize + 10
 	clients := make([]*http.Client, poolSize)
 	for i := range clients {

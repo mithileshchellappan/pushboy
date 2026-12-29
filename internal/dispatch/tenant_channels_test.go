@@ -28,13 +28,19 @@ func TestTenantPushRouteRetriesDatabaseReads(t *testing.T) {
 			router := NewTenantChannelRouter(nil, &config.Config{APNSClientPool: 1})
 			router.providers = providers
 			ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
-			client, err := router.resolveDelivery(ctx, ref, model.APNS, false)
+			client, err := router.resolveDelivery(ctx, ref, model.APNS, false, 0)
 			if unavailable {
 				if !errors.Is(err, model.ErrProviderRouteUnavailable) || client.dispatcher != nil {
 					t.Fatalf("resolved unavailable route: %v", err)
 				}
 			} else if err != nil || client.dispatcher == nil || client.version != 1 {
 				t.Fatalf("did not resolve route after retry: %v", err)
+			}
+			if !unavailable {
+				cached, err := router.resolveDelivery(ctx, ref, model.APNS, false, 1)
+				if err != nil || cached.dispatcher != client.dispatcher {
+					t.Fatalf("planned route cache hit: %v", err)
+				}
 			}
 			if providers.versionCalls != 3 || providers.credentialCalls != 2 {
 				t.Fatalf("database reads: %d version, %d credentials", providers.versionCalls, providers.credentialCalls)

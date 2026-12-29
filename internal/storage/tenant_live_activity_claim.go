@@ -40,8 +40,8 @@ func checkLAEndpointBinding(ctx context.Context, tx *sql.Tx, tenantID, deviceID 
 		       d.id <> $3 AND d.retired_at IS NULL AND t.token COLLATE "C" = $6
 		       AND (d.origin = 'registered' OR d.user_uid = target.user_uid)
 		FROM live_activity_tokens t
-		JOIN tenant_devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
-		JOIN tenant_devices target ON target.tenant_id = t.tenant_id AND target.id = $3
+		JOIN devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
+		JOIN devices target ON target.tenant_id = t.tenant_id AND target.id = $3
 		WHERE t.tenant_id = $1 AND t.provider_config_id = $2 AND t.token_type = $4
 		  AND t.token_fingerprint = $5 AND t.superseded_at IS NULL
 	`, tenantID, registration.ProviderConfigID, deviceID, registration.Role, fingerprint, token).Scan(
@@ -69,11 +69,11 @@ func lockLAClaimDevices(ctx context.Context, tx *sql.Tx, tenantID, deviceID uuid
 	var tokenID sql.NullString
 	err := tx.QueryRowContext(ctx, `
 		SELECT target.user_uid, source.id, source.user_uid, source.token_id
-		FROM tenant_devices target
+		FROM devices target
 		LEFT JOIN LATERAL (
 		    SELECT d.id, d.user_uid, t.id AS token_id
 		    FROM live_activity_tokens t
-		    JOIN tenant_devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
+		    JOIN devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
 		    WHERE t.tenant_id = $1 AND t.provider_config_id = $3 AND t.token_type = $4
 		      AND t.device_id <> $5 AND t.superseded_at IS NULL
 		      AND t.token_fingerprint = $6 AND t.token COLLATE "C" = $7
@@ -94,7 +94,7 @@ func lockLAClaimDevices(ctx context.Context, tx *sql.Tx, tenantID, deviceID uuid
 		return liveActivityClaimSource{}, err
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, user_uid, origin, retired_at IS NOT NULL, ownership_version FROM tenant_devices
+		SELECT id, user_uid, origin, retired_at IS NOT NULL, ownership_version FROM devices
 		WHERE tenant_id = $1 AND ((id = $2 AND user_uid = $4) OR (id = $3 AND user_uid = $5))
 		ORDER BY id FOR UPDATE
 	`, tenantID, deviceID, sourceDeviceID, targetOwner, sourceOwner)

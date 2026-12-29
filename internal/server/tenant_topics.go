@@ -12,7 +12,10 @@ import (
 )
 
 func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request, tenantID uuid.UUID) {
-	var req *storage.Topic
+	var req *struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil || req == nil || decoder.Decode(new(json.RawMessage)) != io.EOF {

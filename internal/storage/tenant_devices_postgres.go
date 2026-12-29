@@ -94,7 +94,7 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 		observations.Timezone, observations.NotificationPermission, latitude, longitude, source, observedAt}
 
 	err = tx.QueryRowContext(ctx, `
-		UPDATE tenant_devices d SET
+		UPDATE devices d SET
 			os = COALESCE($3, d.os),
 			os_version = COALESCE($4, d.os_version),
 			app_version = COALESCE($5, d.app_version),
@@ -123,7 +123,7 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 			}
 		}
 		err = tx.QueryRowContext(ctx, `
-			INSERT INTO tenant_devices (tenant_id, id, os, os_version, app_version, locale, timezone,
+			INSERT INTO devices (tenant_id, id, os, os_version, app_version, locale, timezone,
 				notification_permission, location_latitude, location_longitude, location_source, location_observed_at,
 				user_uid, origin, last_seen_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'registered', clock_timestamp())
@@ -133,7 +133,7 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 			var retired bool
 			var origin string
 			err := tx.QueryRowContext(ctx, `
-				SELECT retired_at IS NOT NULL, origin FROM tenant_devices WHERE tenant_id = $1 AND id = $2`,
+				SELECT retired_at IS NOT NULL, origin FROM devices WHERE tenant_id = $1 AND id = $2`,
 				tenantID, id).Scan(&retired, &origin)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return TenantInstallation{}, false, fmt.Errorf("check unavailable installation: %w", err)

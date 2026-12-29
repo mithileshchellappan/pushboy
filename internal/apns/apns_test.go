@@ -93,7 +93,6 @@ func TestAPNsTenantPushRespectsMaxConcurrent(t *testing.T) {
 		}()
 	}
 
-	// Let requests pile up against the semaphore, then release the server.
 	time.Sleep(100 * time.Millisecond)
 	close(release)
 	wg.Wait()

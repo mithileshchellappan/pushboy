@@ -11,7 +11,7 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/model"
 )
 
-func TestPostgresTenantTopicPublishSnapshot(t *testing.T) {
+func TestPostgresTenantTopicPublishAtDispatch(t *testing.T) {
 	ctx := t.Context()
 	store := tenantKeyManagementStore(t)
 	tenant, other := tenantPushJobTestTenant(t, store), tenantPushJobTestTenant(t, store)
@@ -53,22 +53,27 @@ func TestPostgresTenantTopicPublishSnapshot(t *testing.T) {
 	retained := enroll(tenant, route, "a1")
 	rejoined := enroll(tenant, route, "a2")
 	moved := enroll(tenant, route, "a3")
-	laOnly := enroll(tenant, route, "a4")
+	joining := enroll(tenant, route, "a4")
+	leaving := enroll(tenant, route, "a5")
 	foreign := enroll(other, otherRoute, "a1")
 	set(tenant, retained.UID, TopicMembershipLaneNormal, true)
 	set(tenant, rejoined.UID, TopicMembershipLaneAll, true)
 	set(tenant, moved.UID, TopicMembershipLaneNormal, true)
-	set(tenant, laOnly.UID, TopicMembershipLaneLiveActivity, true)
+	set(tenant, joining.UID, TopicMembershipLaneLiveActivity, true)
+	set(tenant, leaving.UID, TopicMembershipLaneAll, true)
 	set(other, foreign.UID, TopicMembershipLaneNormal, true)
 
 	payload := &model.NotificationPayload{Title: "Topic publish"}
 	scheduledAt := time.Now().Add(-time.Minute)
-	job, err := store.CreateTenantTopicJob(ctx, tenant, topicID, payload, &scheduledAt)
+	job, err := store.CreateTenantTopicJob(ctx, tenant, topicID, payload, PushSchedule{ScheduledAt: &scheduledAt})
 	if err != nil || job.Status != model.NotificationJobStatusScheduled || job.TopicID != topicID ||
-		job.UserID != "" || job.TenantID != tenant || job.TotalCount != 3 {
-		t.Fatalf("scheduled topic snapshot = %+v, %v", job, err)
+		job.UserID != "" || job.TenantID != tenant || job.TotalCount != 0 {
+		t.Fatalf("scheduled topic job = %+v, %v", job, err)
 	}
-	if _, err := store.CreateTenantTopicJob(ctx, tenant, "foreign-only", payload, nil); !errors.Is(err, Errors.NotFound) {
+	if receipts, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 1); err != nil || len(receipts) != 0 {
+		t.Fatalf("topic receipts at scheduling = %+v, %v", receipts, err)
+	}
+	if _, err := store.CreateTenantTopicJob(ctx, tenant, "foreign-only", payload, PushSchedule{}); !errors.Is(err, Errors.NotFound) {
 		t.Fatalf("publish to foreign topic = %v", err)
 	}
 	if _, err := store.GetTenantJob(ctx, other, job.ID); !errors.Is(err, Errors.NotFound) {
@@ -81,7 +86,8 @@ func TestPostgresTenantTopicPublishSnapshot(t *testing.T) {
 		t.Fatalf("direct history contains topic jobs = %+v, %v", jobs, err)
 	}
 
-	set(tenant, laOnly.UID, TopicMembershipLaneNormal, true)
+	set(tenant, joining.UID, TopicMembershipLaneNormal, true)
+	set(tenant, leaving.UID, TopicMembershipLaneNormal, false)
 	set(tenant, retained.UID, TopicMembershipLaneAll, true)
 	set(tenant, retained.UID, TopicMembershipLaneLiveActivity, false)
 	registration, err := store.GetPushRegistration(ctx, tenant, retained.ID)
@@ -100,15 +106,16 @@ func TestPostgresTenantTopicPublishSnapshot(t *testing.T) {
 		jobs[0].UserID != "" || jobs[0].Status != model.NotificationJobStatusQueued {
 		t.Fatalf("queued topic jobs = %+v, %v", jobs, err)
 	}
+	scanTenantPushJob(t, store, tenant, job.ID, 4)
 	list, err := store.ListTenantJobReceipts(ctx, tenant, job.ID, "", 10)
-	if err != nil || len(list) != 3 {
+	if err != nil || len(list) != 4 {
 		t.Fatalf("topic receipts = %+v, %v", list, err)
 	}
 	receipts := make(map[uuid.UUID]string)
 	for _, receipt := range list {
 		receipts[receipt.DeviceID] = receipt.ID
 	}
-	for _, device := range []TenantInstallation{retained, rejoined, moved} {
+	for _, device := range []TenantInstallation{retained, rejoined, moved, joining} {
 		if receipts[device.ID] == "" {
 			t.Fatalf("missing receipt for %s: %+v", device.ID, list)
 		}
@@ -200,22 +207,34 @@ func TestPostgresTenantTopicPublishSnapshot(t *testing.T) {
 		attempt.Token != strings.Repeat("a1", 32) || attempt.ProviderRef.TenantID != tenant || attempt.ProviderRef.RouteID != route {
 		t.Fatalf("retained normal recipient = %+v, %v", attempt, err)
 	}
+	joiningClaim := uuid.New()
+	if attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, receipts[joining.ID], joiningClaim); err != nil || attempt.Token != strings.Repeat("a4", 32) {
+		t.Fatalf("subscriber added after scheduling = %+v, %v", attempt, err)
+	}
 	if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{
 		{TenantID: tenant, JobID: job.ID, ID: receipts[retained.ID], ClaimID: retainedClaim, Status: model.DeliveryStatusSuccess},
+		{TenantID: tenant, JobID: job.ID, ID: receipts[joining.ID], ClaimID: joiningClaim, Status: model.DeliveryStatusSuccess},
 		{TenantID: tenant, JobID: job.ID, ID: receipts[rejoined.ID], ClaimID: rejoinedClaim, Status: model.DeliveryStatusSkipped},
 		{TenantID: tenant, JobID: job.ID, ID: receipts[moved.ID], ClaimID: movedClaim, Status: model.DeliveryStatusSkipped},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if pending, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || pending.Status != model.NotificationJobStatusQueued || pending.CompletedAt != nil {
+		t.Fatalf("outcomes before finalization = %+v, %v", pending, err)
+	}
+	if err := store.FinalizeTenantJobDispatch(ctx, tenant, job.ID); err != nil {
+		t.Fatal(err)
+	}
 	if finished, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || finished.TopicID != topicID ||
-		finished.Status != model.NotificationJobStatusCompleted || finished.SuccessCount != 1 || finished.SkippedCount != 2 {
+		finished.Status != model.NotificationJobStatusCompleted || finished.SuccessCount != 2 || finished.SkippedCount != 2 {
 		t.Fatalf("completed topic job = %+v, %v", finished, err)
 	}
 
-	oldJob, err := store.CreateTenantTopicJob(ctx, tenant, topicID, payload, nil)
-	if err != nil || oldJob.TotalCount != 4 {
-		t.Fatalf("immediate topic snapshot = %+v, %v", oldJob, err)
+	oldJob, err := store.CreateTenantTopicJob(ctx, tenant, topicID, payload, PushSchedule{})
+	if err != nil || oldJob.TotalCount != 0 {
+		t.Fatalf("immediate topic job = %+v, %v", oldJob, err)
 	}
+	scanTenantPushJob(t, store, tenant, oldJob.ID, 4)
 	if err := store.DeleteTenantTopic(ctx, tenant, topicID); err != nil {
 		t.Fatal(err)
 	}
@@ -255,10 +274,11 @@ func TestPostgresTenantTopicInvalidRegistrationAfterUnsubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := &model.NotificationPayload{Title: "Topic publish"}
-	job, err := store.CreateTenantTopicJob(ctx, tenant, topicID, payload, nil)
+	job, err := store.CreateTenantTopicJob(ctx, tenant, topicID, payload, PushSchedule{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	scanTenantPushJob(t, store, tenant, job.ID, 1)
 	ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, job.ID, "", 2)
 	if err != nil || len(ids) != 1 {
 		t.Fatalf("topic recipients = %v, %v", ids, err)
@@ -287,8 +307,9 @@ func TestPostgresTenantTopicInvalidRegistrationAfterUnsubscribe(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	direct, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, nil)
-	if err != nil || direct.TotalCount != 0 {
-		t.Fatalf("direct job still targets definitively invalid registration: %+v, %v", direct, err)
+	direct, err := store.CreateTenantUserJob(ctx, tenant, device.UID, payload, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	scanTenantPushJob(t, store, tenant, direct.ID, 0)
 }

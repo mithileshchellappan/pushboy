@@ -112,7 +112,7 @@ func (s *PostgresStore) CreateTenantUser(ctx context.Context, tenantID uuid.UUID
 	}
 	if identity != nil {
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id)
+			INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id)
 			VALUES ($1, $2, $3, $4)`, tenantID, uid, identity.Namespace, identity.ExternalID)
 		if err != nil {
 			var pqErr *pq.Error
@@ -153,9 +153,9 @@ func (s *PostgresStore) LinkTenantUserIdentity(ctx context.Context, tenantID, ui
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id)
+		INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id)
 		SELECT $1, $2, $3, $4
-		WHERE EXISTS (SELECT 1 FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2)
+		WHERE EXISTS (SELECT 1 FROM user_identities WHERE tenant_id = $1 AND user_uid = $2)
 		ON CONFLICT (tenant_id, namespace, external_id) DO NOTHING
 	`, tenantID, uid, identity.Namespace, identity.ExternalID); err != nil {
 		return fmt.Errorf("link tenant user identity: %w", err)
@@ -337,14 +337,14 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE tenant_devices
+		UPDATE devices
 		SET retired_at = COALESCE(retired_at, clock_timestamp()),
 		    installation_created_at = NULL, last_seen_at = NULL, last_ownership_operation_id = NULL,
 		    os = NULL, os_version = NULL, app_version = NULL, locale = NULL, timezone = NULL,
 		    notification_permission = NULL, location_latitude = NULL, location_longitude = NULL,
 		    location_source = NULL, location_observed_at = NULL
 		WHERE tenant_id = $1 AND id IN (
-			SELECT id FROM tenant_devices WHERE tenant_id = $1 AND user_uid = $2 ORDER BY id FOR UPDATE
+			SELECT id FROM devices WHERE tenant_id = $1 AND user_uid = $2 ORDER BY id FOR UPDATE
 		)
 	`, tenantID, uid); err != nil {
 		return fmt.Errorf("retire tenant user installations: %w", err)
@@ -355,11 +355,11 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 		query string
 	}{
 		{"push registrations", `
-			DELETE FROM tokens t USING tenant_devices d
+			DELETE FROM tokens t USING devices d
 			WHERE t.tenant_id = $1 AND d.tenant_id = t.tenant_id AND d.id = t.device_id AND d.user_uid = $2
 		`},
 		{"live activity settings", `
-			DELETE FROM device_live_activity_settings s USING tenant_devices d
+			DELETE FROM device_live_activity_settings s USING devices d
 			WHERE s.tenant_id = $1 AND d.tenant_id = s.tenant_id AND d.id = s.device_id AND d.user_uid = $2
 		`},
 		{"live activity endpoints", `
@@ -371,18 +371,18 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 			    token = '', token_fingerprint = NULL, registration_operation_id = NULL,
 			    superseded_at = COALESCE(t.superseded_at, statement_timestamp()),
 			    invalidated_at = COALESCE(t.invalidated_at, statement_timestamp())
-			FROM tenant_devices d
+			FROM devices d
 			WHERE t.tenant_id = $1 AND d.tenant_id = t.tenant_id AND d.id = t.device_id AND d.user_uid = $2
 		`},
 		{"push registration operations", `
-			DELETE FROM tenant_push_registration_operations o USING tenant_devices d
+			DELETE FROM push_registration_operations o USING devices d
 			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
 		`},
 		{"installation ownership operations", `
-			DELETE FROM tenant_device_ownership_operations o USING tenant_devices d
+			DELETE FROM device_ownership_operations o USING devices d
 			WHERE o.tenant_id = $1 AND d.tenant_id = o.tenant_id AND d.id = o.device_id AND d.user_uid = $2
 		`},
-		{"identities", `DELETE FROM tenant_user_identities WHERE tenant_id = $1 AND user_uid = $2`},
+		{"identities", `DELETE FROM user_identities WHERE tenant_id = $1 AND user_uid = $2`},
 		{"topic memberships", `DELETE FROM user_topic_subscriptions WHERE tenant_id = $1 AND user_uid = $2`},
 	} {
 		if _, err := tx.ExecContext(ctx, cleanup.query, tenantID, uid); err != nil {
@@ -422,9 +422,17 @@ func (s *PostgresStore) CreateTenantTopic(ctx context.Context, tenantID uuid.UUI
 	return Topic{ID: id, Name: name}, nil
 }
 
+const tenantTopicsQuery = `
+	SELECT t.id, t.name, COALESCE((
+	    SELECT sum(c.subscribers) FROM topic_subscriber_counts c
+	    WHERE c.tenant_id = t.tenant_id AND c.topic_id = t.id
+	), 0)::bigint
+	FROM topics t WHERE t.tenant_id = $1`
+
 func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, id string) (Topic, error) {
-	topic := Topic{ID: id}
-	err := s.db.QueryRowContext(ctx, `SELECT name FROM topics WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&topic.Name)
+	var topic Topic
+	err := s.db.QueryRowContext(ctx, tenantTopicsQuery+` AND t.id = $2`, tenantID, id).
+		Scan(&topic.ID, &topic.Name, &topic.NormalSubscriberCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Topic{}, Errors.NotFound
 	}
@@ -435,13 +443,10 @@ func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, 
 }
 
 func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID, query TopicListQuery) ([]Topic, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name
-		FROM topics
-		WHERE tenant_id = $1 AND ($2::text IS NULL OR id > $2)
-		ORDER BY id
-		LIMIT NULLIF($3::int, 0)
-	`, tenantID, query.AfterID, query.Limit)
+	rows, err := s.db.QueryContext(ctx, tenantTopicsQuery+`
+		AND ($2::text IS NULL OR t.id > $2)
+		ORDER BY t.id
+		LIMIT NULLIF($3::int, 0)`, tenantID, query.AfterID, query.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant topics: %w", err)
 	}
@@ -450,7 +455,7 @@ func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID
 	topics := []Topic{}
 	for rows.Next() {
 		var topic Topic
-		if err := rows.Scan(&topic.ID, &topic.Name); err != nil {
+		if err := rows.Scan(&topic.ID, &topic.Name, &topic.NormalSubscriberCount); err != nil {
 			return nil, fmt.Errorf("scan tenant topic: %w", err)
 		}
 		topics = append(topics, topic)

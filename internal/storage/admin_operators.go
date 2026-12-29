@@ -227,7 +227,7 @@ type AdminServerKey struct {
 
 func (s *PostgresStore) ListAdminServerKeys(ctx context.Context, tenantID uuid.UUID) ([]AdminServerKey, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, scopes, created_at, expires_at, revoked_at
-		FROM tenant_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC, id`, tenantID)
+		FROM api_keys WHERE tenant_id = $1 ORDER BY created_at DESC, id`, tenantID)
 	if err != nil {
 		return nil, err
 	}

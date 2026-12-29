@@ -22,35 +22,39 @@ func formatAPIOptionalTime(value *time.Time) string {
 }
 
 type publishJobResponse struct {
-	ID           string
-	TopicID      string
-	UserID       string
-	Payload      *model.NotificationPayload
-	Status       model.NotificationJobStatus
-	TotalCount   int
-	SuccessCount int
-	FailureCount int
-	SkippedCount int `json:",omitempty"`
-	UnknownCount int `json:",omitempty"`
-	CreatedAt    string
-	CompletedAt  string
-	ScheduledAt  string
+	ID             string
+	NotificationID string
+	TopicID        string
+	UserID         string
+	Payload        *model.NotificationPayload
+	Status         model.NotificationJobStatus
+	TotalCount     int
+	SuccessCount   int
+	FailureCount   int
+	SkippedCount   int `json:",omitempty"`
+	UnknownCount   int `json:",omitempty"`
+	CreatedAt      string
+	CompletedAt    string
+	ScheduledAt    string
+	ExpiresAt      string
 }
 
 func toPublishJobResponse(job storage.PublishJob) publishJobResponse {
 	return publishJobResponse{
-		ID:           job.ID,
-		TopicID:      job.TopicID,
-		UserID:       job.UserID,
-		Payload:      job.Payload,
-		Status:       job.Status,
-		TotalCount:   job.TotalCount,
-		SuccessCount: job.SuccessCount,
-		FailureCount: job.FailureCount,
-		SkippedCount: job.SkippedCount,
-		UnknownCount: job.UnknownCount,
-		CreatedAt:    formatAPITime(job.CreatedAt),
-		CompletedAt:  formatAPIOptionalTime(job.CompletedAt),
-		ScheduledAt:  formatAPIOptionalTime(job.ScheduledAt),
+		ID:             job.ID,
+		NotificationID: job.ID,
+		TopicID:        job.TopicID,
+		UserID:         job.UserID,
+		Payload:        job.Payload,
+		Status:         job.Status,
+		TotalCount:     job.TotalCount,
+		SuccessCount:   job.SuccessCount,
+		FailureCount:   job.FailureCount,
+		SkippedCount:   job.SkippedCount,
+		UnknownCount:   job.UnknownCount,
+		CreatedAt:      formatAPITime(job.CreatedAt),
+		CompletedAt:    formatAPIOptionalTime(job.CompletedAt),
+		ScheduledAt:    formatAPIOptionalTime(job.ScheduledAt),
+		ExpiresAt:      formatAPIOptionalTime(job.ExpiresAt),
 	}
 }

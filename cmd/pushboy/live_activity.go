@@ -34,10 +34,10 @@ func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *st
 			pending.FanoutComplete(job.DispatchID)
 		})
 		masters.Add(1)
-		go func(m workers.MasterWorker[model.LAJobItem, model.LASendTask]) {
+		go func() {
 			defer masters.Done()
-			m.Start(ctx)
-		}(master)
+			master.Start(ctx)
+		}()
 	}
 	for range cfg.LASenderCount {
 		sender := workers.NewSender(tasks, func(ctx context.Context, task model.LASendTask) error {
@@ -49,10 +49,10 @@ func startPrivateLiveActivity(ctx context.Context, cfg *config.Config, store *st
 			}
 		})
 		senders.Add(1)
-		go func(s workers.SenderWorker[model.LASendTask]) {
+		go func() {
 			defer senders.Done()
-			s.Start(ctx)
-		}(sender)
+			sender.Start(ctx)
+		}()
 	}
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	polling.Add(1)

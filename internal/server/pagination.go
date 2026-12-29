@@ -97,29 +97,20 @@ func decodeCursor(raw, route string, status model.NotificationJobStatus) (pageCu
 	return cursor, nil
 }
 
-func encodeCursor(route string, status model.NotificationJobStatus, sortValue time.Time, id string) string {
-	if sortValue.IsZero() || id == "" {
-		return ""
-	}
-
-	return marshalCursor(pageCursor{
+func encodeCursor(route string, status model.NotificationJobStatus, sortValue, id string) string {
+	payload, err := json.Marshal(pageCursor{
 		Version:   cursorVersion,
 		Route:     route,
 		Status:    string(status),
-		SortValue: formatAPITime(sortValue),
+		SortValue: sortValue,
 		ID:        &id,
 	})
-}
-
-func marshalCursor(cursor pageCursor) string {
-	payload, err := json.Marshal(cursor)
 	if err != nil {
 		return ""
 	}
 	return base64.RawURLEncoding.EncodeToString(payload)
 }
 
-// A limit or cursor opts callers into bounded reads. Omit both to list all items.
 func topicPageQuery(r *http.Request, route string) (storage.TopicListQuery, int, error) {
 	params, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -151,10 +142,8 @@ func topicPage[T any](w http.ResponseWriter, r *http.Request, items []T, limit i
 		return items
 	}
 	query := r.URL.Query()
-	lastID := id(items[limit-1])
-	query.Set("cursor", marshalCursor(pageCursor{Version: cursorVersion, Route: route, ID: &lastID}))
+	query.Set("cursor", encodeCursor(route, "", "", id(items[limit-1])))
 	query.Set("limit", strconv.Itoa(limit))
-	// A query-only relative target keeps the public request path, including any proxy prefix.
 	w.Header().Set("Link", "<?"+query.Encode()+`>; rel="next"`)
 	return items[:limit]
 }
@@ -229,6 +218,8 @@ func makeMappedListResponse[In any, Out any](items []In, limit int, route string
 		response.Items = append(response.Items, mapFunc(item))
 	}
 	sortValue, id := keyFunc(visibleItems[len(visibleItems)-1])
-	response.NextCursor = encodeCursor(route, status, sortValue, id)
+	if !sortValue.IsZero() && id != "" {
+		response.NextCursor = encodeCursor(route, status, formatAPITime(sortValue), id)
+	}
 	return response
 }

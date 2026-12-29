@@ -1,0 +1,82 @@
+name: PR evidence
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  evidence:
+    name: SQL performance evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check PR rationale and measurements
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          CANDIDATE: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          git diff --check "$BASE...$CANDIDATE"
+          GH_TOKEN="${{ github.token }}" gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -er --arg base "$BASE" --arg head "$CANDIDATE" '
+              if .head.sha != $head or .base.sha != $base then error("Outdated PR revisions")
+              else .body // "" end' |
+            go run ./scripts/sqlreview "$BASE" "$CANDIDATE"
+
+  review:
+    name: Verified PR head
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Confirm the tested commit and completed Codex review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -er --arg sha "$HEAD_SHA" '
+              if .head.sha != $sha then error("Outdated PR head")
+              else (.body // "" | gsub("(?s)<!--.*?(-->|$)"; "") | gsub("\r"; "")) end' > "$RUNNER_TEMP/description"
+          if ! jq -Rse --arg sha "$HEAD_SHA" '
+            ("\n" + . | split("\n## ")) |
+            any(.[]; startswith("Verification\n") and contains($sha) and
+              (ltrimstr("Verification\n") | gsub($sha; "") | test("[[:alpha:]]{2,}")))
+          ' "$RUNNER_TEMP/description" >/dev/null; then
+            echo "::error::Record the full tested SHA $HEAD_SHA and results under ## Verification."
+            exit 1
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" |
+            jq -se --arg sha "$HEAD_SHA" --rawfile description "$RUNNER_TEMP/description" '
+              [ .[][] |
+                select(.user.login == "chatgpt-codex-connector[bot]" and .user.type == "Bot") |
+                .html_url as $url |
+                (.body | capture("<!-- codex-review-state:v1 (?<state>[^\\n]+) -->") | .state | fromjson).code_review |
+                select(.commit_sha == $sha) | . + {url: $url}
+              ] | last |
+              if .status != "completed" or .has_unresolved_findings != false then
+                error("Complete @codex review for this commit and resolve outstanding findings.")
+              elif (.url as $url | $description | contains($url) | not) then
+                error("Link the completed Codex review summary in the PR and resave the description.")
+              else true end'

@@ -34,7 +34,6 @@ type diagnosticStore struct {
 	issueErr     error
 	revokeErr    error
 	createdJobID string
-	claimedJobID string
 }
 
 func (s *diagnosticStore) AuthenticateServerKey(context.Context, string) (storage.ServerKeyAccess, error) {
@@ -57,13 +56,8 @@ func (s *diagnosticStore) RevokeServerKey(context.Context, storage.ServerKeyAcce
 	return s.revokeErr
 }
 
-func (s *diagnosticStore) CreateTenantTopicJob(context.Context, uuid.UUID, string, *model.NotificationPayload, *time.Time) (*storage.PublishJob, error) {
+func (s *diagnosticStore) CreateTenantTopicJob(context.Context, uuid.UUID, string, *model.NotificationPayload, storage.PushSchedule) (*storage.PublishJob, error) {
 	return &storage.PublishJob{ID: s.createdJobID}, nil
-}
-
-func (s *diagnosticStore) ClaimPushJobHandoff(_ context.Context, _ uuid.UUID, id, _ string, _ time.Duration) (uuid.UUID, error) {
-	s.claimedJobID = id
-	return uuid.New(), nil
 }
 
 type diagnosticJobPipeline struct {
@@ -72,7 +66,7 @@ type diagnosticJobPipeline struct {
 	messageID string
 }
 
-func (p *diagnosticJobPipeline) SubmitWithID(_ context.Context, id string, _ model.JobItem) error {
+func (p *diagnosticJobPipeline) TrySubmitWithID(_ context.Context, id string, _ model.JobItem) error {
 	p.messageID = id
 	return p.submitErr
 }
@@ -187,8 +181,8 @@ func TestRequestDiagnostics(t *testing.T) {
 				if tc.enqueueErr != nil {
 					var accepted map[string]string
 					if err := json.Unmarshal(res.Body.Bytes(), &accepted); err != nil || accepted["job_id"] != jobID ||
-						store.claimedJobID != jobID || queue.messageID != jobID {
-						t.Fatalf("accepted body=%q claimed=%q message ID=%q, want %q", res.Body, store.claimedJobID, queue.messageID, jobID)
+						accepted["notification_id"] != jobID || queue.messageID != jobID {
+						t.Fatalf("accepted body=%q message ID=%q, want %q", res.Body, queue.messageID, jobID)
 					}
 					jobField = " job_id=" + jobID
 				}

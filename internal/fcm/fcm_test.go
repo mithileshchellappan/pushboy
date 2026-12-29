@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -46,6 +47,37 @@ func TestParseFCMError(t *testing.T) {
 			err := parseFCMError([]byte(test.body), test.status)
 			if err == nil || err.Error() != test.want || errors.Is(err, model.ErrProviderInvalidToken) != test.invalid {
 				t.Fatalf("FCM provider error = %v, want %q with invalid=%t", err, test.want, test.invalid)
+			}
+		})
+	}
+}
+
+func TestSendWithAdmissionAndroidPayload(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		payload model.NotificationPayload
+		want    AndroidConfig
+	}{
+		{"default", model.NotificationPayload{Title: "Alert"}, AndroidConfig{Priority: "HIGH"}},
+		{"configured", model.NotificationPayload{Priority: "normal", CollapseID: "race", TTL: 30, Sound: "default", ThreadID: "laps", Category: "OPEN"},
+			AndroidConfig{Priority: "NORMAL", CollapseKey: "race", TTL: "30s", Notification: &AndroidNotification{Sound: "default", Tag: "laps", ClickAction: "OPEN"}}},
+		{"silent", model.NotificationPayload{Silent: true, Priority: "high", Sound: "default", Data: map[string]string{"lap": "1"}},
+			AndroidConfig{Priority: "NORMAL"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got FcmRequest
+			client := newClient("project", 1, 1, 0)
+			client.httpClients[0].Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if err := json.NewDecoder(req.Body).Decode(&got); err != nil {
+					t.Fatal(err)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			if err := client.SendWithAdmission(t.Context(), "token", &test.payload, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Message.Android, &test.want) || (got.Message.Notification == nil) != test.payload.Silent {
+				t.Fatalf("unexpected Android settings or visibility: %+v", got.Message)
 			}
 		})
 	}

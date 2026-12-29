@@ -16,7 +16,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 	createTenant := func() uuid.UUID {
 		tenant := createTenantResourceTestTenant(t, store)
 		t.Cleanup(func() {
-			if _, err := store.db.Exec(`DELETE FROM tenant_devices WHERE tenant_id = $1`, tenant); err != nil {
+			if _, err := store.db.Exec(`DELETE FROM devices WHERE tenant_id = $1`, tenant); err != nil {
 				t.Error(err)
 			}
 		})
@@ -71,12 +71,12 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 		SELECT num_nonnulls(os, os_version, app_version, locale, timezone, notification_permission,
 			location_latitude, location_longitude, location_source, location_observed_at, installation_created_at) = 0
 			AND last_seen_at IS NOT NULL
-		FROM tenant_devices WHERE tenant_id = $1 AND id = $2`, otherTenantID, id).Scan(&metadataAbsent)
+		FROM devices WHERE tenant_id = $1 AND id = $2`, otherTenantID, id).Scan(&metadataAbsent)
 	if err != nil || !metadataAbsent {
 		t.Fatalf("missing observations remained unknown = %t, %v", metadataAbsent, err)
 	}
 
-	_, err = store.db.ExecContext(ctx, `UPDATE tenant_devices SET user_uid = $1 WHERE tenant_id = $2 AND id = $3`, other.UID, tenantID, id)
+	_, err = store.db.ExecContext(ctx, `UPDATE devices SET user_uid = $1 WHERE tenant_id = $2 AND id = $3`, other.UID, tenantID, id)
 	var postgresErr *pq.Error
 	if !errors.As(err, &postgresErr) || postgresErr.Code != "23503" {
 		t.Fatalf("cross-tenant owner assignment = %v, want foreign key violation", err)
@@ -86,7 +86,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 		var users, devices int
 		err := store.db.QueryRowContext(ctx, `
 			SELECT (SELECT count(*) FROM users WHERE tenant_id = $1),
-			       (SELECT count(*) FROM tenant_devices WHERE tenant_id = $1)`, tenantID).Scan(&users, &devices)
+			       (SELECT count(*) FROM devices WHERE tenant_id = $1)`, tenantID).Scan(&users, &devices)
 		if err != nil || users != wantUsers || devices != wantDevices {
 			t.Fatalf("tenant users = %d, devices = %d, error = %v, want %d users and %d devices", users, devices, err, wantUsers, wantDevices)
 		}
@@ -99,7 +99,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 	}
 	past := observedAt.Add(-time.Hour)
 	if _, err := store.db.ExecContext(ctx, `
-		UPDATE tenant_devices SET user_uid = $1, ownership_version = 2, last_seen_at = $2
+		UPDATE devices SET user_uid = $1, ownership_version = 2, last_seen_at = $2
 		WHERE tenant_id = $3 AND id = $4`, account.UID, past, tenantID, id); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 			SELECT os = $3 AND os_version = $4 AND app_version = $5 AND locale = $6 AND timezone = $7
 				AND notification_permission = $8 AND last_seen_at > $9 AND location_latitude = $10 AND location_longitude = $11
 				AND location_source = $12 AND location_observed_at = $13
-			FROM tenant_devices WHERE tenant_id = $1 AND id = $2`, tenantID, id, os, osVersion, changedVersion,
+			FROM devices WHERE tenant_id = $1 AND id = $2`, tenantID, id, os, osVersion, changedVersion,
 			locale, timezone, permission, past, location.Latitude, location.Longitude, location.Source, location.ObservedAt.UTC()).Scan(&match)
 		if err != nil || !match {
 			t.Fatalf("persisted observations match = %t, %v", match, err)
@@ -148,7 +148,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 	assertObservations(clockSkew)
 	assertCounts(2, 1)
 
-	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET retired_at = now() WHERE tenant_id = $1 AND id = $2`, tenantID, id); err != nil {
+	if _, err := store.db.ExecContext(ctx, `UPDATE devices SET retired_at = now() WHERE tenant_id = $1 AND id = $2`, tenantID, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, nil); !errors.Is(err, ErrTenantInstallationRetired) || created {
@@ -157,7 +157,7 @@ func TestPostgresInstallationEnrollment(t *testing.T) {
 	if replay, created, err := store.EnrollInstallation(ctx, otherTenantID, id, InstallationObservations{}, nil); err != nil || created || replay != other {
 		t.Fatalf("refresh in tenant with non-retired installation = %+v, %t, %v", replay, created, err)
 	}
-	if _, err := store.db.ExecContext(ctx, `UPDATE tenant_devices SET origin = 'legacy', retired_at = NULL WHERE tenant_id = $1 AND id = $2`, tenantID, id); err != nil {
+	if _, err := store.db.ExecContext(ctx, `UPDATE devices SET origin = 'legacy', retired_at = NULL WHERE tenant_id = $1 AND id = $2`, tenantID, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, created, err := store.EnrollInstallation(ctx, tenantID, id, InstallationObservations{}, nil); !errors.Is(err, Errors.NotFound) || created {
@@ -183,10 +183,10 @@ func TestPostgresInstallationEnrollmentWithOwner(t *testing.T) {
 	otherTenantID := createTenantResourceTestTenant(t, store)
 	t.Cleanup(func() {
 		for _, query := range []string{
-			`UPDATE tenant_devices SET last_ownership_operation_id = NULL WHERE tenant_id IN ($1, $2)`,
-			`DELETE FROM tenant_device_ownership_operations WHERE tenant_id IN ($1, $2)`,
-			`DELETE FROM tenant_devices WHERE tenant_id IN ($1, $2)`,
-			`DELETE FROM tenant_user_identities WHERE tenant_id IN ($1, $2)`,
+			`UPDATE devices SET last_ownership_operation_id = NULL WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM device_ownership_operations WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM devices WHERE tenant_id IN ($1, $2)`,
+			`DELETE FROM user_identities WHERE tenant_id IN ($1, $2)`,
 		} {
 			if _, err := store.db.Exec(query, tenantID, otherTenantID); err != nil {
 				t.Error(err)
@@ -264,7 +264,7 @@ func TestPostgresInstallationEnrollmentWithOwner(t *testing.T) {
 	var currentOS string
 	if err := store.db.QueryRowContext(ctx, `
 		SELECT (SELECT count(*) FROM users WHERE tenant_id = $1), os
-		FROM tenant_devices WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&users, &currentOS); err != nil || users != 4 || currentOS != os {
+		FROM devices WHERE tenant_id = $1 AND id = $2`, tenantID, id).Scan(&users, &currentOS); err != nil || users != 4 || currentOS != os {
 		t.Fatalf("users = %d, OS = %q, error = %v, want 4 users and OS %q", users, currentOS, err, os)
 	}
 

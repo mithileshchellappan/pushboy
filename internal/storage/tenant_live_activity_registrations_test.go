@@ -98,7 +98,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 	digest := sha256.Sum256([]byte("aabb"))
 	if _, err := db.ExecContext(ctx, `
 		WITH operation AS (
-			INSERT INTO tenant_push_registration_operations (tenant_id, device_id, operation_id, request_digest)
+			INSERT INTO push_registration_operations (tenant_id, device_id, operation_id, request_digest)
 			VALUES ($1, $2, $3, $6) RETURNING tenant_id, device_id, operation_id
 		)
 		INSERT INTO live_activity_tokens (id, tenant_id, device_id, provider_config_id, platform, token_type,
@@ -133,7 +133,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		    AND platform = 'apns' AND token_type = 'update') = 1
 		AND EXISTS (SELECT 1 FROM live_activity_tokens WHERE id = $3 AND registration_version = 1 AND token = 'aabb'
 		    AND invalidated_at IS NULL AND superseded_at IS NULL)
-		AND NOT EXISTS (SELECT 1 FROM tenant_push_registration_operations WHERE tenant_id = $1 AND device_id = $2
+		AND NOT EXISTS (SELECT 1 FROM push_registration_operations WHERE tenant_id = $1 AND device_id = $2
 		    AND operation_id IN ($4, $5, $6))
 	`, tenant, device.ID, updateID.String(), apnsChange.OperationID, disableUpdate, rotateUpdate).Scan(&preserved); err != nil || !preserved {
 		t.Fatalf("rejected mutations changed APNs per-activity registration state: %t, %v", preserved, err)
@@ -233,7 +233,7 @@ func TestPostgresTenantLiveActivityRegistrationMigration(t *testing.T) {
 		    AND token = '' AND token_fingerprint IS NULL AND registration_operation_id IS NULL
 		    AND invalidated_at IS NOT NULL AND superseded_at IS NOT NULL) = 2
 		AND NOT EXISTS (SELECT 1 FROM device_live_activity_settings WHERE tenant_id = $1 AND device_id = $2)
-		AND NOT EXISTS (SELECT 1 FROM tenant_push_registration_operations WHERE tenant_id = $1 AND device_id = $2)
+		AND NOT EXISTS (SELECT 1 FROM push_registration_operations WHERE tenant_id = $1 AND device_id = $2)
 	`, tenant, device.ID, start.ID.String(), updateID.String()).Scan(&preserved); err != nil || !preserved {
 		t.Fatalf("deleted account's raw tokens and settings erased, historical rows preserved: %t, %v", preserved, err)
 	}

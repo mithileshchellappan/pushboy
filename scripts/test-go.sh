@@ -7,9 +7,12 @@ results=$(mktemp)
 trap 'rm -f "$results"' EXIT
 
 run_go_tests() {
-  go test -json -count=1 "$@" ./... | tee "$results" | jq -j '.Output // empty'
-  if ! jq -es '. as $events |
-      all([
+  local failed=0
+  go test -json -count=1 "$@" ./... | tee "$results" | jq -j '.Output // empty' || failed=1
+  jq -ers '
+    reduce (.[] | select(.Test and (.Action == "pass" or .Action == "skip" or .Action == "fail"))) as $event
+      ({}; .[$event.Package + "/" + $event.Test] = $event.Action) | . as $results |
+      [
         ["storage", "TestPostgresLegacyPublishJob"],
         ["storage", "TestPostgresAdminOperatorMigration"],
         ["storage", "TestPostgresLegacyUpgradeToLatest/empty"],
@@ -18,6 +21,7 @@ run_go_tests() {
         ["storage", "TestPostgresResourceConsolidation/from-25"],
         ["storage", "TestPostgresUserPushRegistrationInvalidationWaitsForOwnership"],
         ["storage", "TestPostgresTenantTopicPublishMigration"],
+        ["storage", "TestPostgresTopicSubscriberCountMigration"],
         ["storage", "TestPostgresTenantLiveActivityRegistrationMigration"],
         ["storage", "TestPostgresPrivateLAMigrationPreservesLegacyAssociation"],
         ["storage", "TestPostgresPrivateLAOwnershipAndLateOutcomes"],
@@ -29,14 +33,37 @@ run_go_tests() {
         ["server", "TestTenantServerKeyManagement"],
         ["server", "TestOperatorAdminHTTP"],
         ["server", "TestTenantLiveActivityChannelHTTP"],
-        ["server", "TestTenantLiveActivityRegistrationHTTP"]
-      ][]; . as [$package, $test] |
-        any($events[]; .Action == "pass" and
-          .Package == ("github.com/mithileshchellappan/pushboy/internal/" + $package) and
-          .Test == $test))' "$results" > /dev/null; then
-    echo "::error::Required PostgreSQL integration test did not pass"
-    return 1
-  fi
+        ["server", "TestTenantLiveActivityRegistrationHTTP"],
+        ["server", "TestPushProcessCrashRecovery"],
+        ["apns", "TestAPNsLostReplyOrDialRefusalPreserveDefinitiveOutcome/lost_reply"],
+        ["fcm", "TestFCMLostReplyDoesNotRetryOrLoseUncertainty"],
+        ["workers", "TestPlanTenantPushPublicationFailuresStayRecoverable"],
+        ["workers", "TestBatchRenewsWhileBackpressuredAndStopsOnLeaseLoss"],
+        ["workers", "TestFanoutReplaysPendingReceiptsAfterLostCommitReply"],
+        ["workers", "TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite/driver_disconnect"],
+        ["workers", "TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite/temporary_DNS_and_aborted_connection"],
+        ["workers", "TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite/temporary_loss_of_hostname"],
+        ["workers", "TestDispatchTenantPushRecoversAmbiguousClaimAndOutcomeWrite/unclassified_errors"],
+        ["workers", "TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown/provider_outcome_unknown"],
+        ["scheduler", "TestScheduledPushChecksNextDeadlineAfterPublicationFailure"],
+        ["scheduler", "TestHandoffRelayRecordsFailureWhenPublishFails"],
+        ["scheduler", "TestSchedulerRecoversExpiredBatchAlongsideActiveTasks"],
+        ["storage", "TestPostgresPushRangeRecovery"],
+        ["storage", "TestPostgresPushRangeExpiryDuringUserDeletion"],
+        ["storage", "TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims"],
+        ["storage", "TestPostgresInstallationOwnershipSwitchReplayAndLogout"],
+        ["storage", "TestPostgresTenantProviderEncryptionAndRotation"],
+        ["storage", "TestPostgresTenantPushCrashRecoveryAndClaimExpiration"],
+        ["storage", "TestPostgresPushExpiresAcrossRecovery"],
+        ["storage", "TestPostgresPushAdmissionExpiresWaitingForDevice"],
+        ["storage", "TestPostgresTenantPushAdmissionWaitsForConcurrentChanges/ownership_changed"],
+        ["storage", "TestPostgresTenantPushAdmissionWaitsForConcurrentChanges/credential_rotated"],
+        ["storage", "TestPostgresTenantPushAdmissionWaitsForConcurrentChanges/registration_invalidated"]
+      ] | map(join("/") as $name |
+        ($results["github.com/mithileshchellappan/pushboy/internal/" + $name] // "missing") as $status |
+        if $status == "pass" then empty else "::error::Required test \($name): \($status)" end) |
+      if length > 0 then .[], false else true end' "$results" || failed=1
+  return "$failed"
 }
 
 run_go_tests

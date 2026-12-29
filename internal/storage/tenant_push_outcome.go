@@ -15,6 +15,27 @@ import (
 
 const tenantPushSuccessBatchLimit = 1000
 
+func (s *PostgresStore) ApplyPushOutcomeBatch(ctx context.Context, receipts []model.DeliveryReceipt) error {
+	for len(receipts) > 0 {
+		if receipts[0].Status != model.DeliveryStatusSuccess {
+			if err := s.applyTenantPushOutcome(ctx, receipts[0]); err != nil {
+				return err
+			}
+			receipts = receipts[1:]
+			continue
+		}
+		n := 1
+		for n < min(len(receipts), tenantPushSuccessBatchLimit) && receipts[n].Status == model.DeliveryStatusSuccess {
+			n++
+		}
+		if err := s.applyTenantPushSuccesses(ctx, receipts[:n]); err != nil {
+			return err
+		}
+		receipts = receipts[n:]
+	}
+	return nil
+}
+
 func (s *PostgresStore) applyTenantPushSuccesses(ctx context.Context, receipts []model.DeliveryReceipt) error {
 	type jobKey struct {
 		tenantID uuid.UUID
@@ -23,7 +44,7 @@ func (s *PostgresStore) applyTenantPushSuccesses(ctx context.Context, receipts [
 	var jobs []jobKey
 	byJob := make(map[jobKey][]model.DeliveryReceipt)
 	for _, receipt := range receipts {
-		if receipt.ClaimID == uuid.Nil {
+		if receipt.TenantID == uuid.Nil || receipt.ClaimID == uuid.Nil {
 			continue
 		}
 		key := jobKey{receipt.TenantID, receipt.JobID}
@@ -76,7 +97,7 @@ func (s *PostgresStore) applyTenantPushJobSuccesses(ctx context.Context, tenantI
 		), counts AS (
 			SELECT count(*) AS added FROM succeeded
 		), settlement AS (
-			SELECT c.added, j.completed_at IS NULL AND j.status IN ('QUEUED', 'IN_PROGRESS', 'DISPATCHED', 'FAILED')
+			SELECT c.added, j.completed_at IS NULL AND j.status IN ('IN_PROGRESS', 'DISPATCHED', 'FAILED') AND (j.scan_complete OR j.status = 'FAILED')
 				AND j.total_count - (j.success_count::bigint + j.failure_count + j.skipped_count + j.unknown_count)
 					BETWEEN 1 AND c.added AS complete
 			FROM publish_jobs j CROSS JOIN counts c
@@ -95,7 +116,7 @@ func (s *PostgresStore) applyTenantPushJobSuccesses(ctx context.Context, tenantI
 
 func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt model.DeliveryReceipt) error {
 	status, reason := tenantPushReceiptResult(receipt)
-	if status == "" || receipt.ClaimID == uuid.Nil {
+	if status == "" || receipt.TenantID == uuid.Nil || receipt.ClaimID == uuid.Nil {
 		return nil
 	}
 
@@ -122,7 +143,7 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 	}
 
 	if receipt.InvalidateRegistration && reason == model.TenantPushReasonInvalidRegistration && receipt.AdmittedRegistrationVersion > 0 {
-		current, err := readTenantPushRecipient(ctx, tx, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID, true)
+		current, err := scanTenantPushAttempt(tx.QueryRowContext(ctx, tenantPushInvalidationSelect, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID), receipt.TenantID)
 		if err != nil && !errors.Is(err, ErrTenantPushRecipientStale) {
 			return err
 		}
@@ -175,6 +196,9 @@ func lockTenantPushOutcomeJob(ctx context.Context, tx *sql.Tx, tenantID uuid.UUI
 func tenantPushReceiptResult(receipt model.DeliveryReceipt) (model.DeliveryStatus, string) {
 	switch receipt.Status {
 	case model.DeliveryStatusSkipped:
+		if receipt.StatusReason == model.TenantPushReasonExpired {
+			return receipt.Status, receipt.StatusReason
+		}
 		return receipt.Status, model.TenantPushReasonRecipientStale
 	case model.DeliveryStatusUnknown:
 		return receipt.Status, model.TenantPushReasonDeliveryUnknown

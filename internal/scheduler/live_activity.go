@@ -24,7 +24,6 @@ type PrivateLiveActivityScheduler struct {
 	submitted map[string]*privateLADispatchProgress
 }
 
-// WrapJobPipeline reserves each dispatch so the relay and poller cannot enqueue it twice.
 func (s *PrivateLiveActivityScheduler) WrapJobPipeline(next pipeline.Pipeline[model.LAJobItem]) pipeline.Pipeline[model.LAJobItem] {
 	return &trackedLAJobPipeline{scheduler: s, next: next}
 }

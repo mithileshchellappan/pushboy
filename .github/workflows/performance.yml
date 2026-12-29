@@ -1,0 +1,93 @@
+name: Push delivery performance
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base revision (used on both sides for calibration)
+        required: true
+        default: origin/main
+      scenario:
+        description: Workload
+        type: choice
+        options: [mixed, fixed, solo, full, calibration]
+        default: mixed
+      cpuset:
+        description: Optional logical CPU for the app and PostgreSQL, such as 0
+        required: false
+      rounds:
+        description: Paired rounds (default 3, calibration requires an even count of at least 4)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: ${{ github.event_name == 'pull_request' && 'Push delivery latency' || inputs.scenario == 'calibration' && 'PR-scale calibration' || 'Manual delivery comparison' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 350 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compare both revisions on the same runner
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
+          CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+          CPUSET: ${{ github.event_name == 'pull_request' && '0' || inputs.cpuset }}
+          SCENARIO: ${{ github.event_name == 'pull_request' && 'pr' || inputs.scenario }}
+          ROUNDS: ${{ inputs.rounds || (github.event_name == 'workflow_dispatch' && inputs.scenario != 'calibration' && '3') || '4' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$SCENARIO" == calibration ]]; then
+            CANDIDATE=$BASE
+            export CPUSET=${CPUSET:-0}
+          fi
+          bash scripts/perf/run.sh "$BASE" "$CANDIDATE" | tee "$RUNNER_TEMP/perf.log"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$(tail -n 1 "$RUNNER_TEMP/perf.log")" == true ]]
+          fi
+      - name: Summarize paired results
+        if: always()
+        run: |
+          {
+            echo '### Push delivery latency (ms)'
+            echo '| Arrival | Metric | Base | Candidate | Paired changes | Median change | Result |'
+            echo '| --- | --- | ---: | ---: | ---: | ---: | --- |'
+            jq -Rr 'fromjson? | objects | select(.metric) |
+              "| \(.arrival) | \(.metric) | \(.base_ms) | \(.candidate_ms) | \(.paired_ms | join(", ")) | \(.median_change_ms) | \(.result) |"' "$RUNNER_TEMP/perf.log"
+            echo
+            echo '### Timed trials'
+            echo 'Diagnostics are off on both builds. Offset is the actual late submission relative to wave due time. Throughput counts wave acceptances from due time through last acceptance.'
+            echo '| Arrival | Pair | Build | Offset ms | Late ack ms | Accepted/s | Peak RSS KiB |'
+            echo '| --- | ---: | --- | ---: | ---: | ---: | ---: |'
+            jq -Rr 'fromjson? | objects | select(.round > 0) |
+              [.arrival,.round,.side,.offset_ms,.late_ack_ms,((.accepted_per_second * 1000 | round) / 1000),.peak_rss_kib] |
+              "| " + join(" | ") + " |"' "$RUNNER_TEMP/perf.log"
+            echo
+            echo '### Separate instrumented trials'
+            echo 'These trials use new database clones and do not enter the paired medians. Queue and HTTP times are means. Pool wait is cumulative.'
+            echo '| Arrival | Build | Offset ms | Late ack ms | Accepted/s | Planner ms | Scanner ms | Sender ms | HTTP ms | Pool ms | Peak RSS KiB | Allocations | Allocated bytes |'
+            echo '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+            jq -Rnr '[inputs | fromjson? | objects | select(.round == 0)] as $trials |
+              ("base","head") as $side |
+              ([$trials[] | select(.side == $side)] | if length == 0 then [{side:$side}] else . end)[] |
+              [.arrival,.side,.offset_ms,.late_ack_ms,.accepted_per_second,.diagnostics.planner_wait_ms,
+               .diagnostics.scanner_wait_ms,.diagnostics.sender_wait_ms,.diagnostics.provider_http_ms,
+               .diagnostics.pool_wait_ms,.peak_rss_kib,.diagnostics.allocations,.diagnostics.allocated_bytes] |
+              map(if . == null then "unavailable" elif type == "number" then (. * 1000 | round) / 1000 else . end) |
+              "| " + join(" | ") + " |"' "$RUNNER_TEMP/perf.log"
+          } >> "$GITHUB_STEP_SUMMARY"

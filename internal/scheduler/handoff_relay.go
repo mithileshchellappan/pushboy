@@ -27,37 +27,9 @@ const (
 	handoffUpdateTimeout        = 5 * time.Second
 )
 
-// PushJobHandoffStore coordinates fast-path publication with the relay.
-type PushJobHandoffStore interface {
-	ClaimPushJobHandoff(ctx context.Context, tenantID uuid.UUID, jobID, leaseOwner string, leaseTTL time.Duration) (uuid.UUID, error)
-	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
-	RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error)
-}
-
-// PublishPushJob attempts to publish a durably accepted job ahead of the relay.
-func PublishPushJob(ctx context.Context, store PushJobHandoffStore, queue pipeline.Pipeline[model.JobItem], job model.JobItem, timeout time.Duration) error {
-	submitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	owner := "fast-" + uuid.NewString()
-	id, err := store.ClaimPushJobHandoff(submitCtx, job.TenantID, job.ID, owner, defaultHandoffLeaseTTL)
-	if err != nil || id == uuid.Nil {
-		return err
-	}
-	err = queue.SubmitWithID(submitCtx, job.ID, job)
-	updateCtx, cancelUpdate := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancelUpdate()
-	if err == nil {
-		return store.MarkQueueHandoffPublished(updateCtx, id, owner)
-	}
-	if !errors.Is(err, pipeline.ErrClosed) && ctx.Err() == nil {
-		_, recordErr := store.RecordQueueHandoffFailure(updateCtx, id, owner, handoffRetryBackoff(0), err.Error())
-		return errors.Join(err, recordErr)
-	}
-	return err
-}
-
 type handoffRelayStore interface {
 	ClaimPendingQueueHandoffs(ctx context.Context, lane, stage, leaseOwner string, leaseTTL time.Duration, limit int) ([]storage.QueueHandoff, error)
+	ReleasePushJobHandoffs(ctx context.Context, leaseOwner string, handoffs []storage.QueueHandoff) error
 	MarkQueueHandoffPublished(ctx context.Context, id uuid.UUID, leaseOwner string) error
 	RecordQueueHandoffFailure(ctx context.Context, id uuid.UUID, leaseOwner string, retryDelay time.Duration, errMsg string) (string, error)
 	PrunePublishedQueueHandoffs(ctx context.Context, olderThan time.Duration, limit int) (int64, error)
@@ -67,7 +39,7 @@ type handoffRelayStore interface {
 
 type HandoffRelay struct {
 	store         handoffRelayStore
-	jobPipeline   pipeline.Pipeline[model.JobItem]
+	jobPipeline   PushJobPipeline
 	laJobPipeline pipeline.Pipeline[model.LAJobItem]
 	leaseOwner    string
 	pollInterval  time.Duration
@@ -81,7 +53,7 @@ type HandoffRelay struct {
 	wg       sync.WaitGroup
 }
 
-func NewHandoffRelay(store handoffRelayStore, jobPipeline pipeline.Pipeline[model.JobItem], laJobPipeline pipeline.Pipeline[model.LAJobItem]) *HandoffRelay {
+func NewHandoffRelay(store handoffRelayStore, jobPipeline PushJobPipeline, laJobPipeline pipeline.Pipeline[model.LAJobItem]) *HandoffRelay {
 	return &HandoffRelay{
 		store:         store,
 		jobPipeline:   jobPipeline,
@@ -165,11 +137,33 @@ func (r *HandoffRelay) relayPushOnce(ctx context.Context) {
 		return
 	}
 
-	for _, handoff := range handoffs {
+	blocked := make(map[uuid.UUID]bool)
+	release := handoffs[:0]
+	for i, handoff := range handoffs {
 		if ctx.Err() != nil || time.Until(leaseDeadline) < handoffAttemptTimeout+handoffUpdateTimeout {
-			return
+			release = append(release, handoffs[i:]...)
+			break
 		}
-		r.relayPushJob(ctx, handoff, owner)
+		if !blocked[handoff.TenantID] {
+			err := r.relayPushJob(ctx, handoff, owner)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, pipeline.ErrFull) {
+				release = append(release, handoffs[i:]...)
+				break
+			}
+			blocked[handoff.TenantID] = true
+		}
+		release = append(release, handoff)
+	}
+	if len(release) == 0 {
+		return
+	}
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handoffUpdateTimeout)
+	defer cancel()
+	if err := r.store.ReleasePushJobHandoffs(releaseCtx, owner, release); err != nil {
+		log.Printf("Handoff relay release error: %v", err)
 	}
 }
 
@@ -225,51 +219,46 @@ func (r *HandoffRelay) relayLiveActivityOnce(ctx context.Context) {
 	}
 }
 
-func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHandoff, owner string) {
+func (r *HandoffRelay) relayPushJob(ctx context.Context, handoff storage.QueueHandoff, owner string) error {
 	workCtx, cancel := context.WithTimeout(ctx, handoffAttemptTimeout)
 	defer cancel()
 	job, err := r.store.GetTenantPublishJobByID(workCtx, handoff.TenantID, handoff.DedupeKey)
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	if errors.Is(err, storage.Errors.NotFound) {
 		r.markPublished(ctx, handoff.ID, owner)
-		return
+		return nil
 	}
 	if err != nil {
 		r.recordFailure(ctx, handoff, owner, err)
-		return
+		return nil
 	}
 
 	switch job.Status {
 	case model.NotificationJobStatusQueued, model.NotificationJobStatusInProgress, model.NotificationJobStatusDispatched:
 	default:
 		r.markPublished(ctx, handoff.ID, owner)
-		return
-	}
-
-	jobItem := model.JobItem{
-		ID:       job.ID,
-		TenantID: job.TenantID,
-		TopicID:  job.TopicID,
-		UserID:   job.UserID,
-		Payload:  job.Payload,
-		JobType:  model.JobTypePush,
+		return nil
 	}
 
 	if err := workCtx.Err(); err != nil {
 		r.recordFailure(ctx, handoff, owner, err)
-		return
+		return nil
 	}
-	err = r.jobPipeline.SubmitWithID(workCtx, job.ID, jobItem)
+	err = r.jobPipeline.TrySubmitWithID(workCtx, job.ID, pushJobItem(*job))
 	if err != nil {
-		if errors.Is(err, pipeline.ErrClosed) || ctx.Err() != nil {
-			return
+		if workCtx.Err() != nil {
+			return workCtx.Err()
+		}
+		if errors.Is(err, pipeline.ErrClosed) || errors.Is(err, pipeline.ErrFull) {
+			return err
 		}
 		r.recordFailure(ctx, handoff, owner, err)
-		return
+		return nil
 	}
 	r.markPublished(ctx, handoff.ID, owner)
+	return nil
 }
 
 func (r *HandoffRelay) markPublished(ctx context.Context, id uuid.UUID, owner string) {

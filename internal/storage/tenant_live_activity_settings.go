@@ -31,7 +31,7 @@ func (s *PostgresStore) GetLiveActivitySetting(ctx context.Context, tenantID, de
 	err := s.db.QueryRowContext(ctx, `
 		SELECT d.origin, d.retired_at IS NOT NULL, COALESCE(s.auto_start_enabled, false),
 		       COALESCE(s.binding_version, 0), s.selected_start_registration_id
-		FROM tenant_devices d
+		FROM devices d
 		LEFT JOIN device_live_activity_settings s
 		  ON s.tenant_id = d.tenant_id AND s.device_id = d.id AND s.activity_type = $3 AND d.origin = 'registered'
 		WHERE d.tenant_id = $1 AND d.id = $2

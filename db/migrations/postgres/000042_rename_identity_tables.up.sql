@@ -1,0 +1,20 @@
+BEGIN;
+
+ALTER TABLE tenant_user_identities RENAME TO user_identities;
+ALTER TABLE user_identities
+    RENAME CONSTRAINT tenant_user_identities_pkey TO user_identities_pkey;
+ALTER TABLE user_identities
+    RENAME CONSTRAINT tenant_user_identities_tenant_id_user_uid_fkey TO user_identities_tenant_id_user_uid_fkey;
+ALTER INDEX tenant_user_identities_user_idx RENAME TO user_identities_user_idx;
+
+ALTER TABLE tenant_device_ownership_operations RENAME TO device_ownership_operations;
+ALTER TABLE device_ownership_operations
+    RENAME CONSTRAINT tenant_device_ownership_operations_pkey TO device_ownership_operations_pkey;
+ALTER TABLE device_ownership_operations
+    RENAME CONSTRAINT tenant_device_ownership_operations_tenant_id_device_id_fkey TO device_ownership_operations_tenant_id_device_id_fkey;
+ALTER TABLE device_ownership_operations
+    RENAME CONSTRAINT tenant_device_ownership_operations_request_digest_check TO device_ownership_operations_request_digest_check;
+ALTER TABLE device_ownership_operations
+    RENAME CONSTRAINT tenant_device_ownership_operations_ownership_version_check TO device_ownership_operations_ownership_version_check;
+
+COMMIT;

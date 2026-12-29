@@ -27,6 +27,7 @@ const (
 	TenantPushReasonInvalidRegistration = "invalid_registration"
 	TenantPushReasonDeliveryUnknown     = "delivery_unknown"
 	TenantPushReasonEnqueueFailed       = "enqueue_failed"
+	TenantPushReasonExpired             = "expired"
 
 	TenantPushReasonProviderDisabled            = "provider_disabled"
 	TenantPushReasonProviderAuthorizationFailed = "provider_authorization_failed"
@@ -37,9 +38,25 @@ type SendTarget struct {
 	Token     string
 }
 
+const PushBatchReplay = -1
+
+type PushPlan struct {
+	EstimatedMembers int64
+	Ordinals         []int
+	RouteVersions    map[uuid.UUID]int64
+}
+
+type PushBatch struct {
+	EstimatedMembers int64
+	RouteVersions    map[uuid.UUID]int64
+	Job              JobItem
+	Ordinal          int
+}
+
 type SendTask struct {
-	Target SendTarget
-	Job    *JobItem
+	RouteVersions map[uuid.UUID]int64
+	Target        SendTarget
+	Job           *JobItem
 }
 
 type JobItem struct {
@@ -60,7 +77,6 @@ type SendOutcome struct {
 type DeliveryReceipt struct {
 	ID                          string
 	JobID                       string
-	TokenID                     string
 	Status                      DeliveryStatus
 	StatusReason                string
 	DispatchedAt                time.Time

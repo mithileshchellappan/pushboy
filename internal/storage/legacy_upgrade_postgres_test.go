@@ -145,5 +145,17 @@ func TestPostgresLegacyUpgradeToLatest(t *testing.T) {
 		if version < consolidationVersion {
 			t.Fatalf("upgrade stopped at version %d before consolidation at %d", version, consolidationVersion)
 		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM users WHERE id = 'old:user'`); err != nil {
+			t.Fatal(err)
+		}
+		var removed bool
+		if err := db.QueryRowContext(ctx, `SELECT
+			NOT EXISTS (SELECT 1 FROM tokens WHERE user_id = 'old:user')
+			AND NOT EXISTS (SELECT 1 FROM live_activity_tokens WHERE user_id = 'old:user')
+			AND NOT EXISTS (SELECT 1 FROM user_topic_subscriptions WHERE user_id = 'old:user')
+			AND NOT EXISTS (SELECT 1 FROM publish_jobs WHERE id = 'scheduled-push')
+			AND EXISTS (SELECT 1 FROM publish_jobs WHERE id = 'sent-push')`).Scan(&removed); err != nil || !removed {
+			t.Fatalf("legacy user cascade = %t, %v", removed, err)
+		}
 	})
 }

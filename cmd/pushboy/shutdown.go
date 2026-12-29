@@ -63,7 +63,6 @@ func shutdownWorkers(
 	}
 }
 
-// Drain upstream workers before closing the next pipeline.
 func drainChain(ctx context.Context, stages []drainStage) {
 	for _, stage := range stages {
 		if err := stage.pipe.Close(ctx); err != nil {

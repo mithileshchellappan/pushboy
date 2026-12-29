@@ -79,14 +79,14 @@ func TestTenantUserDeletion(t *testing.T) {
 
 	for _, query := range []string{
 		`INSERT INTO users (tenant_id, uid, kind) VALUES ($1, $2, 'identified')`,
-		`INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id) VALUES ($1, $2, 'account', '123')`,
+		`INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id) VALUES ($1, $2, 'account', '123')`,
 	} {
 		if _, err := store.db.ExecContext(ctx, query, foreign, user.UID); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := store.db.ExecContext(ctx, `
-		INSERT INTO tenant_devices (tenant_id, id, user_uid, origin, os)
+		INSERT INTO devices (tenant_id, id, user_uid, origin, os)
 		VALUES ($1, $2, $3, 'registered', 'foreign-os')
 	`, foreign, device.ID, user.UID); err != nil {
 		t.Fatal(err)
@@ -115,14 +115,14 @@ func TestTenantUserDeletion(t *testing.T) {
 		SELECT retired_at IS NOT NULL AND num_nonnulls(os, os_version, app_version, locale, timezone,
 			notification_permission, installation_created_at, last_seen_at, location_latitude, location_longitude,
 			location_source, location_observed_at, last_ownership_operation_id) = 0
-		FROM tenant_devices WHERE tenant_id = $1 AND id = $2 AND user_uid = $3
+		FROM devices WHERE tenant_id = $1 AND id = $2 AND user_uid = $3
 	`, tenant, device.ID, user.UID).Scan(&scrubbed)
 	if err != nil || !scrubbed {
 		t.Fatalf("retired installation metadata scrubbed = %t, %v", scrubbed, err)
 	}
 	for table, filter := range map[string]string{
-		"tokens": "device_id", "tenant_push_registration_operations": "device_id",
-		"tenant_device_ownership_operations": "device_id", "tenant_user_identities": "user_uid",
+		"tokens": "device_id", "push_registration_operations": "device_id",
+		"device_ownership_operations": "device_id", "user_identities": "user_uid",
 	} {
 		id := device.ID
 		if filter == "user_uid" {
@@ -212,7 +212,7 @@ func TestTenantUserDeletionSerializesWithIdentification(t *testing.T) {
 	defer func() { _ = block.Rollback() }()
 	var blocker int
 	if err := block.QueryRowContext(ctx, `
-		SELECT pg_backend_pid() FROM tenant_devices WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE
+		SELECT pg_backend_pid() FROM devices WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE
 	`, tenant, ownerDevice.ID).Scan(&blocker); err != nil {
 		t.Fatal(err)
 	}
@@ -351,6 +351,20 @@ func TestTenantUserDeletionMigration(t *testing.T) {
 	}
 	if err := m.Force(28); err != nil {
 		t.Fatal(err)
+	}
+	if err := m.Migrate(42); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	checkDigests()
+	var owner uuid.UUID
+	if err := db.QueryRowContext(ctx, `
+		SELECT user_uid FROM tenant_user_identities
+		WHERE tenant_id = $1 AND namespace = 'account' AND external_id = 'current'
+	`, tenantID).Scan(&owner); err != nil || owner != uid {
+		t.Fatalf("identity after rollback = %v, %v", owner, err)
 	}
 	if err := m.Up(); err != nil {
 		t.Fatal(err)

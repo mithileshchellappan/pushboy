@@ -69,7 +69,7 @@ func TestTenantResourceIsolationAndLegacyCoexistence(t *testing.T) {
 
 	var gotIdentity TenantUserIdentity
 	err = store.db.QueryRow(`
-		SELECT namespace, external_id FROM tenant_user_identities
+		SELECT namespace, external_id FROM user_identities
 		WHERE tenant_id = $1 AND user_uid = $2`, first, firstUser.UID,
 	).Scan(&gotIdentity.Namespace, &gotIdentity.ExternalID)
 	if err != nil || gotIdentity != identity {
@@ -92,7 +92,7 @@ func TestTenantResourceIsolationAndLegacyCoexistence(t *testing.T) {
 		t.Fatalf("create a maximum-length identity: %v", err)
 	}
 	_, err = store.db.Exec(`
-		INSERT INTO tenant_user_identities (tenant_id, user_uid, namespace, external_id)
+		INSERT INTO user_identities (tenant_id, user_uid, namespace, external_id)
 		VALUES ($1, $2, 'other', 'other')`, second, firstUser.UID)
 	var pqErr *pq.Error
 	if !errors.As(err, &pqErr) || pqErr.Code != "23503" {
@@ -145,7 +145,7 @@ func TestConcurrentTenantUserCreationRollsBackDuplicateIdentities(t *testing.T) 
 	var users, identities int
 	err := store.db.QueryRow(`
 		SELECT (SELECT count(*) FROM users WHERE tenant_id = $1),
-		       (SELECT count(*) FROM tenant_user_identities WHERE tenant_id = $1)`, tenantID,
+		       (SELECT count(*) FROM user_identities WHERE tenant_id = $1)`, tenantID,
 	).Scan(&users, &identities)
 	if err != nil || users != 1 || identities != 1 {
 		t.Fatalf("stored users = %d, identities = %d, err = %v, want 1 of each", users, identities, err)
@@ -173,7 +173,7 @@ func TestConcurrentTenantUserIdentityLinks(t *testing.T) {
 	})
 	var owner uuid.UUID
 	err := store.db.QueryRowContext(ctx, `
-		SELECT user_uid FROM tenant_user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3
+		SELECT user_uid FROM user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3
 	`, tenant, alias.Namespace, alias.ExternalID).Scan(&owner)
 	if err != nil || (owner != users[0].UID && owner != users[1].UID) {
 		t.Fatalf("stored identity owner = %s, %v", owner, err)
@@ -273,7 +273,7 @@ func TestTenantUserCreationReplay(t *testing.T) {
 		t.Fatalf("replay anonymous request with an identity = %v, want AlreadyExists", err)
 	}
 	for _, query := range []string{
-		`UPDATE tenant_user_identities SET external_id = 'new external ID' WHERE tenant_id = $1 AND user_uid = $2`,
+		`UPDATE user_identities SET external_id = 'new external ID' WHERE tenant_id = $1 AND user_uid = $2`,
 		`UPDATE users SET kind = 'anonymous' WHERE tenant_id = $1 AND uid = $2`,
 	} {
 		if _, err := store.db.ExecContext(ctx, query, first, user.UID); err != nil {
@@ -323,7 +323,7 @@ func TestTenantUserCreationReplayWhenConflictingRowDisappears(t *testing.T) {
 	}
 	var identityUID uuid.UUID
 	err = store.db.QueryRowContext(ctx, `
-		SELECT user_uid FROM tenant_user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3`,
+		SELECT user_uid FROM user_identities WHERE tenant_id = $1 AND namespace = $2 AND external_id = $3`,
 		tenant, identity.Namespace, identity.ExternalID).Scan(&identityUID)
 	if err != nil || identityUID != replacement.UID {
 		t.Fatalf("identity after replay = %s, %v, want %s", identityUID, err, replacement.UID)
@@ -350,7 +350,7 @@ func TestConcurrentTenantUserCreationReplaysSameRequest(t *testing.T) {
 	var userCount, identityCount int
 	err := store.db.QueryRowContext(ctx, `
 		SELECT (SELECT count(*) FROM users WHERE tenant_id = $1),
-		       (SELECT count(*) FROM tenant_user_identities WHERE tenant_id = $1)`, tenantID,
+		       (SELECT count(*) FROM user_identities WHERE tenant_id = $1)`, tenantID,
 	).Scan(&userCount, &identityCount)
 	if err != nil || userCount != 1 || identityCount != 1 {
 		t.Fatalf("stored users = %d, identities = %d, err = %v, want 1 of each", userCount, identityCount, err)
