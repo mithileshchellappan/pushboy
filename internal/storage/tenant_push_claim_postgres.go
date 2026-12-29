@@ -70,8 +70,9 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 		SELECT d.user_uid, source.id, source.user_uid
 		FROM devices d
 		LEFT JOIN tokens t ON t.tenant_id = d.tenant_id AND t.registration_id = $3
-		  AND t.provider_config_id = $4 AND t.registration_version = $5 AND t.superseded_at IS NULL AND NOT t.is_deleted
+		  AND t.provider_config_id = $4 AND t.registration_version = $5
 		LEFT JOIN devices source ON source.tenant_id = t.tenant_id AND source.id = t.device_id
+		  AND t.superseded_at IS NULL AND NOT t.is_deleted
 		WHERE d.tenant_id = $1 AND d.id = $2
 	`, tenantID, targetID, claim.Source.RegistrationID, providerConfigID, claim.Source.RegistrationVersion).Scan(&targetOwner, &sourceID, &sourceOwner)
 	if errors.Is(err, sql.ErrNoRows) {
