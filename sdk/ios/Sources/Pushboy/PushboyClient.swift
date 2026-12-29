@@ -50,7 +50,7 @@ public final class PushboyClient: Sendable {
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
         claim = try FileClaim(file)
         store = try InstallationStore(file)
-        try store.update { $0.pending.removeAll { !supports($0.operation) } }
+        try store.update { $0.dropChanges(unless: supports) }
         self.providerConfigId = providerConfigId
         self.supports = supports
         hasProof = proof != nil

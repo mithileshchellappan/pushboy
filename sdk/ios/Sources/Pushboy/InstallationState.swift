@@ -57,6 +57,12 @@ struct InstallationState: Codable, Equatable {
         pending.last { $0.operation.changesRegistration }?.operation
     }
 
+    mutating func dropChanges(unless isSupported: (InstallationOperation) -> Bool) {
+        let dropsLogout = pending.contains { $0.operation == .logout } && !isSupported(.logout)
+        pending.removeAll { !isSupported($0.operation) }
+        if dropsLogout, owner != nil { refreshOwner() }
+    }
+
     mutating func changeOwner(_ operation: InstallationOperation) {
         guard requestedOwner != operation else { return }
         let isLoginSent = pending.contains { $0.id == sentLogin }

@@ -17,14 +17,11 @@ struct Keychain: CredentialStore {
     let service: String
 
     func read() throws -> [Credential] {
-        var found: CFTypeRef?
-        let query = [kSecMatchLimit: kSecMatchLimitAll, kSecReturnAttributes: true, kSecReturnData: true] as [CFString: Any]
-        let status = SecItemCopyMatching(item(query), &found)
-        if status == errSecItemNotFound { return [] }
-        try check(status)
-        return (found as? [[CFString: Any]] ?? []).compactMap {
-            guard let id = ($0[kSecAttrAccount] as? String).flatMap(UUID.init), let secret = $0[kSecValueData] as? Data,
-                  let created = $0[kSecAttrCreationDate] as? Date else { return nil }
+        let items = try find([kSecMatchLimit: kSecMatchLimitAll, kSecReturnAttributes: true]) as? [[CFString: Any]] ?? []
+        return try items.compactMap {
+            guard let account = $0[kSecAttrAccount] as? String, let id = UUID(uuidString: account),
+                  let created = $0[kSecAttrCreationDate] as? Date,
+                  let secret = try find([kSecAttrAccount: account, kSecReturnData: true]) as? Data else { return nil }
             return Credential(installationId: id, secret: String(decoding: secret, as: UTF8.self), created: created)
         }
     }
@@ -34,6 +31,13 @@ struct Keychain: CredentialStore {
             kSecAttrAccount: installationId.uuidString, kSecValueData: Data(secret.utf8),
             kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]), nil))
+    }
+
+    private func find(_ query: [CFString: Any]) throws -> CFTypeRef? {
+        var found: CFTypeRef?
+        let status = SecItemCopyMatching(item(query), &found)
+        if status != errSecItemNotFound { try check(status) }
+        return found
     }
 
     private func item(_ attributes: [CFString: Any]) -> CFDictionary {

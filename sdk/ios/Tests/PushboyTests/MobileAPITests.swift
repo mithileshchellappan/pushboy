@@ -179,21 +179,39 @@ func answerToTheQuestionAfterAConflictCanBeARefusal(code: String, error: Pushboy
     #expect(client.pendingCount == 1)
 }
 
-@Test func changeWithoutAPhoneRouteThatWasSavedForAMockDoesNotHoldUpTheToken() async throws {
+@Test func changesSavedForAMockAreDroppedUnlessAPhoneCanSendThem() async throws {
     let app = Sandbox()
     do {
         let client = try app.client { _, _ in throw Failure.offline }
         try client.updateNotificationPermission(.authorized)
-        await #expect(throws: Failure.offline) { try await client.sync() }
+        try client.didRegisterForRemoteNotifications(deviceToken: token)
+        try client.setSubscription(.publicTopic("news"), subscribed: true)
+        #expect(client.pendingCount == 4)
     }
     let client = try app.phone(of: FakeServer.start { call in
         guard call.url?.lastPathComponent == "push-registration" else { return try (201, call.enrolled()) }
         return (404, Data(#"{"code": "provider_not_found"}"#.utf8))
     })
-    try client.didRegisterForRemoteNotifications(deviceToken: token)
+    #expect(client.pendingCount == 2)
     let register = InstallationOperation.register(APNsEndpoint(providerConfigId: route, token: "00abff"))
     await #expect(throws: PushboyError.rejected(register)) { try await client.sync() }
     #expect(client.pendingCount == 0)
+}
+
+@Test func accountThatWasLoggedOutWithAMockDoesNotReturn() async throws {
+    let app = Sandbox()
+    do {
+        let client = try app.client(proof: { _ in "mock-proof" }) { request, _ in
+            request.operation.isIdentify ? request.installed(account, version: 2) : request.installed()
+        }
+        try client.identify(namespace: "store", externalId: "customer")
+        try await client.sync()
+        #expect(client.isIdentified)
+        try client.logout()
+    }
+    let client = try app.phone(of: FakeServer.start { _ in throw Failure.offline })
+    #expect(!client.isIdentified)
+    #expect(client.owner == nil)
 }
 
 @Test func installationWithoutItsSecretIsReplaced() async throws {
