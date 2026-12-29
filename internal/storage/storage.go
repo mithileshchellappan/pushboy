@@ -19,6 +19,11 @@ type PageQuery struct {
 	Cursor PageCursor
 }
 
+type TopicListQuery struct {
+	Limit   int
+	AfterID *string
+}
+
 type NotificationListQuery struct {
 	Limit  int
 	Cursor PageCursor

@@ -187,22 +187,37 @@ measure() {
   sql -d bench -c "SELECT 'provider_version', coalesce(sum(calls),0) FROM pg_stat_statements
     WHERE query LIKE '%SELECT pc.credential_version%FROM provider_configs%' AND query NOT LIKE '%pg_stat_statements%'"
 }
-for arrival in "${arrivals[@]}"; do
-  for ((round=1; round<=rounds; round++)); do
-    if ((round%2)); then
-      measure "$base" base "$round"
-      measure "$head" head "$round"
-    else
-      measure "$head" head "$round"
-      measure "$base" base "$round"
-    fi
+
+measure_pairs() {
+  local arrival round
+  for arrival in "${arrivals[@]}"; do
+    for ((round=$1; round<=rounds; round++)); do
+      if ((round%2)); then
+        measure "$base" base "$round"
+        measure "$head" head "$round"
+      else
+        measure "$head" head "$round"
+        measure "$base" base "$round"
+      fi
+    done
   done
-done
-status=0
-jq -L scripts/perf -cne --slurpfile base "$private/base-0.jsonl" --slurpfile head "$private/head-0.jsonl" \
-  --arg base_sha "$base" --arg head_sha "$head" --argjson rounds "$rounds" --arg scenario "$scenario" \
-  -f scripts/perf/compare.jq > "$private/comparison" || status=$?
-sed -n '/^{/p' "$private/comparison"
+}
+
+compare_pairs() {
+  status=0
+  jq -L scripts/perf -cne --slurpfile base "$private/base-0.jsonl" --slurpfile head "$private/head-0.jsonl" \
+    --arg base_sha "$base" --arg head_sha "$head" --argjson rounds "$rounds" --arg scenario "$scenario" \
+    -f scripts/perf/compare.jq > "$private/comparison" || status=$?
+  sed -n '/^{/p' "$private/comparison"
+}
+
+measure_pairs 1
+compare_pairs
+if [[ $scenario == pr && $rounds == 4 && $status == 42 ]]; then
+  rounds=8
+  measure_pairs 5
+  compare_pairs
+fi
 for arrival in "${arrivals[@]}"; do
   if [[ $base_profile == true ]]; then measure "$base" base 0; fi
   if [[ $head_profile == true ]]; then measure "$head" head 0; fi
