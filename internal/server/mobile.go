@@ -49,8 +49,12 @@ func (s *Server) mobileRoute(handler func(http.ResponseWriter, *http.Request, st
 		w.Header().Set("Cache-Control", "no-store")
 		app, ok := parseNonzeroUUID(r.Header.Get("X-Pushboy-App-Key"))
 		bearer := strings.Fields(r.Header.Get("Authorization"))
-		if !ok || len(r.Header.Values("X-Pushboy-App-Key")) != 1 || len(r.Header.Values("Authorization")) != 1 ||
-			len(bearer) != 2 || !strings.EqualFold(bearer[0], "Bearer") {
+		if len(r.Header.Values("Authorization")) != 1 || len(bearer) != 2 || !strings.EqualFold(bearer[0], "Bearer") {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			s.respond(w, r, map[string]string{"code": "rejected"}, http.StatusUnauthorized)
+			return
+		}
+		if !ok || len(r.Header.Values("X-Pushboy-App-Key")) != 1 {
 			s.mobileError(w, r, storage.ErrMobileAccess)
 			return
 		}

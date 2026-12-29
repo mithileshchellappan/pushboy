@@ -660,6 +660,7 @@ paths:
         "201": {$ref: "#/components/responses/MobileOwner"}
         "200": {$ref: "#/components/responses/MobileOwner"}
         "400": {$ref: "#/components/responses/MobileError"}
+        "401": {$ref: "#/components/responses/MobileError"}
         "403": {$ref: "#/components/responses/MobileError"}
         "410": {$ref: "#/components/responses/MobileError"}
         "503": {$ref: "#/components/responses/MobileError"}
@@ -670,6 +671,7 @@ paths:
       security: [{MobileApp: [], MobileCredential: []}]
       responses:
         "200": {$ref: "#/components/responses/MobileOwner"}
+        "401": {$ref: "#/components/responses/MobileError"}
         "403": {$ref: "#/components/responses/MobileError"}
         "410": {$ref: "#/components/responses/MobileError"}
         "503": {$ref: "#/components/responses/MobileError"}
@@ -685,6 +687,7 @@ paths:
       security: [{MobileApp: [], MobileCredential: []}]
       responses:
         "200": {$ref: "#/components/responses/InstallationRegistration"}
+        "401": {$ref: "#/components/responses/MobileError"}
         "403": {$ref: "#/components/responses/MobileError"}
         "404": {$ref: "#/components/responses/MobileError"}
         "410": {$ref: "#/components/responses/MobileError"}
@@ -709,6 +712,7 @@ paths:
       responses:
         "200": {$ref: "#/components/responses/InstallationRegistration"}
         "400": {$ref: "#/components/responses/MobileError"}
+        "401": {$ref: "#/components/responses/MobileError"}
         "403": {$ref: "#/components/responses/MobileError"}
         "404": {$ref: "#/components/responses/MobileError"}
         "409": {$ref: "#/components/responses/MobileError"}
@@ -728,7 +732,9 @@ paths:
         destination's current ownership and registration versions. Stale source, ownership
         or registration versions return registration_conflict. Read both destination
         resources before retrying. Without the previous credential the app's trusted
-        backend must verify entitlement and use claimInstallationPush.
+        backend must verify entitlement and use claimInstallationPush. An exact retry
+        of a committed claim can recover the current result after source deletion
+        while the destination ownership and registration remain current.
       security: [{MobileApp: [], MobileCredential: [], SourceCredential: []}]
       requestBody:
         required: true
@@ -744,6 +750,7 @@ paths:
       responses:
         "200": {$ref: "#/components/responses/InstallationRegistration"}
         "400": {$ref: "#/components/responses/MobileError"}
+        "401": {$ref: "#/components/responses/MobileError"}
         "403": {$ref: "#/components/responses/MobileError"}
         "404": {$ref: "#/components/responses/MobileError"}
         "409": {$ref: "#/components/responses/MobileError"}
@@ -2186,7 +2193,7 @@ components:
               kind: {type: string, enum: [anonymous, identified]}
     MobileError:
       description: |
-        rejected (400 or 403) means the input or authorization was refused.
+        rejected (400, 401 or 403) means the input or authorization was refused.
         registration_missing (404 on GET) means an empty slot. provider_not_found
         (404 on write) means the route is unavailable in this app. registration_conflict
         (409) means refresh before making a new change. token_held (409) supplies a
