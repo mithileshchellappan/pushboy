@@ -656,6 +656,9 @@ private struct InvalidReply: Sendable, CustomTestStringConvertible {
         InvalidReply("login that skips a version", logIn) {
             $0.installed($0.operation == .logout ? anonymous : account, version: $0.operation == .logout ? 3 : 5)
         },
+        InvalidReply("repeated login for another account", { try $0.identify(namespace: "shop", externalId: "alice") }) {
+            $0.installed(UUID(), version: 2)
+        },
         InvalidReply("logout that keeps the account", logOut) { $0.installed(account, version: 3) },
         InvalidReply("logout that skips a version", logOut) { $0.installed(version: 4) },
         InvalidReply("token on another route", rotate) { _ in registration(route: UUID()) },
