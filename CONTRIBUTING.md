@@ -45,7 +45,7 @@ When you change the SDK's logic, also run the deeper checks:
 
 The [SDK workflow](.github/workflows/ios-sdk.yml) runs all of them for every pull request that changes the SDK, and the package tests with Swift 6.0 on Linux. Other pull requests run only the last one. The `iOS SDK` check reports the result. When GitHub has no free Mac, it fails and lists the job as `abandoned`. Rerun the failed jobs then.
 
-The SDK tests and `TestIOSInstallationContract` replay the same [recorded exchanges](sdk/ios/Tests/PushboyTests/Fixtures/exchanges) against the SDK and the server router. Update the recording, the mock server and both sides together.
+The SDK tests and `TestIOSInstallationContract` replay the same [recorded exchanges](sdk/ios/Tests/PushboyTests/Fixtures/exchanges) against the SDK and the server router. Update the recording, the mock server and both sides together. The tests cannot reach the real Keychain, because it only works in an app. After a change to `Keychain.swift`, run an app with the SDK on a simulator, delete it and install it again. It should take over its token.
 
 ## API Changes
 

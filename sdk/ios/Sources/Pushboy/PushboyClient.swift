@@ -2,6 +2,7 @@ import Foundation
 
 public final class PushboyClient: Sendable {
     private let providerConfigId: UUID
+    private let supports: @Sendable (InstallationOperation) -> Bool
     private let hasProof: Bool
     private let claim: FileClaim
     private let store: InstallationStore
@@ -35,20 +36,22 @@ public final class PushboyClient: Sendable {
     ) throws {
         try self.init(
             publicAppKey: publicAppKey, providerConfigId: providerConfigId, storageDirectory: storageDirectory,
-            sleep: { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }, wakeUps: { AppWakeUps($0) },
-            proof: proof, transport: transport
+            supports: { _ in true }, proof: proof, transport: transport
         )
     }
 
     init(
         publicAppKey: String, providerConfigId: UUID, storageDirectory: URL?,
-        sleep: @escaping Sleep, wakeUps: @escaping WakeUps, proof: BackendProof?, transport: @escaping Transport
+        sleep: @escaping Sleep = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+        wakeUps: @escaping WakeUps = { AppWakeUps($0) },
+        supports: @escaping @Sendable (InstallationOperation) -> Bool, proof: BackendProof?, transport: @escaping Transport
     ) throws {
         guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120 else { throw PushboyError.invalidInput }
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
         claim = try FileClaim(file)
         store = try InstallationStore(file)
         self.providerConfigId = providerConfigId
+        self.supports = supports
         hasProof = proof != nil
         synchronizer = Synchronizer(
             publicAppKey: publicAppKey, store: store, sleep: sleep, wakeUps: wakeUps, proof: proof, transport: transport
@@ -217,7 +220,10 @@ public final class PushboyClient: Sendable {
     }
 
     private func update(_ body: (inout InstallationState) throws -> Void) throws {
-        try store.update(body)
+        try store.update { state in
+            try body(&state)
+            guard state.pending.allSatisfy({ supports($0.operation) }) else { throw PushboyError.unsupported }
+        }
         Task { [synchronizer] in await synchronizer.sendChanges() }
     }
 }

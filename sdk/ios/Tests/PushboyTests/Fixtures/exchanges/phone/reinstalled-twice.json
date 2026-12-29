@@ -1,0 +1,51 @@
+[
+  {
+    "sender": "backend", "method": "PUT", "path": "/v1/mobile-app",
+    "body": {"enabled": true},
+    "status": 200, "reply": {"publicAppKey": "$app", "enabled": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$first",
+    "body": {"operationId": "$enrollFirst", "os": "ios"},
+    "status": 201, "reply": {"id": "$first", "uid": "$firstGuest", "ownershipVersion": 1, "kind": "anonymous"}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$first/push-registration",
+    "body": {"operationId": "$registerFirst", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$firstRegistration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$second",
+    "body": {"operationId": "$enrollSecond", "os": "ios"},
+    "status": 201, "reply": {"id": "$second", "uid": "$secondGuest", "ownershipVersion": 1, "kind": "anonymous"}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$installation",
+    "body": {"operationId": "$enroll", "os": "ios"},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1, "kind": "anonymous"}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 409, "reply": {"code": "token_held", "source": {"registrationId": "$firstRegistration", "registrationVersion": 1, "ownershipVersion": 1}}
+  },
+  {
+    "method": "POST", "path": "/v1/mobile/devices/$installation/push-registration/claim", "previous": "$second",
+    "body": {"operationId": "$claim", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0, "expectedOwnershipVersion": 1, "source": {"registrationId": "$firstRegistration", "registrationVersion": 1, "ownershipVersion": 1}},
+    "status": 403, "reply": {"code": "rejected"}
+  },
+  {
+    "method": "POST", "path": "/v1/mobile/devices/$installation/push-registration/claim", "previous": "$first",
+    "body": {"operationId": "$claim", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0, "expectedOwnershipVersion": 1, "source": {"registrationId": "$firstRegistration", "registrationVersion": 1, "ownershipVersion": 1}},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}, "lost": true
+  },
+  {
+    "method": "POST", "path": "/v1/mobile/devices/$installation/push-registration/claim", "previous": "$second",
+    "body": {"operationId": "$claim", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0, "expectedOwnershipVersion": 1, "source": {"registrationId": "$firstRegistration", "registrationVersion": 1, "ownershipVersion": 1}},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}
+  },
+  {
+    "sender": "previous", "method": "GET", "path": "/v1/mobile/devices/$first/push-registration",
+    "status": 200, "reply": {"id": "$firstRegistration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 2, "valid": false}
+  }
+]
