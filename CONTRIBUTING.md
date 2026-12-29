@@ -35,6 +35,8 @@ make check-ios
 cd sdk/ios && xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
+The public methods have documentation comments that Xcode shows to app developers. Update them together with the README. `xcodebuild docbuild -scheme Pushboy -destination generic/platform=iOS OTHER_DOCC_FLAGS=--warnings-as-errors` in `sdk/ios` finds wrong names and links.
+
 When you change the SDK's logic, also run the deeper checks:
 
 - `bash scripts/test-ios-mutants.sh` makes about a hundred small changes to a copy of the SDK, such as `==` to `!=` or a removed call, and expects the tests to fail for each one. Add a test for every mutant that survives. It needs `jq` and [Muter 17](https://github.com/muter-mutation-testing/muter/releases/tag/17).
