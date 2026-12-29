@@ -203,7 +203,7 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 	defer tx.Rollback()
 
 	if mobile != nil {
-		if err := lockMobileApp(ctx, tx, tenantID); err != nil {
+		if err := checkMobileApp(ctx, tx, tenantID); err != nil {
 			return TenantPushRegistration{}, err
 		}
 	}

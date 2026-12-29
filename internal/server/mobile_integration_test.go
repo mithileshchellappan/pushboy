@@ -241,6 +241,26 @@ func TestMobileInstallationHTTP(t *testing.T) {
 	}
 
 	check(send(next, "GET", target, ""), 200, &guest)
+	waitBlocked := func(pid, count int, pending <-chan *httptest.ResponseRecorder) int {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			var waiting, first int
+			if err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(min(pid), 0) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&waiting, &first); err != nil {
+				t.Fatal(err)
+			}
+			if waiting == count {
+				return first
+			}
+			select {
+			case early := <-pending:
+				t.Fatalf("request returned %d before the lock was released", early.Code)
+			case <-deadline:
+				t.Fatalf("wanted %d blocked requests, got %d", count, waiting)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 	revokeDuring := func(app string, id uuid.UUID, attempt func() *httptest.ResponseRecorder) *httptest.ResponseRecorder {
 		t.Helper()
 		tx, err := db.BeginTx(ctx, nil)
@@ -255,23 +275,7 @@ func TestMobileInstallationHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 		go func() { results <- attempt() }()
-		deadline := time.After(5 * time.Second)
-		for {
-			var waiting bool
-			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting); err != nil {
-				t.Fatal(err)
-			}
-			if waiting {
-				break
-			}
-			select {
-			case early := <-results:
-				t.Fatalf("write returned %d before revocation committed", early.Code)
-			case <-deadline:
-				t.Fatal("write did not wait for device lock")
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
+		waitBlocked(pid, 1, results)
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
@@ -312,4 +316,71 @@ func TestMobileInstallationHTTP(t *testing.T) {
 	check(send(reinstall, "POST", newPath+suffix+"/claim", freshClaim), 410, "installation_gone")
 	check(send(server, "DELETE", "/v1/users/"+destination.UID.String(), ""), 204, nil)
 	check(send(reinstall, "PUT", newPath, enroll), 410, "installation_gone")
+
+	start := func(c caller, method, url, body string) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- send(c, method, url, body) }()
+		return done
+	}
+	finish := func(done <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+		t.Helper()
+		select {
+		case res := <-done:
+			return res
+		case <-time.After(5 * time.Second):
+			t.Fatal("management request waited on unrelated enrollment")
+			return nil
+		}
+	}
+	unrelated := uuid.NewString()
+	check(send(client, "PUT", "/v1/mobile/devices/"+unrelated, enroll), 201, nil)
+	const beforeOwner = "LOCK TABLE users IN SHARE MODE"
+	for _, barrier := range []string{beforeOwner, "LOCK TABLE devices IN SHARE MODE"} {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, barrier); err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		id := uuid.NewString()
+		install := "/v1/mobile/devices/" + id
+		pending := start(client, "PUT", install, enroll)
+		enrolling := waitBlocked(pid, 1, pending)
+		second := start(phone(client.app), "PUT", "/v1/mobile/devices/"+uuid.NewString(), enroll)
+		waitBlocked(pid, 2, second)
+		check(finish(start(server, "PUT", settings, `{"enabled":false}`)), 200, nil)
+		check(send(client, "GET", install, ""), 503, "retry")
+		var issued struct{ ID, Key string }
+		check(finish(start(server, "POST", "/v1/keys", `{"scopes":["keys:manage","devices:write"]}`)), 201, &issued)
+		manager := server
+		if barrier != beforeOwner {
+			manager = caller{bearer: issued.Key}
+		}
+		revocation := start(manager, "DELETE", "/v1/devices/"+id+"/mobile-credential", "")
+		waitBlocked(enrolling, 1, revocation)
+		check(finish(start(server, "DELETE", "/v1/keys/"+issued.ID, "")), 204, nil)
+		if barrier == beforeOwner {
+			check(finish(start(server, "DELETE", "/v1/devices/"+unrelated+"/mobile-credential", "")), 204, nil)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		check(<-pending, 201, nil)
+		check(<-second, 201, nil)
+		check(send(server, "PUT", settings, enable), 200, nil)
+		if barrier == beforeOwner {
+			check(finish(revocation), 204, nil)
+			check(send(client, "GET", "/v1/mobile/devices/"+unrelated, ""), 410, "installation_gone")
+			check(send(client, "GET", install, ""), 410, "installation_gone")
+		} else {
+			check(finish(revocation), 401, nil)
+			check(send(client, "GET", install, ""), 200, nil)
+		}
+	}
 }

@@ -29,21 +29,41 @@ var (
 )
 
 func (s *PostgresStore) SetMobileEnabled(ctx context.Context, actor ServerKeyAccess, enabled bool) error {
-	return s.manageMobile(ctx, actor, `UPDATE tenants SET mobile_enabled = $2 WHERE id = $1`, enabled)
-}
-
-func (s *PostgresStore) RevokeMobileCredential(ctx context.Context, actor ServerKeyAccess, deviceID uuid.UUID) error {
-	return s.manageMobile(ctx, actor, `
-		UPDATE devices SET mobile_enrollment_id = NULL, mobile_credential_hash = NULL
-		WHERE tenant_id = $1 AND id = $2 AND mobile_credential_hash IS NOT NULL`, deviceID)
-}
-
-func (s *PostgresStore) manageMobile(ctx context.Context, actor ServerKeyAccess, query string, value any) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := authorizeMobileManagement(ctx, tx, actor); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tenants SET mobile_enabled = $2 WHERE id = $1`, actor.TenantID, enabled); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *PostgresStore) RevokeMobileCredential(ctx context.Context, actor ServerKeyAccess, deviceID uuid.UUID) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockEnrollment(ctx, tx, actor.TenantID, deviceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE devices SET mobile_enrollment_id = NULL, mobile_credential_hash = NULL
+		WHERE tenant_id = $1 AND id = $2 AND mobile_credential_hash IS NOT NULL`, actor.TenantID, deviceID); err != nil {
+		return err
+	}
+	if err := authorizeMobileManagement(ctx, tx, actor); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func authorizeMobileManagement(ctx context.Context, tx *sql.Tx, actor ServerKeyAccess) error {
 	auth, err := lockKeyManagement(ctx, tx, actor)
 	if err != nil {
 		return err
@@ -51,16 +71,13 @@ func (s *PostgresStore) manageMobile(ctx context.Context, actor ServerKeyAccess,
 	if !slices.Contains(auth.scopes, "devices:write") {
 		return ErrInsufficientKeyScope
 	}
-	if _, err := tx.ExecContext(ctx, query, actor.TenantID, value); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
-func lockMobileApp(ctx context.Context, tx *sql.Tx, appKey uuid.UUID) error {
+func checkMobileApp(ctx context.Context, tx *sql.Tx, appKey uuid.UUID) error {
 	var enabled bool
 	err := tx.QueryRowContext(ctx, `
-		SELECT mobile_enabled FROM tenants WHERE id = $1 AND disabled_at IS NULL FOR SHARE`, appKey).Scan(&enabled)
+		SELECT mobile_enabled FROM tenants WHERE id = $1 AND disabled_at IS NULL`, appKey).Scan(&enabled)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !enabled {
 		return ErrMobileUnavailable
 	}
@@ -74,7 +91,7 @@ func (s *PostgresStore) MobileInstallation(ctx context.Context, access MobileAcc
 		return device, false, err
 	}
 	defer tx.Rollback()
-	if err := lockMobileApp(ctx, tx, access.AppKey); err != nil {
+	if err := checkMobileApp(ctx, tx, access.AppKey); err != nil {
 		return device, false, err
 	}
 	if operationID != uuid.Nil {
@@ -136,7 +153,7 @@ func (s *PostgresStore) GetMobilePushRegistration(ctx context.Context, access Mo
 		return TenantPushRegistration{}, err
 	}
 	defer tx.Rollback()
-	if err := lockMobileApp(ctx, tx, access.AppKey); err != nil {
+	if err := checkMobileApp(ctx, tx, access.AppKey); err != nil {
 		return TenantPushRegistration{}, err
 	}
 	return getPushRegistration(ctx, tx.QueryRowContext, access.AppKey, access.DeviceID, &access)

@@ -584,7 +584,7 @@ paths:
       tags: [Mobile]
       operationId: setMobileAccess
       summary: Enable or suspend phone access for this app
-      description: Requires keys:manage and devices:write. Access starts disabled. Suspension preserves existing credentials.
+      description: Requires keys:manage and devices:write. Access starts disabled. Suspension preserves existing credentials. Already admitted requests may finish. Later admissions return 503 retry until re-enabled.
       security: [{TenantKey: []}]
       requestBody:
         required: true
@@ -622,7 +622,8 @@ paths:
       summary: Revoke one installation's mobile access
       description: |
         Requires keys:manage and devices:write. Leaves the installation, its owner
-        and push registration intact. Enrollment cannot restore a revoked credential.
+        and push registration intact. Revocation waits for an enrollment already holding the installation lock.
+        Enrollment cannot restore a revoked credential.
       security: [{TenantKey: []}]
       responses:
         "204": {description: No mobile credential remains for this installation in this app.}
