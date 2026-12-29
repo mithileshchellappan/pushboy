@@ -75,7 +75,7 @@ public final class PushboyClient: Sendable {
     /// Signs the installation in to an account. The latest call of this method or ``logout()`` wins.
     ///
     /// `proof` has to approve the login. Until it is approved or refused, the device token and all other changes wait
-    /// too. A refused login leaves the installation signed out, unless it repeats the current account.
+    /// too. A refused login leaves the installation signed out, unless it repeats a login that is already confirmed.
     ///
     /// If another account is signed in, it is signed out first, even if the new login has to wait. The client does not
     /// know about an account that your backend assigned itself, so call ``logout()`` first in that case. Call
