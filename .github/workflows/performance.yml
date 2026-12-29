@@ -107,7 +107,7 @@ jobs:
             echo '<details><summary>Raw samples in run order</summary>'
             echo
             echo '```jsonl'
-            jq -Rc 'fromjson? | objects | select(has("round"))' "$RUNNER_TEMP/perf.log"
+            jq -Rc 'fromjson? | objects | select(.round != null)' "$RUNNER_TEMP/perf.log"
             echo '```'
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
