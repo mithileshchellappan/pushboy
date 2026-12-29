@@ -24,7 +24,6 @@ private actor Simulation {
     private var client: PushboyClient!
     private var account: String?
     private var confirmedAccount: String?
-    private var isLoginSent = false
     private var accountChanges = 0
     private var refusedLogin: InstallationOperation?
     private var hasRequestedAccount = false
@@ -197,8 +196,7 @@ private actor Simulation {
             topics = [:]
             undetermined.remove(.topics)
         }
-        if customer == nil || customer != account && isLoginSent { confirmedAccount = nil }
-        if customer != account { (isLoginSent, accountChanges) = (false, accountChanges + 1) }
+        if customer != account { (confirmedAccount, accountChanges) = (nil, accountChanges + 1) }
         account = customer
         hasRequestedAccount = true
         undetermined.remove(.account)
@@ -293,7 +291,11 @@ private actor Simulation {
     }
 
     private func expectAccountWasNotHeldBack() throws {
-        if isPushRequest(lastRequest), !ownerChangedElsewhere { try expectAccount() }
+        guard !ownerChangedElsewhere else { return }
+        if isPushRequest(lastRequest) { try expectAccount() }
+        if case .identify = lastRequest {
+            try #require([nil, account].contains(backend.account(of: client.installationId)), "\(log)")
+        }
     }
 
     private func repeatRefused(_ operation: InstallationOperation) throws {
@@ -338,7 +340,7 @@ private actor Simulation {
         }
         guard case .identify(_, let customer) = request.operation, customer == account else { return }
         history.append("refused \(customer)")
-        (refusedLogin, isLoginSent) = (request.operation, false)
+        refusedLogin = request.operation
         if customer != confirmedAccount { (account, confirmedAccount, topics) = (nil, nil, [:]) }
         if ownerChangedElsewhere { undetermined.formUnion([.account, .topics]) }
     }
@@ -351,7 +353,6 @@ private actor Simulation {
         let changesRegistration = request.expectedRegistrationVersion != nil
         if case .identify(_, let customer) = request.operation {
             try #require(proof == "mock-proof" && customer == account, "\(log)")
-            isLoginSent = true
         } else {
             try #require(proof == nil, "\(log)")
         }
@@ -379,10 +380,10 @@ private actor Simulation {
         switch (request.operation, response) {
         case (.identify, _) where changes != accountChanges, (.membership, _) where changes != accountChanges: break
         case (.invalidateRegistration, _) where isPushOn: break
-        case (.identify, .installation): (confirmedAccount, isLoginSent) = (account, false)
-        case (.identify, .ownershipConflict) where account == confirmedAccount: isLoginSent = false
+        case (.identify, .installation): confirmedAccount = account
+        case (.identify, .ownershipConflict) where account == confirmedAccount: break
         case (_, .installation(let owner)) where owner != request.owner: confirmedAccount = nil
-        case (_, .ownershipConflict), (_, .revoked): (confirmedAccount, isLoginSent) = (nil, false)
+        case (_, .ownershipConflict), (_, .revoked): confirmedAccount = nil
         default: break
         }
         return response

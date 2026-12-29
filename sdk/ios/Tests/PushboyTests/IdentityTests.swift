@@ -22,8 +22,7 @@ import Testing
             return request.installed(uid, version: owner.ownershipVersion + 1)
         case .logout:
             #expect(authorization == nil)
-            #expect(request.expectedOwnershipVersion == 3)
-            return request.installed(UUID(), version: 4)
+            return try request.installed(UUID(), version: #require(request.expectedOwnershipVersion) + 1)
         default:
             throw Failure.unexpected
         }

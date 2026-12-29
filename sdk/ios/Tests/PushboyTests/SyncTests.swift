@@ -312,6 +312,42 @@ func loginThatCannotBeApprovedYetStaysPending(hasProof: Bool) async throws {
     #expect(client.isIdentified)
 }
 
+@Test func previousAccountIsSignedOutWhileTheNewLoginWaits() async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let alice = InstallationOperation.identify(namespace: "shop", externalId: "alice")
+    let bob = InstallationOperation.identify(namespace: "shop", externalId: "bob")
+    let news = InstallationOperation.membership(.publicTopic("news"), subscribed: true)
+    let transport: Transport = { request, _ in
+        await history.record(request)
+        let next = (request.expectedOwnershipVersion ?? 0) + 1
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify: return request.installed(UUID(), version: next)
+        case .logout: return request.installed(version: next)
+        case .membership: return .accepted
+        default: throw Failure.unexpected
+        }
+    }
+    do {
+        let client = try sandbox.client(proof: { request in
+            guard request.operation == alice else { throw Failure.offline }
+            return "mock-proof"
+        }, transport: transport)
+        try client.identify(namespace: "shop", externalId: "alice")
+        try await client.sync()
+        try client.identify(namespace: "shop", externalId: "bob")
+        try client.setSubscription(.publicTopic("news"), subscribed: true)
+        for _ in 1...2 { await #expect(throws: Failure.offline) { try await client.sync() } }
+        #expect(await history.operations == [.enroll, alice, .logout])
+    }
+    let client = try sandbox.client(proof: { _ in "mock-proof" }, transport: transport)
+    #expect(client.pendingCount == 2)
+    try await client.sync()
+    #expect(await history.operations.dropFirst(3) == [bob, news])
+    #expect(client.isIdentified)
+}
+
 private enum StuckCallback: CaseIterable, Sendable {
     case proof, transport
 }
@@ -428,7 +464,8 @@ private func logoutGoesAheadOfARegistrationThatFails(_ failure: PushFailure) asy
         await history.record(request)
         switch request.operation {
         case .enroll: return request.installed()
-        case .identify: return request.installed(account, version: 2)
+        case .identify: return request.installed(account, version: (request.expectedOwnershipVersion ?? 0) + 1)
+        case .logout: return request.installed(version: 3)
         default: break
         }
         guard await history.requests.count == 3 else { return request.registered() }
@@ -458,7 +495,8 @@ func onlyAnotherAccountInterruptsARegistration(customer: String) async throws {
         switch request.operation {
         case .enroll: return request.installed()
         case .identify(_, "alice"): return request.installed(account, version: 2)
-        case .identify: return request.installed(UUID(), version: 3)
+        case .logout: return request.installed(version: 3)
+        case .identify: return request.installed(UUID(), version: 4)
         case .register where request.owner?.uid == account:
             await gate.pause()
             try await Task.sleep(nanoseconds: customer == "alice" ? 20_000_000 : 5_000_000_000)
@@ -475,8 +513,8 @@ func onlyAnotherAccountInterruptsARegistration(customer: String) async throws {
     await gate.release()
     try await afterLogin
     try await sync.value
-    #expect(await history.requests.count == (customer == "alice" ? 4 : 5))
-    #expect(client.owner?.ownershipVersion == (customer == "alice" ? 2 : 3))
+    #expect(await history.requests.count == (customer == "alice" ? 4 : 6))
+    #expect(client.owner?.ownershipVersion == (customer == "alice" ? 2 : 4))
 }
 
 @Test(arguments: ["alice", "bob"])
@@ -487,7 +525,7 @@ func refusedLoginSignsOutUnlessItRepeatsTheCurrentAccount(customer: String) asyn
         await history.record(request)
         switch request.operation {
         case .enroll: return request.installed()
-        case .identify, .refresh: return request.installed(account, version: 2)
+        case .identify: return request.installed(account, version: 2)
         case .logout: return request.installed(UUID(), version: 3)
         case .membership: return .accepted
         default: throw Failure.unexpected
@@ -508,7 +546,7 @@ func refusedLoginSignsOutUnlessItRepeatsTheCurrentAccount(customer: String) asyn
     #expect(client.owner?.ownershipVersion == (customer == "alice" ? 2 : 3))
     #expect(client.pendingCount == (customer == "alice" ? 1 : 0))
     try await client.sync()
-    #expect(await Array(history.operations.dropFirst(2)) == (customer == "alice" ? [news] : [.refresh, .logout]))
+    #expect(await Array(history.operations.dropFirst(2)) == (customer == "alice" ? [news] : [.logout]))
 }
 
 @Test(arguments: [true, false])
@@ -611,9 +649,13 @@ private struct InvalidReply: Sendable, CustomTestStringConvertible {
             .installation(Installation(id: UUID(), uid: account, ownershipVersion: 2))
         },
         InvalidReply("no installation", reportPermission) { _ in .accepted },
-        InvalidReply("login that stays logged out", { try logOut($0); try logIn($0) }) { $0.installed(version: 3) },
-        InvalidReply("login that keeps the version", logIn) { $0.installed(UUID(), version: 2) },
-        InvalidReply("login that skips a version", logIn) { $0.installed(UUID(), version: 4) },
+        InvalidReply("login that stays logged out", logIn) { $0.installed(version: 3) },
+        InvalidReply("login that keeps the version", logIn) {
+            $0.installed($0.operation == .logout ? anonymous : account, version: 3)
+        },
+        InvalidReply("login that skips a version", logIn) {
+            $0.installed($0.operation == .logout ? anonymous : account, version: $0.operation == .logout ? 3 : 5)
+        },
         InvalidReply("logout that keeps the account", logOut) { $0.installed(account, version: 3) },
         InvalidReply("logout that skips a version", logOut) { $0.installed(version: 4) },
         InvalidReply("token on another route", rotate) { _ in registration(route: UUID()) },
