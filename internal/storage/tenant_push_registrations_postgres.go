@@ -47,21 +47,36 @@ type TenantPushRegistrationChange struct {
 var ErrPushRegistrationConflict = errors.New("push registration conflict")
 
 func (s *PostgresStore) GetPushRegistration(ctx context.Context, tenantID, deviceID uuid.UUID) (TenantPushRegistration, error) {
+	return getPushRegistration(ctx, s.db.QueryRowContext, tenantID, deviceID, nil)
+}
+
+func getPushRegistration(ctx context.Context, query func(context.Context, string, ...any) *sql.Row, tenantID, deviceID uuid.UUID, mobile *MobileAccess) (TenantPushRegistration, error) {
 	var registration TenantPushRegistration
+	var hash []byte
 	var origin string
 	var retired bool
 	var id, providerConfigID uuid.NullUUID
 	var confirmedAt, invalidatedAt sql.NullTime
-	err := s.db.QueryRowContext(ctx, `
+	columns := `
 		SELECT d.origin, d.retired_at IS NOT NULL, t.registration_id, t.provider_config_id,
 		       COALESCE(t.platform, ''), COALESCE(t.registration_version, 0), COALESCE(NOT t.is_deleted, false),
-		       t.registration_confirmed_at, t.invalidated_at, COALESCE(t.invalidation_reason, '')
+		       t.registration_confirmed_at, t.invalidated_at, COALESCE(t.invalidation_reason, '')`
+	dest := []any{&origin, &retired, &id, &providerConfigID, &registration.Provider,
+		&registration.RegistrationVersion, &registration.Valid, &confirmedAt, &invalidatedAt, &registration.InvalidationReason}
+	if mobile != nil {
+		columns += ", d.mobile_credential_hash"
+		dest = append(dest, &hash)
+	}
+	err := query(ctx, columns+`
 		FROM devices d
 		LEFT JOIN tokens t ON t.tenant_id = d.tenant_id AND t.device_id = d.id AND t.superseded_at IS NULL
 		WHERE d.tenant_id = $1 AND d.id = $2
-	`, tenantID, deviceID).Scan(&origin, &retired, &id, &providerConfigID,
-		&registration.Provider, &registration.RegistrationVersion, &registration.Valid,
-		&confirmedAt, &invalidatedAt, &registration.InvalidationReason)
+	`, tenantID, deviceID).Scan(dest...)
+	if mobile != nil {
+		if err := verifyMobileCredential(hash, mobile.CredentialHash, err); err != nil {
+			return TenantPushRegistration{}, err
+		}
+	}
 	if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
 		return TenantPushRegistration{}, err
 	}
@@ -170,10 +185,10 @@ func (s *PostgresStore) InvalidateTenantUserPushRegistration(ctx context.Context
 }
 
 func (s *PostgresStore) RegisterPush(ctx context.Context, tenantID, deviceID uuid.UUID, change TenantPushRegistrationChange) (TenantPushRegistration, error) {
-	return s.registerPush(ctx, tenantID, deviceID, change, nil)
+	return s.registerPush(ctx, tenantID, deviceID, change, nil, nil)
 }
 
-func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uuid.UUID, change TenantPushRegistrationChange, claim *TenantPushClaim) (TenantPushRegistration, error) {
+func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uuid.UUID, change TenantPushRegistrationChange, claim *TenantPushClaim, mobile *MobileAccess) (TenantPushRegistration, error) {
 	if deviceID == uuid.Nil || change.OperationID == uuid.Nil || change.ProviderConfigID == uuid.Nil ||
 		change.ExpectedRegistrationVersion < 0 ||
 		(change.ExpectedRegistrationID == nil) != (change.ExpectedRegistrationVersion == 0) ||
@@ -187,21 +202,31 @@ func (s *PostgresStore) registerPush(ctx context.Context, tenantID, deviceID uui
 	}
 	defer tx.Rollback()
 
+	if mobile != nil {
+		if err := checkMobileApp(ctx, tx, tenantID); err != nil {
+			return TenantPushRegistration{}, err
+		}
+	}
 	var sourceDeviceID uuid.UUID
-	if claim == nil {
+	if claim != nil {
+		sourceDeviceID, err = lockPushClaimInstallations(ctx, tx, tenantID, deviceID, change.ProviderConfigID, *claim, mobile)
+	} else if mobile != nil {
+		var hash []byte
+		err = tx.QueryRowContext(ctx, `
+			SELECT mobile_credential_hash FROM devices
+			WHERE tenant_id = $1 AND id = $2 AND origin = 'registered' AND retired_at IS NULL FOR UPDATE
+		`, tenantID, deviceID).Scan(&hash)
+		err = verifyMobileCredential(hash, mobile.CredentialHash, err)
+	} else {
 		var origin string
 		var retired bool
 		err = tx.QueryRowContext(ctx, `
 			SELECT origin, retired_at IS NOT NULL FROM devices WHERE tenant_id = $1 AND id = $2 FOR UPDATE
 		`, tenantID, deviceID).Scan(&origin, &retired)
-		if err := checkPushRegistrationDevice(origin, retired, err); err != nil {
-			return TenantPushRegistration{}, err
-		}
-	} else {
-		sourceDeviceID, err = lockPushClaimInstallations(ctx, tx, tenantID, deviceID, change.ProviderConfigID, *claim)
-		if err != nil {
-			return TenantPushRegistration{}, err
-		}
+		err = checkPushRegistrationDevice(origin, retired, err)
+	}
+	if err != nil {
+		return TenantPushRegistration{}, err
 	}
 
 	registration := TenantPushRegistration{ProviderConfigID: change.ProviderConfigID, Valid: true}

@@ -5,21 +5,20 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: Base revision available in this repository
+        description: Base revision (used on both sides for calibration)
         required: true
         default: origin/main
       scenario:
         description: Workload
         type: choice
-        options: [mixed, solo, full]
+        options: [mixed, fixed, solo, full, calibration]
         default: mixed
       cpuset:
         description: Optional logical CPU for the app and PostgreSQL, such as 0
         required: false
       rounds:
-        description: Number of paired runs
-        default: '3'
-        required: true
+        description: Paired rounds (default 3, calibration requires an even count of at least 4)
+        required: false
 
 permissions:
   contents: read
@@ -30,7 +29,7 @@ concurrency:
 
 jobs:
   compare:
-    name: ${{ github.event_name == 'pull_request' && 'Push delivery latency' || 'Manual delivery comparison' }}
+    name: ${{ github.event_name == 'pull_request' && 'Push delivery latency' || inputs.scenario == 'calibration' && 'PR-scale calibration' || 'Manual delivery comparison' }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 350 }}
     steps:
@@ -49,10 +48,14 @@ jobs:
           CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
           CPUSET: ${{ github.event_name == 'pull_request' && '0' || inputs.cpuset }}
           SCENARIO: ${{ github.event_name == 'pull_request' && 'pr' || inputs.scenario }}
-          ROUNDS: ${{ inputs.rounds || '4' }}
+          ROUNDS: ${{ inputs.rounds || (github.event_name == 'workflow_dispatch' && inputs.scenario != 'calibration' && '3') || '4' }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$SCENARIO" == calibration ]]; then
+            CANDIDATE=$BASE
+            export CPUSET=${CPUSET:-0}
+          fi
           bash scripts/perf/run.sh "$BASE" "$CANDIDATE" | tee "$RUNNER_TEMP/perf.log"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             [[ "$(tail -n 1 "$RUNNER_TEMP/perf.log")" == true ]]
@@ -62,8 +65,49 @@ jobs:
         run: |
           {
             echo '### Push delivery latency (ms)'
-            echo '| Metric | Base | Candidate | Paired changes | Median change | Result |'
-            echo '| --- | ---: | ---: | ---: | ---: | --- |'
+            echo '| Pairs | Arrival | Metric | Base | Gate base | Candidate | Paired changes | Median change | Result |'
+            echo '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |'
             jq -Rr 'fromjson? | objects | select(.metric) |
-              "| \(.metric) | \(.base_ms) | \(.candidate_ms) | \(.paired_ms | join(", ")) | \(.median_change_ms) | \(.result) |"' "$RUNNER_TEMP/perf.log"
+              (.paired_ms | length) as $n |
+              [(if env.GITHUB_EVENT_NAME != "pull_request" then $n elif $n == 4 then "Initial 4" else "Pooled 8" end),
+               .arrival,.metric,.base_ms,.gate_base_ms,.candidate_ms,(.paired_ms | join(", ")),.median_change_ms,.result] |
+              "| " + join(" | ") + " |"' "$RUNNER_TEMP/perf.log"
+            echo
+            echo '### Timed trials'
+            echo 'Diagnostics are off on both builds. Offset is the actual late submission relative to wave due time. Throughput counts wave acceptances from due time through last acceptance.'
+            echo '| Arrival | Pair | Build | Offset ms | Late ack ms | Accepted/s | Peak RSS KiB |'
+            echo '| --- | ---: | --- | ---: | ---: | ---: | ---: |'
+            jq -Rr 'fromjson? | objects | select(.round > 0) |
+              [.arrival,.round,.side,.offset_ms,.late_ack_ms,((.accepted_per_second * 1000 | round) / 1000),.peak_rss_kib] |
+              "| " + join(" | ") + " |"' "$RUNNER_TEMP/perf.log"
+            echo
+            echo '### Late completion minus last acceptance (ms, diagnostic only)'
+            echo '| Arrival | Pair | Base | Candidate | Change |'
+            echo '| --- | ---: | ---: | ---: | ---: |'
+            jq -Rnr 'def gap: .metrics.late_completed - .metrics.late_last;
+              [inputs | fromjson? | objects | select(.round > 0)] | group_by([.arrival,.round])[] |
+              sort_by(.side) | select(length == 2 and .[0].side == "base" and .[1].side == "head") |
+              (.[0] | gap) as $base | (.[1] | gap) as $head |
+              [.[0].arrival,.[0].round,$base,$head,($head - $base)] |
+              "| " + join(" | ") + " |"' "$RUNNER_TEMP/perf.log"
+            echo
+            echo '### Separate instrumented trials'
+            echo 'These trials use new database clones and do not enter the paired medians. Queue and HTTP times are means. Pool wait is cumulative.'
+            echo '| Arrival | Build | Offset ms | Late ack ms | Accepted/s | Planner ms | Scanner ms | Sender ms | HTTP ms | Pool ms | Peak RSS KiB | Allocations | Allocated bytes |'
+            echo '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+            jq -Rnr '[inputs | fromjson? | objects | select(.round == 0)] as $trials |
+              ("base","head") as $side |
+              ([$trials[] | select(.side == $side)] | if length == 0 then [{side:$side}] else . end)[] |
+              [.arrival,.side,.offset_ms,.late_ack_ms,.accepted_per_second,.diagnostics.planner_wait_ms,
+               .diagnostics.scanner_wait_ms,.diagnostics.sender_wait_ms,.diagnostics.provider_http_ms,
+               .diagnostics.pool_wait_ms,.peak_rss_kib,.diagnostics.allocations,.diagnostics.allocated_bytes] |
+              map(if . == null then "unavailable" elif type == "number" then (. * 1000 | round) / 1000 else . end) |
+              "| " + join(" | ") + " |"' "$RUNNER_TEMP/perf.log"
+            echo
+            echo '<details><summary>Raw samples in run order</summary>'
+            echo
+            echo '```jsonl'
+            jq -Rc 'fromjson? | objects | select(.round != null)' "$RUNNER_TEMP/perf.log"
+            echo '```'
+            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"

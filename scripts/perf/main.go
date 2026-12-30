@@ -74,7 +74,7 @@ func setup(tenant int) {
 }
 
 func main() {
-	if len(os.Args) != 2 {
+	if len(os.Args) < 2 {
 		log.Fatal("run with scripts/perf/run.sh")
 	}
 	for i := 1; i <= 3; i++ {
@@ -93,8 +93,11 @@ func main() {
 	switch os.Args[1] {
 	case "setup":
 		return
-	case "mixed", "solo", "full":
-		run(os.Args[1])
+	case "mixed", "fixed", "solo", "full":
+		if len(os.Args) != 3 || (os.Args[2] != "required" && os.Args[2] != "independent") {
+			log.Fatal("missing or invalid receipt capability")
+		}
+		run(os.Args[1], os.Args[2] == "required")
 	default:
 		log.Fatal("unknown scenario")
 	}
