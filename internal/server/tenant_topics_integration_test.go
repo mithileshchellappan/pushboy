@@ -110,6 +110,24 @@ func TestTenantTopicCRUD(t *testing.T) {
 	if got := request(http.MethodGet, topic, b, "", http.StatusOK); got != topicJSON {
 		t.Fatalf("subscription leaked to another tenant: %s", got)
 	}
+	oldID := strings.Repeat("a", 129)
+	if _, err := db.ExecContext(ctx, `INSERT INTO topics (tenant_id, id, name) VALUES ($1, '', 'Imported empty'), ($1, $2, 'Imported long')`, actor.TenantID, oldID); err != nil {
+		t.Fatal(err)
+	}
+	path := topics + "?limit=1"
+	for i, want := range []storage.Topic{
+		{Name: "Imported empty"},
+		{ID: oldID, Name: "Imported long"},
+		{ID: "release/%notes", Name: "Release notes", NormalSubscriberCount: 1},
+	} {
+		page, next := readTopicPage[storage.Topic](t, router, path, readKey)
+		if len(page) != 1 || page[0] != want || (next != nil) != (i < 2) {
+			t.Fatalf("imported topic page = %+v, next = %v, expected %+v", page, next, want)
+		}
+		if next != nil {
+			path = next.RequestURI()
+		}
+	}
 	request(http.MethodDelete, topic, readKey, "", http.StatusForbidden)
 	request(http.MethodDelete, topic, a, "", http.StatusNoContent)
 	request(http.MethodGet, topic, a, "", http.StatusNotFound)
@@ -122,7 +140,7 @@ func TestTenantTopicPublish(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	store := openTenantUserSendTestStore(t, ctx)
-	jobs := scheduler.New(store, pipeline.NewMemoryPipeline[model.JobItem](1), 10).JobPipeline()
+	jobs := scheduler.New(store, newTenantJobQueue(1), 10).JobPipeline()
 	router := New(store, jobs, nil, nil).setupRouter()
 	bootstrap := func(name string) string {
 		t.Helper()
@@ -194,6 +212,9 @@ func TestTenantTopicPublish(t *testing.T) {
 	if item := delivery.Get(); item.ID != jobID || item.TenantID != actor.TenantID || item.TopicID != topicID || item.UserID != "" || item.JobType != model.JobTypePush {
 		t.Fatalf("unexpected queued topic job: %+v", item)
 	}
+	if err := delivery.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
 	jobPath := "/v1/notifications/" + jobID
 	var immediate publishJobResponse
 	request(http.MethodGet, jobPath, reader, "", http.StatusOK, &immediate)
@@ -209,6 +230,9 @@ func TestTenantTopicPublish(t *testing.T) {
 	recovered, err := jobs.Receive(ctx)
 	if err != nil || recovered.ID() != overflow["job_id"] || recovered.Get().ID != overflow["notification_id"] {
 		t.Fatalf("expected the relay to recover only the overflow job, got %v, %v", recovered, err)
+	}
+	if err := recovered.Ack(ctx); err != nil {
+		t.Fatal(err)
 	}
 	relay.Stop()
 	for _, job := range []model.JobItem{delivery.Get(), recovered.Get()} {
