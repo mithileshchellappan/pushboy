@@ -1,14 +1,21 @@
+typealias Sleep = @Sendable (_ seconds: Double) async throws -> Void
+
 actor Synchronizer {
     private let publicAppKey: String
     private let store: InstallationStore
+    private let sleep: Sleep
     private let proof: BackendProof?
     private let transport: Transport
     private var running: Task<Void, Error>?
     private var sending: (request: Request, response: Task<Response, Error>)?
 
-    init(publicAppKey: String, store: InstallationStore, proof: BackendProof?, transport: @escaping Transport) {
+    init(
+        publicAppKey: String, store: InstallationStore, sleep: @escaping Sleep,
+        proof: BackendProof?, transport: @escaping Transport
+    ) {
         self.publicAppKey = publicAppKey
         self.store = store
+        self.sleep = sleep
         self.proof = proof
         self.transport = transport
     }
@@ -34,7 +41,7 @@ actor Synchronizer {
                 let response = try await sent.value
                 outcome = try store.resolve(request) { try $0.apply(response, to: request) }
             } catch {
-                if isOvertaken(request) { continue }
+                if sent.isCancelled || isOvertaken(request) { continue }
                 throw error
             }
             switch outcome {
@@ -58,10 +65,30 @@ actor Synchronizer {
         var authorization: String?
         if request.operation.requiresProof {
             guard let proof else { throw PushboyError.proofRequired }
-            authorization = try await proof(request)
+            authorization = try await withTimeLimit { try await proof(request) }
             guard authorization?.isNonBlank == true else { return .rejected }
         }
         guard try store.resolve(request, { $0.willSend(request) }) != nil else { throw CancellationError() }
-        return try await transport(request, authorization)
+        return try await withTimeLimit { [transport, authorization] in try await transport(request, authorization) }
+    }
+
+    private func withTimeLimit<Answer: Sendable>(
+        _ callback: @escaping @Sendable () async throws -> Answer
+    ) async throws -> Answer {
+        try Task.checkCancellation()
+        let (answers, stream) = AsyncThrowingStream<Answer, Error>.makeStream()
+        let call = Task {
+            do { stream.yield(try await callback()) } catch { stream.finish(throwing: error) }
+        }
+        let timer = Task { [sleep] in
+            for _ in 1...30 { try await sleep(1) }
+            stream.finish(throwing: PushboyError.timedOut)
+        }
+        defer {
+            call.cancel()
+            timer.cancel()
+        }
+        for try await answer in answers { return answer }
+        throw CancellationError()
     }
 }
