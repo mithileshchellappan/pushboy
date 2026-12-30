@@ -1,0 +1,31 @@
+[
+  {
+    "sender": "backend", "method": "POST", "path": "/v1/users",
+    "body": {"identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 201, "reply": {"uid": "$account", "kind": "identified"}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/identify",
+    "body": {"operationId": "$identify", "expectedOwnershipVersion": 1, "identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 2}
+  },
+  {
+    "sender": "backend", "method": "DELETE", "path": "/v1/users/$account",
+    "status": 204
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/logout",
+    "body": {"operationId": "$logout", "expectedOwnershipVersion": 2},
+    "status": 410
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$nextInstallation",
+    "body": {},
+    "status": 201, "reply": {"id": "$nextInstallation", "uid": "$nextGuest", "ownershipVersion": 1}
+  }
+]
