@@ -399,8 +399,12 @@ func TestBatchRedeliveryRetriesFinalizationWithoutRescanning(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
 	defer stop()
 	store := &fakeTenantPushFanoutStore{finalizeError: errors.New("finalize failed")}
-	batches := pipeline.NewMemoryPipeline[model.PushBatch](1)
-	tasks := pipeline.NewMemoryPipeline[model.SendTask](1)
+	batches := pipeline.NewTenantPipeline(1, 1, func(b model.PushBatch) uuid.UUID {
+		return b.Job.TenantID
+	}, nil)
+	tasks := pipeline.NewTenantPipeline(1, 1, func(t model.SendTask) uuid.UUID {
+		return t.Job.TenantID
+	}, nil)
 	if err := batches.Submit(ctx, model.PushBatch{Ordinal: 2, EstimatedMembers: 5000}); err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +412,7 @@ func TestBatchRedeliveryRetriesFinalizationWithoutRescanning(t *testing.T) {
 		return FanoutTenantPush(ctx, store, 500, batch, emit)
 	})
 	scanner.SetOnSettled(func(model.PushBatch) { stop() })
-	scanner.Start(ctx)
+	scanner.StartShared(ctx, 2)
 	if !slices.Equal(store.claimed, []int{2, 2}) || !slices.Equal(store.scanLimits, []int{64, 2048}) || store.finalizeCalls != 2 {
 		t.Fatalf("claims = %v, page limits = %v, finalize calls = %d", store.claimed, store.scanLimits, store.finalizeCalls)
 	}

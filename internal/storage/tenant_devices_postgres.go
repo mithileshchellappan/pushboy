@@ -73,9 +73,8 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 	}
 	defer tx.Rollback()
 
-	_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tenant-device:' || $1::uuid::text || ':' || $2::uuid::text, 0))`, tenantID, id)
-	if err != nil {
-		return TenantInstallation{}, false, fmt.Errorf("lock installation enrollment: %w", err)
+	if err := lockEnrollment(ctx, tx, tenantID, id); err != nil {
+		return TenantInstallation{}, false, err
 	}
 
 	device := TenantInstallation{ID: id}
@@ -154,4 +153,12 @@ func (s *PostgresStore) EnrollInstallation(ctx context.Context, tenantID, id uui
 		return TenantInstallation{}, false, fmt.Errorf("commit installation enrollment: %w", err)
 	}
 	return device, created, nil
+}
+
+func lockEnrollment(ctx context.Context, tx *sql.Tx, tenantID, id uuid.UUID) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tenant-device:' || $1::uuid::text || ':' || $2::uuid::text, 0))`, tenantID, id)
+	if err != nil {
+		return fmt.Errorf("lock installation enrollment: %w", err)
+	}
+	return nil
 }

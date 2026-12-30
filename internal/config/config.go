@@ -6,8 +6,9 @@ import (
 )
 
 type Config struct {
-	ServerPort  string
-	AdminOrigin string
+	ServerPort      string
+	AdminOrigin     string
+	PerfDiagnostics bool
 
 	WorkerCount   int
 	SenderCount   int
@@ -61,6 +62,7 @@ func Load() *Config {
 	return &Config{
 		ServerPort:           getEnv("SERVER_PORT", ":8080"),
 		AdminOrigin:          getEnv("ADMIN_ORIGIN", ""),
+		PerfDiagnostics:      getEnv("PUSHBOY_PERF", "0") == "1",
 		WorkerCount:          getPositiveIntEnv("WORKER_COUNT", 10),
 		SenderCount:          getPositiveIntEnv("SENDER_COUNT", 2000),
 		JobQueueSize:         getNonNegativeIntEnv("JOB_QUEUE_SIZE", 1000),

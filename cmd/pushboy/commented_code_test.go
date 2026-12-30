@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"go/scanner"
 	"go/token"
 	"io/fs"
@@ -50,7 +51,7 @@ func TestSourceComments(t *testing.T) {
 	}
 }
 
-var goDirective = regexp.MustCompile(`^//(?:(?:go:(?:build|debug|embed|generate|linkname|wasmimport|wasmexport)| \+build)[ \t]+\S.*|go:(?:noescape|noinline|nosplit|norace|nocheckptr|uintptrescapes))$`)
+var goDirective = regexp.MustCompile(`^//(?:(?:go:(?:build|debug|embed|generate|linkname|wasmimport|wasmexport)| \+build)[ \t]+\S.*|go:(?:noescape|noinline|nosplit|uintptrescapes))$`)
 var sourceLink = regexp.MustCompile(`^https?://[^\s/?#]+(?:[/?#]\S*)?$`)
 
 func disallowedGoComments(src []byte) []int {
@@ -64,14 +65,19 @@ func disallowedGoComments(src []byte) []int {
 		if kind == token.EOF {
 			return lines
 		}
-		if kind != token.COMMENT || goDirective.MatchString(literal) {
+		if kind != token.COMMENT {
 			continue
 		}
 		link := strings.TrimPrefix(literal, "//")
 		if strings.HasPrefix(literal, "/*") {
 			link = strings.TrimSuffix(literal[2:], "*/")
 		}
-		if !sourceLink.MatchString(strings.TrimSpace(link)) {
+		offset := file.Offset(pos)
+		start := bytes.LastIndexByte(src[:offset], '\n') + 1
+		line, _, _ := bytes.Cut(src[start:], []byte("\n"))
+		standalone := strings.TrimSpace(string(line)) == literal
+		allowed := goDirective.MatchString(literal) || sourceLink.MatchString(strings.TrimSpace(link))
+		if !standalone || !allowed {
 			lines = append(lines, file.PositionFor(pos, false).Line)
 		}
 	}
@@ -100,8 +106,14 @@ code */
 // https://example.com/doc with extra words
 //go:invented
 //nolint:errorlint
+var n = 1 // https://example.com/doc
+/* https://example.com/doc */ var m = n
+//go:norace
+//go:nocheckptr
+//lint:ignore SA1000 temporary
+var build = 1 //go:build linux
 `)
-	want := []int{10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22}
+	want := []int{10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28}
 	if got := disallowedGoComments(src); !slices.Equal(got, want) {
 		t.Fatalf("unexpected comment lines %v, want %v", got, want)
 	}

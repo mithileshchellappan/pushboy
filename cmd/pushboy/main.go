@@ -19,6 +19,7 @@ import (
 	"github.com/mithileshchellappan/pushboy/internal/dispatch"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
+	"github.com/mithileshchellappan/pushboy/internal/providerhttp"
 	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/server"
 	"github.com/mithileshchellappan/pushboy/internal/service"
@@ -101,10 +102,19 @@ func main() {
 	}
 	tenantRoutes := dispatch.NewTenantChannelRouter(tenantProviders, cfg)
 
-	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, store.RecordTenantPushFanoutFailure)
-	batchPipeline := pipeline.NewMemoryPipeline[model.PushBatch](cfg.JobQueueSize)
-	taskPipeline := pipeline.NewMemoryPipeline[model.SendTask](cfg.TaskQueueSize)
+	jobPipeline := newPushJobPipeline(ctx, cfg.JobQueueSize, cfg.WorkerCount, store.RecordTenantPushFanoutFailure)
+	batchPipeline := newPushBatchPipeline(cfg.JobQueueSize, cfg.WorkerCount)
+	taskPipeline := newPushTaskPipeline(cfg.TaskQueueSize, cfg.SenderCount)
 	dlqPipeline := pipeline.NewMemoryPipeline[model.SendOutcome](cfg.DLQQueueSize)
+
+	if cfg.PerfDiagnostics {
+		var planner, scanner, sender, provider timing
+		jobPipeline.ObserveWait = planner.observe
+		batchPipeline.ObserveWait = scanner.observe
+		taskPipeline.ObserveWait = sender.observe
+		providerhttp.ObserveResponse = provider.observe
+		defer func() { reportPerformance(store.PoolStats(), &planner, &scanner, &sender, &provider) }()
+	}
 
 	pushScheduler := scheduler.New(store, jobPipeline, 10)
 	pushScheduler.SetClaimTimeout(scheduler.ClaimTimeoutForOutcomeFlush(cfg.OutcomeFlushSeconds))
@@ -119,35 +129,33 @@ func main() {
 
 	var masterWg, scannerWg, senderWg sync.WaitGroup
 
-	for range cfg.WorkerCount {
-		master := workers.NewMaster(jobPipeline, batchPipeline, func(ctx context.Context, job model.JobItem, emit func(context.Context, model.PushBatch) error) error {
-			return workers.PlanTenantPush(ctx, store, job, trackPushBatch(pushScheduler, emit))
-		})
-		master.SetOnStart(func(job model.JobItem) {
-			pushScheduler.FanoutStarted(job.ID)
-		})
-		master.SetOnSettled(func(job model.JobItem) {
-			pushScheduler.FanoutComplete(job.ID)
-		})
-		masterWg.Add(1)
-		go func() {
-			defer masterWg.Done()
-			master.Start(workerCtx)
-		}()
+	master := workers.NewMaster(jobPipeline, batchPipeline, func(ctx context.Context, job model.JobItem, emit func(context.Context, model.PushBatch) error) error {
+		return workers.PlanTenantPush(ctx, store, job, trackPushBatch(pushScheduler, emit))
+	})
+	master.SetOnStart(func(job model.JobItem) {
+		pushScheduler.FanoutStarted(job.ID)
+	})
+	master.SetOnSettled(func(job model.JobItem) {
+		pushScheduler.FanoutComplete(job.ID)
+	})
+	masterWg.Add(1)
+	go func() {
+		defer masterWg.Done()
+		master.StartShared(workerCtx, cfg.WorkerCount+1)
+	}()
 
-		scanner := workers.NewMaster(batchPipeline, taskPipeline, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
-			return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, batch, trackPushTask(pushScheduler, batch.Job.ID, emit))
-		})
-		scanner.SetOnStart(pushScheduler.BatchDequeued)
-		scanner.SetOnSettled(func(batch model.PushBatch) {
-			pushScheduler.TaskComplete(batch.Job.ID)
-		})
-		scannerWg.Add(1)
-		go func() {
-			defer scannerWg.Done()
-			scanner.Start(workerCtx)
-		}()
-	}
+	scanner := workers.NewMaster(batchPipeline, taskPipeline, func(ctx context.Context, batch model.PushBatch, emit func(context.Context, model.SendTask) error) error {
+		return workers.FanoutTenantPush(ctx, store, cfg.BatchSize, batch, trackPushTask(pushScheduler, batch.Job.ID, emit))
+	})
+	scanner.SetOnStart(pushScheduler.BatchDequeued)
+	scanner.SetOnSettled(func(batch model.PushBatch) {
+		pushScheduler.TaskComplete(batch.Job.ID)
+	})
+	scannerWg.Add(1)
+	go func() {
+		defer scannerWg.Done()
+		scanner.StartShared(workerCtx, cfg.WorkerCount+1)
+	}()
 
 	for range cfg.SenderCount {
 		senderWg.Add(1)
@@ -241,19 +249,31 @@ func trackPushTask(sched *scheduler.Scheduler, jobID string, emit func(context.C
 	}
 }
 
-func newPushJobPipeline(shutdownCtx context.Context, size int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.MemoryPipeline[model.JobItem] {
-	return pipeline.NewMemoryPipelineWithOptions(size, pipeline.MemoryOptions[model.JobItem]{
-		OnDeadLetter: func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
-			if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublication) {
-				return
-			}
-			failCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)
-			defer cancel()
-			job := letter.Item
-			if err := recordFailure(failCtx, job.TenantID, job.ID); err != nil {
-				log.Printf("Record push fanout failure (job=%s attempts=%d): %v", job.ID, letter.Attempts, err)
-			}
-		},
+func newPushBatchPipeline(size, readers int) *pipeline.TenantPipeline[model.PushBatch] {
+	return pipeline.NewTenantPipeline(size, readers, func(batch model.PushBatch) uuid.UUID {
+		return batch.Job.TenantID
+	}, nil)
+}
+
+func newPushTaskPipeline(size, readers int) *pipeline.TenantPipeline[model.SendTask] {
+	return pipeline.NewTenantPipeline(size, readers, func(task model.SendTask) uuid.UUID {
+		return task.Job.TenantID
+	}, nil)
+}
+
+func newPushJobPipeline(shutdownCtx context.Context, size, readers int, recordFailure func(context.Context, uuid.UUID, string) error) *pipeline.TenantPipeline[model.JobItem] {
+	return pipeline.NewTenantPipeline(size, readers, func(job model.JobItem) uuid.UUID {
+		return job.TenantID
+	}, func(nackCtx context.Context, letter pipeline.DeadLetter[model.JobItem]) {
+		if nackCtx.Err() != nil || shutdownCtx.Err() != nil || errors.Is(letter.Cause, workers.ErrTenantPushPublication) {
+			return
+		}
+		failCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)
+		defer cancel()
+		job := letter.Item
+		if err := recordFailure(failCtx, job.TenantID, job.ID); err != nil {
+			log.Printf("Record push fanout failure (job=%s attempts=%d): %v", job.ID, letter.Attempts, err)
+		}
 	})
 }
 
