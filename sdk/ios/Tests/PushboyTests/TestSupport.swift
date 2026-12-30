@@ -2,6 +2,7 @@ import Foundation
 import Pushboy
 import Testing
 
+let route = UUID(uuidString: "aaaa0000-0000-4000-8000-000000000001")!
 let anonymous = UUID(uuidString: "bbbb0000-0000-4000-8000-000000000001")!
 let account = UUID(uuidString: "cccc0000-0000-4000-8000-000000000001")!
 
@@ -15,7 +16,10 @@ final class Sandbox: Sendable {
     func client(
         key: String = "app", proof: BackendProof? = nil, transport: @escaping Transport
     ) throws -> PushboyClient {
-        try PushboyClient(publicAppKey: key, storageDirectory: directory, proof: proof, transport: transport)
+        try PushboyClient(
+            publicAppKey: key, providerConfigId: route, storageDirectory: directory,
+            proof: proof, transport: transport
+        )
     }
 
     func client(restoring name: String, transport: @escaping Transport) throws -> PushboyClient {
@@ -40,6 +44,13 @@ final class Sandbox: Sendable {
 extension Request {
     func installed(_ uid: UUID = anonymous, version: Int64 = 1) -> Response {
         .installation(Installation(id: installationId, uid: uid, ownershipVersion: version))
+    }
+
+    func registered(_ id: UUID = UUID()) -> Response {
+        .registration(Registration(
+            id: id, providerConfigId: route, provider: "apns",
+            registrationVersion: (expectedRegistrationVersion ?? -1) + 1, valid: true
+        ))
     }
 }
 

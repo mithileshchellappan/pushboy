@@ -1,0 +1,51 @@
+[
+  {
+    "sender": "previous", "method": "PUT", "path": "/v1/devices/$previous",
+    "body": {},
+    "status": 201, "reply": {"id": "$previous", "uid": "$previousOwner", "ownershipVersion": 1}
+  },
+  {
+    "sender": "previous", "method": "PUT", "path": "/v1/devices/$previous/push-registration",
+    "body": {"operationId": "$previousRegister", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$previousRegistration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 409, "reply": {"source": {"registrationId": "$previousRegistration", "registrationVersion": 1, "ownershipVersion": 1}}
+  },
+  {
+    "sender": "previous", "method": "PUT", "path": "/v1/devices/$previous/push-registration",
+    "body": {"operationId": "$previousConfirm", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 1, "expectedRegistrationId": "$previousRegistration"},
+    "status": 200, "reply": {"id": "$previousRegistration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 2, "valid": true}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/push-registration/claim",
+    "body": {"operationId": "$staleClaim", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0, "expectedOwnershipVersion": 1, "source": {"registrationId": "$previousRegistration", "registrationVersion": 1, "ownershipVersion": 1}},
+    "status": 409
+  },
+  {
+    "method": "GET", "path": "/v1/devices/$installation/push-registration",
+    "status": 404
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$registerAgain", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 409, "reply": {"source": {"registrationId": "$previousRegistration", "registrationVersion": 2, "ownershipVersion": 1}}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/push-registration/claim",
+    "body": {"operationId": "$claim", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0, "expectedOwnershipVersion": 1, "source": {"registrationId": "$previousRegistration", "registrationVersion": 2, "ownershipVersion": 1}},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}
+  }
+]

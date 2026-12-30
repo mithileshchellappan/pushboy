@@ -103,7 +103,7 @@ import Testing
         await history.record(request)
         switch request.operation {
         case .enroll: return request.installed()
-        case .identify: return request.installed(account, version: 2)
+        case .identify, .permission: return request.installed(account, version: 2)
         case .membership: return .accepted
         default: throw Failure.unexpected
         }
@@ -113,6 +113,7 @@ import Testing
         try client.identify(namespace: "shop", externalId: "alice")
         try await client.sync()
         try client.setSubscription(.privateTopic("orders"), subscribed: true)
+        try client.updateNotificationPermission(.authorized)
     }
     let client = try sandbox.client(proof: { _ in "mock-proof" }, transport: transport)
     try client.identify(namespace: "shop", externalId: "alice")
@@ -120,7 +121,7 @@ import Testing
     #expect(client.owner?.uid == account)
     try await client.sync()
     #expect(client.isIdentified)
-    #expect(await Set(history.operations.map { "\($0)" }).count == 3)
+    #expect(await Set(history.operations.map { "\($0)" }).count == 4)
     #expect(await history.operations.contains(.membership(.privateTopic("orders"), subscribed: true)))
 }
 
@@ -187,6 +188,71 @@ import Testing
     #expect(client.owner?.ownershipVersion == 3)
 }
 
+@Test func ownerReplacedBeforeARepeatedLoginIsReported() async throws {
+    let sandbox = Sandbox()
+    let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify where request.expectedOwnershipVersion == 1: return request.installed(account, version: 2)
+        case .identify: return .ownershipConflict
+        case .refresh: return request.installed(UUID(), version: 3)
+        default: throw Failure.unexpected
+        }
+    }
+    try client.identify(namespace: "shop", externalId: "alice")
+    try await client.sync()
+    try client.identify(namespace: "shop", externalId: "alice")
+    try client.setSubscription(.privateTopic("orders"), subscribed: true)
+    await #expect(throws: PushboyError.ownershipConflict) { try await client.sync() }
+    #expect(client.owner?.ownershipVersion == 3)
+    #expect(!client.isIdentified)
+    #expect(client.pendingCount == 0)
+}
+
+private enum HostChange: CaseIterable, Sendable {
+    case nothing, topic, topicThenLogin, logout
+}
+
+@Test(arguments: HostChange.allCases)
+private func ownerReplacedDuringAnotherChangeNeverReceivesItsTopics(_ change: HostChange) async throws {
+    let sandbox = Sandbox()
+    let gate = Gate()
+    let client = try sandbox.client(proof: { _ in "mock-proof" }) { request, _ in
+        switch request.operation {
+        case .enroll: return request.installed()
+        case .identify: return request.installed(account, version: request.owner?.ownershipVersion == 1 ? 2 : 4)
+        case .permission:
+            await gate.pause()
+            return request.installed(UUID(), version: 3)
+        case .logout: return request.installed(UUID(), version: 4)
+        default: throw Failure.unexpected
+        }
+    }
+    try client.identify(namespace: "shop", externalId: "alice")
+    try await client.sync()
+    try client.updateNotificationPermission(.authorized)
+    let sync = gate.sync(client)
+    await gate.waitUntilPaused()
+    switch change {
+    case .nothing: break
+    case .topic: try client.setSubscription(.privateTopic("orders"), subscribed: true)
+    case .topicThenLogin:
+        try client.setSubscription(.privateTopic("orders"), subscribed: true)
+        try client.identify(namespace: "shop", externalId: "alice")
+    case .logout: try client.logout()
+    }
+    await gate.release()
+    if change == .logout {
+        try await sync.value
+    } else {
+        await #expect(throws: PushboyError.ownershipConflict) { try await sync.value }
+    }
+    #expect(client.notificationPermission == .authorized)
+    try await client.sync()
+    #expect(client.owner?.ownershipVersion == (change == .nothing || change == .topic ? 3 : 4))
+    #expect(client.isIdentified == (change == .topicThenLogin))
+}
+
 @Test func invalidInputAndMissingProofNeverSendAnIdentity() async throws {
     let sandbox = Sandbox()
     let client = try sandbox.client { request, _ in
@@ -205,7 +271,11 @@ import Testing
     for topic in ["", " ", "a\0", ".", "..", text(129)] {
         #expect(throws: PushboyError.invalidInput) { try client.setSubscription(.publicTopic(topic), subscribed: true) }
     }
+    for token in [Data(), Data(count: 2049)] {
+        #expect(throws: PushboyError.invalidInput) { try client.didRegisterForRemoteNotifications(deviceToken: token) }
+    }
     #expect(throws: PushboyError.proofRequired) { try client.identify(namespace: text(128), externalId: text(512)) }
     try await client.sync()
     try client.setSubscription(.publicTopic(text(128)), subscribed: true)
+    try client.didRegisterForRemoteNotifications(deviceToken: Data(count: 2048))
 }

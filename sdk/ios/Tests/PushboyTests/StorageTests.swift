@@ -33,6 +33,7 @@ func stateSavedByAnEarlierVersionIsResumed(name: String, unsent: [InstallationOp
         case .membership, .revoke: return .accepted
         case .identify, .logout: return request.installed(account, version: 2)
         case .enroll, .refresh: return request.installed()
+        default: throw Failure.unexpected
         }
     }
     #expect(client.installationId.uuidString == "DDDD0000-0000-4000-8000-000000000001")
@@ -42,6 +43,31 @@ func stateSavedByAnEarlierVersionIsResumed(name: String, unsent: [InstallationOp
     try await client.sync()
     #expect(await history.operations == unsent)
     #expect(await history.requests.allSatisfy { $0.operationId.uuidString.hasPrefix("11110000") })
+}
+
+@Test func tokenWorkSavedByAnEarlierVersionIsResumed() async throws {
+    let sandbox = Sandbox()
+    let history = Recorder()
+    let client = try sandbox.client(restoring: "changingToken") { request, _ in
+        await history.record(request)
+        switch request.operation {
+        case .permission: return request.installed(version: 2)
+        case .invalidateRegistration: return .accepted
+        default: return request.registered()
+        }
+    }
+    #expect(client.registration?.registrationVersion == 3)
+    #expect(client.notificationPermission == .authorized)
+    try await client.sync()
+    let operations = await history.operations
+    try #require(operations.count == 4)
+    guard case .register(let endpoint) = operations[1], case .claim(endpoint, let source) = operations[2] else {
+        throw Failure.unexpected
+    }
+    #expect(operations[0] == .permission(.denied))
+    #expect(endpoint.token == "00abff")
+    #expect(source.registrationVersion == 5)
+    #expect(operations[3] == .invalidateRegistration)
 }
 
 @Test func loginSentByAnEarlierVersionIsStillUndone() throws {
@@ -90,7 +116,7 @@ func stateSavedByAnEarlierVersionIsResumed(name: String, unsent: [InstallationOp
     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     let folder = support.appendingPathComponent("Pushboy")
     defer { try? FileManager.default.removeItem(at: folder) }
-    _ = try PushboyClient(publicAppKey: "app") { _, _ in throw Failure.unexpected }
+    _ = try PushboyClient(publicAppKey: "app", providerConfigId: route) { _, _ in throw Failure.unexpected }
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["617070.json"])
     #expect(try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
 }

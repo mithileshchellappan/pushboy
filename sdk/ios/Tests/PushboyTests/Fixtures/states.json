@@ -36,5 +36,17 @@
       {"id": "11110000-0000-4000-8000-000000000001", "operation": {"refresh": {}}},
       {"id": "11110000-0000-4000-8000-000000000002", "operation": {"logout": {}}}
     ]
+  },
+  "changingToken": {
+    "id": "DDDD0000-0000-4000-8000-000000000001",
+    "owner": {"id": "DDDD0000-0000-4000-8000-000000000001", "ownershipVersion": 2, "uid": "BBBB0000-0000-4000-8000-000000000001"},
+    "permission": "authorized",
+    "registration": {"id": "EEEE0000-0000-4000-8000-000000000001", "provider": "apns", "providerConfigId": "AAAA0000-0000-4000-8000-000000000001", "registrationVersion": 3, "valid": true},
+    "pending": [
+      {"id": "11110000-0000-4000-8000-000000000001", "operation": {"permission": {"_0": "denied"}}},
+      {"id": "11110000-0000-4000-8000-000000000002", "operation": {"register": {"_0": {"providerConfigId": "AAAA0000-0000-4000-8000-000000000001", "token": "00abff"}}}},
+      {"id": "11110000-0000-4000-8000-000000000003", "operation": {"claim": {"_0": {"providerConfigId": "AAAA0000-0000-4000-8000-000000000001", "token": "00abff"}, "_1": {"ownershipVersion": 3, "registrationId": "EEEE0000-0000-4000-8000-000000000002", "registrationVersion": 5}}}},
+      {"id": "11110000-0000-4000-8000-000000000004", "operation": {"invalidateRegistration": {}}}
+    ]
   }
 }

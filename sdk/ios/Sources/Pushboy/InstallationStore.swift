@@ -25,6 +25,7 @@ final class InstallationStore: @unchecked Sendable {
         self.file = file
         do {
             state = try JSONDecoder().decode(InstallationState.self, from: Data(contentsOf: file))
+            (state.confirmedPermission, state.confirmedEndpoint) = (nil, nil)
         } catch let error where error is DecodingError || (error as? CocoaError)?.code == .fileReadNoSuchFile {
             state = InstallationState()
             try save(state)
@@ -43,10 +44,6 @@ final class InstallationStore: @unchecked Sendable {
             state = next
             return value
         }
-    }
-
-    func isPending(_ request: Request) -> Bool {
-        read { state in state.pending.contains { $0.id == request.operationId } }
     }
 
     func resolve<Value>(_ request: Request, _ change: (inout InstallationState) throws -> Value) throws -> Value? {

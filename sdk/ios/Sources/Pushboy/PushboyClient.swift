@@ -1,19 +1,21 @@
 import Foundation
 
 public final class PushboyClient: Sendable {
+    private let providerConfigId: UUID
     private let hasProof: Bool
     private let claim: FileClaim
     private let store: InstallationStore
     private let synchronizer: Synchronizer
 
     public init(
-        publicAppKey: String, storageDirectory: URL? = nil,
+        publicAppKey: String, providerConfigId: UUID, storageDirectory: URL? = nil,
         proof: BackendProof? = nil, transport: @escaping Transport
     ) throws {
         guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120 else { throw PushboyError.invalidInput }
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
         claim = try FileClaim(file)
         store = try InstallationStore(file)
+        self.providerConfigId = providerConfigId
         hasProof = proof != nil
         synchronizer = Synchronizer(publicAppKey: publicAppKey, store: store, proof: proof, transport: transport)
     }
@@ -22,6 +24,8 @@ public final class PushboyClient: Sendable {
     public var owner: Installation? { store.read(\.confirmedOwner) }
     public var isIdentified: Bool { store.read(\.isIdentified) }
     public var isRevoked: Bool { store.read(\.revocation) != nil }
+    public var registration: Registration? { store.read(\.registration) }
+    public var notificationPermission: NotificationPermission? { store.read(\.permission) }
     public var pendingCount: Int { store.read(\.pending.count) }
 
     public func identify(namespace: String, externalId: String) throws {
@@ -52,6 +56,21 @@ public final class PushboyClient: Sendable {
             }
             state.setMembership(topic, subscribed: subscribed)
         }
+    }
+
+    public func didRegisterForRemoteNotifications(deviceToken: Data) throws {
+        guard (1...2048).contains(deviceToken.count) else { throw PushboyError.invalidInput }
+        let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        let endpoint = APNsEndpoint(providerConfigId: providerConfigId, token: token)
+        try change { $0.register(endpoint) }
+    }
+
+    public func invalidateRegistration() throws {
+        try change { $0.invalidateRegistration() }
+    }
+
+    public func updateNotificationPermission(_ permission: NotificationPermission) throws {
+        try change { $0.updatePermission(permission) }
     }
 
     public func revoke() throws {
