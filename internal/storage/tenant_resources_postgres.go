@@ -339,6 +339,7 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE devices
 		SET retired_at = COALESCE(retired_at, clock_timestamp()),
+		    mobile_enrollment_id = NULL, mobile_credential_hash = NULL,
 		    installation_created_at = NULL, last_seen_at = NULL, last_ownership_operation_id = NULL,
 		    os = NULL, os_version = NULL, app_version = NULL, locale = NULL, timezone = NULL,
 		    notification_permission = NULL, location_latitude = NULL, location_longitude = NULL,
@@ -442,8 +443,11 @@ func (s *PostgresStore) GetTenantTopic(ctx context.Context, tenantID uuid.UUID, 
 	return topic, nil
 }
 
-func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID) ([]Topic, error) {
-	rows, err := s.db.QueryContext(ctx, tenantTopicsQuery+` ORDER BY t.id`, tenantID)
+func (s *PostgresStore) ListTenantTopics(ctx context.Context, tenantID uuid.UUID, query TopicListQuery) ([]Topic, error) {
+	rows, err := s.db.QueryContext(ctx, tenantTopicsQuery+`
+		AND ($2::text IS NULL OR t.id > $2)
+		ORDER BY t.id
+		LIMIT NULLIF($3::int, 0)`, tenantID, query.AfterID, query.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant topics: %w", err)
 	}

@@ -1,0 +1,46 @@
+[
+  {
+    "sender": "backend", "method": "PUT", "path": "/v1/mobile-app",
+    "body": {"enabled": true},
+    "status": 200, "reply": {"publicAppKey": "$app", "enabled": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$installation",
+    "body": {"operationId": "$enroll", "os": "ios"},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1, "kind": "anonymous"}
+  },
+  {
+    "sender": "backend", "method": "PUT", "path": "/v1/mobile-app",
+    "body": {"enabled": false},
+    "status": 200, "reply": {"publicAppKey": "$app", "enabled": false}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 503, "reply": {"code": "retry"}
+  },
+  {
+    "sender": "backend", "method": "PUT", "path": "/v1/mobile-app",
+    "body": {"enabled": true},
+    "status": 200, "reply": {"publicAppKey": "$app", "enabled": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}
+  },
+  {
+    "sender": "backend", "method": "DELETE", "path": "/v1/devices/$installation/mobile-credential",
+    "status": 204
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$installation/push-registration",
+    "body": {"operationId": "$confirm", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationId": "$registration", "expectedRegistrationVersion": 1},
+    "status": 410, "reply": {"code": "installation_gone"}
+  },
+  {
+    "method": "PUT", "path": "/v1/mobile/devices/$next",
+    "body": {"operationId": "$enrollNext", "os": "ios"},
+    "status": 201, "reply": {"id": "$next", "uid": "$nextGuest", "ownershipVersion": 1, "kind": "anonymous"}
+  }
+]

@@ -1,2 +1,6 @@
 #!/bin/sh
-exec make check
+set -e
+make check
+git diff --cached --quiet -- sdk/ios ||
+  git diff --cached --quiet MERGE_HEAD -- sdk/ios 2>/dev/null ||
+  make check-ios

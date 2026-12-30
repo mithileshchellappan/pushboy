@@ -4,14 +4,17 @@ set -euo pipefail
 samples() {
   local side=$1 scenario=$2 arrival i
   local waves=("$3" "$4" "$5" "$3")
+  if [[ ${rounds:-4} == 8 ]]; then waves+=("${waves[@]}"); fi
   local arrivals=("$scenario")
   if [[ $scenario == pr || $scenario == calibration ]]; then arrivals=(mixed fixed); fi
   for arrival in "${arrivals[@]}"; do
     for i in "${!waves[@]}"; do
-      local wave=${waves[i]}
+      local wave=${waves[i]} late=10
+      if [[ $arrival == mixed && $side == base ]]; then late=${base_late[i]:-10}; fi
+      if [[ $arrival == mixed && $side == head ]]; then late=${head_late[i]:-10}; fi
       if [[ $side == head && $arrival == fixed ]]; then wave=${fixed_wave:-$wave}; fi
-      printf '{"arrival":"%s","round":%d,"side":"%s","offset_ms":500,"late_ack_ms":1,"accepted_per_second":10,"peak_rss_kib":400,"diagnostics":null,"metrics":{"completed":110,"drain":10,"enrollment_p95":1,"enrollment_p99":2,"first":1,"late_completed":10,"late_first":1,"late_last":10,"publish_ack":1,"wave":%s}}\n' \
-        "$arrival" "$((i+1))" "$side" "$wave"
+      printf '{"arrival":"%s","round":%d,"side":"%s","offset_ms":500,"late_ack_ms":1,"accepted_per_second":10,"peak_rss_kib":400,"diagnostics":null,"metrics":{"completed":110,"drain":10,"enrollment_p95":1,"enrollment_p99":2,"first":1,"late_completed":%s,"late_first":1,"late_last":10,"publish_ack":1,"wave":%s}}\n' \
+        "$arrival" "$((i+1))" "$side" "$late" "$wave"
     done
   done
 }
@@ -23,18 +26,28 @@ compare() {
     --arg base_sha base --arg head_sha "$1" --arg scenario "$scenario" --argjson rounds "${rounds:-4}" -f scripts/perf/compare.jq
 }
 
+expect_status() {
+  local expected=$1 status=0
+  shift
+  output=$(compare "$@" 2>&1) || status=$?
+  if ((status != expected)); then
+    echo "Expected $expected, got $status: $output" >&2
+    exit 1
+  fi
+}
+
 compare head 10 20 100 | grep '"metric":"wave".*"result":"pass"'
 compare base 11 21 101 | grep '"metric":"wave".*"result":"calibration"'
-if output=$(compare head 11 20 101 2>&1); then exit 1; fi
+expect_status 5 head 11 20 101
 grep -q '"result":"inconclusive"' <<<"$output"
 if output=$(compare head 11 21 101 2>&1); then exit 1; fi
 grep -q '"result":"slower in every pair"' <<<"$output"
 compare head 11 21 101 pr | grep '"metric":"wave".*"result":"review"'
-if output=$(compare head 20 30 95 pr 2>&1); then exit 1; fi
+expect_status 42 head 20 30 95 pr
 grep -q '"result":"inconclusive"' <<<"$output"
-if output=$(compare head 20 30 110 pr 2>&1); then exit 1; fi
+expect_status 5 head 20 30 110 pr
 grep -q '"result":"slower in every pair"' <<<"$output"
-if output=$(compare head 20 null 110 pr 2>&1); then exit 1; fi
+expect_status 5 head 20 null 110 pr
 grep -q 'invalid latency' <<<"$output"
 if output=$(compare base 10 20 100 pr 2>&1); then exit 1; fi
 grep -q 'distinct commits' <<<"$output"
@@ -55,10 +68,38 @@ if output=$(fixed_wave=1 compare head 20 30 110 pr 2>&1); then exit 1; fi
 grep -q '"arrival":"mixed","metric":"wave".*"result":"slower in every pair"' <<<"$output"
 grep -q '"arrival":"fixed","metric":"wave".*"result":"pass"' <<<"$output"
 
+fixed_wave=120 expect_status 5 head 20 30 95 pr
+grep -q '"arrival":"mixed","metric":"wave".*"result":"inconclusive"' <<<"$output"
+grep -q '"arrival":"fixed","metric":"wave".*"result":"slower in every pair"' <<<"$output"
+
+replay_127() {
+  local base_late=(1621 1809 1920 2143 4860 4349 2878 3556)
+  local head_late=(1829 2228 2097 1791 3197 2398 4536 4822)
+  local rounds=4
+  expect_status 42 head 10 20 100 pr
+  rounds=8
+  expect_status 5 head 10 20 100 pr
+  jq -Rne '[inputs | fromjson? | objects] | length == 20 and
+    any(.[]; .arrival == "mixed" and .metric == "late_completed" and .result == "blocked" and
+      .base_ms == 2510.5 and .gate_base_ms == 1864.5 and .median_change_ms == 192.5 and
+      .paired_ms == [208,419,177,-352,-1663,-1951,1658,1266])' <<<"$output" >/dev/null
+  compare base 10 20 100 calibration | jq -se 'length == 21 and all(.[:-1][]; .result == "calibration")' >/dev/null
+  head_late=("${head_late[@]:0:4}" "${base_late[@]:4}")
+  compare head 10 20 100 pr | jq -se 'length == 21 and last == true and
+    all(.[:-1][]; (.paired_ms | length) == 8 and .result == "pass")' >/dev/null
+  base_late=(100 100 100 100 20 20 20 20)
+  head_late=(110 110 110 90 26 26 26 26)
+  expect_status 5 head 10 20 100 pr
+  grep -q '"base_ms":60,"gate_base_ms":60,.*"median_change_ms":6,"result":"blocked"' <<<"$output"
+  mutation='s/"round":8/"round":5/' expect_status 5 head 10 20 100 pr
+  grep -q 'Unpaired results' <<<"$output"
+}
+replay_127
+
 for mutation in '1d' 's/"fixed"/"mixed"/' 's/"round":2/"round":1/' 's/"first":1,//' \
   's/"first":1/"first":-1/' 's/"diagnostics":null/"diagnostics":{}/' 's/"offset_ms":500/"offset_ms":499/' \
   's/"offset_ms":500/"offset_ms":null/' 's/"accepted_per_second":10/"accepted_per_second":0/'; do
-  if compare head 10 20 100 pr >/dev/null 2>&1; then echo "Accepted malformed sample: $mutation"; exit 1; fi
+  expect_status 5 head 20 30 95 pr
 done
 unset mutation
 
