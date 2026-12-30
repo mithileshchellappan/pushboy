@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
@@ -49,6 +50,25 @@ func (w *Worker[T]) SetOnSettled(fn func(T)) {
 }
 
 func (w *Worker[T]) Start(ctx context.Context) {
+	w.receive(ctx, w.handle)
+}
+
+func (w *Worker[T]) StartShared(ctx context.Context, limit int) {
+	var active sync.WaitGroup
+	slots := make(chan struct{}, max(1, limit))
+	w.receive(ctx, func(ctx context.Context, delivery pipeline.Delivery[T]) {
+		slots <- struct{}{}
+		active.Add(1)
+		go func() {
+			defer active.Done()
+			defer func() { <-slots }()
+			w.handle(ctx, delivery)
+		}()
+	})
+	active.Wait()
+}
+
+func (w *Worker[T]) receive(ctx context.Context, handle func(context.Context, pipeline.Delivery[T])) {
 	for {
 		delivery, err := w.queue.Receive(ctx)
 		if err != nil {
@@ -59,14 +79,18 @@ func (w *Worker[T]) Start(ctx context.Context) {
 			continue
 		}
 
-		item := delivery.Get()
-		if w.onStart != nil && delivery.Attempt() == 1 {
-			w.onStart(item)
-		}
-		err = w.process(ctx, item)
-		if w.settle(ctx, delivery, err) && w.onSettled != nil {
-			w.onSettled(item)
-		}
+		handle(ctx, delivery)
+	}
+}
+
+func (w *Worker[T]) handle(ctx context.Context, delivery pipeline.Delivery[T]) {
+	item := delivery.Get()
+	if w.onStart != nil && delivery.Attempt() == 1 {
+		w.onStart(item)
+	}
+	err := w.process(ctx, item)
+	if w.settle(ctx, delivery, err) && w.onSettled != nil {
+		w.onSettled(item)
 	}
 }
 
@@ -82,6 +106,9 @@ func (w *Worker[T]) settle(ctx context.Context, delivery pipeline.Delivery[T], c
 
 	log.Printf("%s error (delivery=%s attempt=%d): %v", w.role, delivery.ID(), delivery.Attempt(), cause)
 	if ctx.Err() != nil || errors.Is(cause, pipeline.ErrClosed) {
+		if local, ok := delivery.(interface{ ReleaseLocal() }); ok {
+			local.ReleaseLocal()
+		}
 		return true
 	}
 	nackCtx, cancel := context.WithTimeout(ctx, deliveryNackTimeout)

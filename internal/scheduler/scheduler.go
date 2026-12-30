@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
@@ -362,6 +363,17 @@ func (s *Scheduler) runScheduled(ctx context.Context) {
 	}
 }
 
+func pushJobItem(job storage.PublishJob) model.JobItem {
+	return model.JobItem{
+		ID:       job.ID,
+		TenantID: job.TenantID,
+		JobType:  model.JobTypePush,
+		Payload:  job.Payload,
+		TopicID:  job.TopicID,
+		UserID:   job.UserID,
+	}
+}
+
 func (s *Scheduler) processScheduledJobs(ctx context.Context) (bool, error) {
 	progress := false
 	for {
@@ -377,27 +389,24 @@ func (s *Scheduler) processScheduledJobs(ctx context.Context) (bool, error) {
 		}
 		progress = true
 
+		blocked := make(map[uuid.UUID]bool)
 		for _, job := range jobs {
-			jobItem := model.JobItem{
-				ID:       job.ID,
-				TenantID: job.TenantID,
-				JobType:  model.JobTypePush,
-				Payload:  job.Payload,
-				TopicID:  job.TopicID,
-				UserID:   job.UserID,
+			if blocked[job.TenantID] {
+				continue
 			}
-
-			if err := s.jobPipeline.TrySubmitWithID(ctx, job.ID, jobItem); err != nil {
+			if err := s.jobPipeline.TrySubmitWithID(ctx, job.ID, pushJobItem(job)); err != nil {
 				if s.stopping(ctx) {
 					return false, nil
 				}
-				if !errors.Is(err, pipeline.ErrFull) {
-					log.Printf("Scheduled push queue offer (job=%s): %v", job.ID, err)
+				if errors.Is(err, pipeline.ErrFull) {
+					blocked[job.TenantID] = true
+					continue
 				}
+				log.Printf("Scheduled push queue offer (job=%s): %v", job.ID, err)
 				return true, nil
 			}
 		}
-		if len(jobs) < storage.ScheduledJobsBatchLimit {
+		if len(blocked) > 0 || len(jobs) < storage.ScheduledJobsBatchLimit {
 			return true, nil
 		}
 	}
@@ -431,22 +440,32 @@ func (s *Scheduler) recoverTenantPushJobs(ctx context.Context, minAge time.Durat
 		}
 		return
 	}
+	blocked := make(map[uuid.UUID]bool)
+	var pending []model.JobItem
 	for _, job := range jobs {
 		if s.stopping(ctx) {
 			return
 		}
-		jobItem := model.JobItem{
-			ID:       job.ID,
-			TenantID: job.TenantID,
-			JobType:  model.JobTypePush,
-			Payload:  job.Payload,
-			TopicID:  job.TopicID,
-			UserID:   job.UserID,
+		item := pushJobItem(job)
+		if !blocked[job.TenantID] {
+			err := s.jobPipeline.submit(ctx, item, false, true)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, pipeline.ErrFull) {
+				return
+			}
+			blocked[job.TenantID] = true
 		}
-		submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
-		err := s.jobPipeline.submit(submitCtx, jobItem, true, true)
-		cancel()
-		if err != nil {
+		pending = append(pending, item)
+	}
+	if len(pending) == 0 {
+		return
+	}
+	submitCtx, cancel := context.WithTimeout(ctx, s.submitTimeout)
+	defer cancel()
+	for _, item := range pending {
+		if s.stopping(submitCtx) || s.jobPipeline.submit(submitCtx, item, true, true) != nil {
 			return
 		}
 	}

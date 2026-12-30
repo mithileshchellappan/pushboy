@@ -4,7 +4,15 @@ Follow the [pull request workflow](https://github.com/mithileshchellappan/pushbo
 
 Link the issue or agreed plan, summarize the change, and record any deviations found and fixed during scope review. Note known limitations and security-sensitive changes.
 
+- Independent review: <reviewer, scope result, deviations and resolutions>
+- Callers: <production entry points and checks for duplicate or test-only implementations>
+- Failure and concurrency: <affected paths and tests, or explain why they do not apply>
+- Markdown: <for each new Markdown path, why an existing owner cannot cover it>
+
 ## Verification
+
+- Bug fix: <yes or no>
+- Reproduction: <full base SHA> `<command>` failed with <observed failure before the fix>
 
 Give the full tested commit SHA, the commands you ran, and the observed results. For a docs-only change, identify the instructions and links you checked. Omit secrets, device tokens, database URLs, production payloads, and real user data.
 

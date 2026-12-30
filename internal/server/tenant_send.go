@@ -15,6 +15,11 @@ import (
 )
 
 type tenantStore interface {
+	SetMobileEnabled(context.Context, storage.ServerKeyAccess, bool) error
+	RevokeMobileCredential(context.Context, storage.ServerKeyAccess, uuid.UUID) error
+	MobileInstallation(context.Context, storage.MobileAccess, uuid.UUID, *string) (storage.MobileInstallation, bool, error)
+	GetMobilePushRegistration(context.Context, storage.MobileAccess) (storage.TenantPushRegistration, error)
+	RegisterMobilePush(context.Context, storage.MobileAccess, storage.TenantPushRegistrationChange, *storage.TenantPushClaim) (storage.TenantPushRegistration, error)
 	EnrollInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationObservations, *uuid.UUID) (storage.TenantInstallation, bool, error)
 	IdentifyInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange, storage.InstallationIdentification) (storage.TenantInstallation, error)
 	LogoutInstallation(context.Context, uuid.UUID, uuid.UUID, storage.InstallationOwnershipChange) (storage.TenantInstallation, error)
@@ -27,10 +32,10 @@ type tenantStore interface {
 	GetLiveActivitySetting(context.Context, uuid.UUID, uuid.UUID, string) (storage.TenantLiveActivitySetting, error)
 	UpdateLiveActivitySetting(context.Context, uuid.UUID, uuid.UUID, string, storage.TenantLiveActivitySettingChange) (storage.TenantLiveActivitySetting, error)
 	CreateTenantTopic(context.Context, uuid.UUID, string, string) (storage.Topic, error)
-	ListTenantTopics(context.Context, uuid.UUID) ([]storage.Topic, error)
+	ListTenantTopics(context.Context, uuid.UUID, storage.TopicListQuery) ([]storage.Topic, error)
 	GetTenantTopic(context.Context, uuid.UUID, string) (storage.Topic, error)
 	DeleteTenantTopic(context.Context, uuid.UUID, string) error
-	ListTenantTopicMemberships(context.Context, uuid.UUID, uuid.UUID) ([]storage.TenantTopicMembership, error)
+	ListTenantTopicMemberships(context.Context, uuid.UUID, uuid.UUID, storage.TopicListQuery) ([]storage.TenantTopicMembership, error)
 	SetTenantTopicMembership(context.Context, uuid.UUID, uuid.UUID, string, string, bool) error
 	ListTenantUserNotifications(context.Context, uuid.UUID, uuid.UUID, storage.NotificationListQuery) ([]storage.PublishJob, error)
 	ListTenantUserPushRegistrations(context.Context, uuid.UUID, uuid.UUID) ([]storage.TenantUserPushRegistration, error)
