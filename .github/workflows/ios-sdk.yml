@@ -94,6 +94,9 @@ jobs:
   server:
     name: Random histories on the server
     runs-on: ubuntu-latest
+    container:
+      image: swift:6.0
+      options: --user 1001
     timeout-minutes: 20
     services:
       postgres:
@@ -102,15 +105,13 @@ jobs:
           POSTGRES_USER: pushboy_test
           POSTGRES_PASSWORD: pushboy_test
           POSTGRES_DB: pushboy_test
-        ports:
-          - 5432:5432
         options: >-
           --health-cmd "pg_isready -U pushboy_test -d pushboy_test"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
     env:
-      PUSHBOY_TEST_DATABASE_URL: postgres://pushboy_test:pushboy_test@127.0.0.1:5432/pushboy_test?sslmode=disable
+      PUSHBOY_TEST_DATABASE_URL: postgres://pushboy_test:pushboy_test@postgres:5432/pushboy_test?sslmode=disable
     steps:
       - uses: actions/checkout@v6
         with:

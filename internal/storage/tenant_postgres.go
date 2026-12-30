@@ -128,7 +128,7 @@ type keyManagementAuthorization struct {
 func lockKeyManagement(ctx context.Context, tx *sql.Tx, actor ServerKeyAccess) (keyManagementAuthorization, error) {
 	var access keyManagementAuthorization
 	var disabled bool
-	err := tx.QueryRowContext(ctx, `SELECT disabled_at IS NOT NULL FROM tenants WHERE id = $1 FOR UPDATE`, actor.TenantID).Scan(&disabled)
+	err := tx.QueryRowContext(ctx, `SELECT disabled_at IS NOT NULL FROM tenants WHERE id = $1 FOR NO KEY UPDATE`, actor.TenantID).Scan(&disabled)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && disabled {
 		return access, ErrInvalidServerKey
 	}

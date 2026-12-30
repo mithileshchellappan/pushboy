@@ -34,7 +34,7 @@ func (s *PostgresStore) ClaimPush(ctx context.Context, tenantID, deviceID uuid.U
 		claim.Source.RegistrationVersion < 1 || claim.Source.OwnershipVersion < 1 {
 		return TenantPushRegistration{}, ErrInvalidTenantResource
 	}
-	return s.registerPush(ctx, tenantID, deviceID, change, &claim)
+	return s.registerPush(ctx, tenantID, deviceID, change, &claim, nil)
 }
 
 func checkPushEndpointBinding(ctx context.Context, tx *sql.Tx, tenantID, deviceID, providerConfigID uuid.UUID, fingerprint []byte, token string) error {
@@ -63,18 +63,22 @@ func checkPushEndpointBinding(ctx context.Context, tx *sql.Tx, tenantID, deviceI
 	return ErrPushRegistrationConflict
 }
 
-func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targetID, providerConfigID uuid.UUID, claim TenantPushClaim) (uuid.UUID, error) {
+func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targetID, providerConfigID uuid.UUID, claim TenantPushClaim, mobile *MobileAccess) (uuid.UUID, error) {
 	var targetOwner uuid.UUID
 	var sourceID, sourceOwner uuid.NullUUID
 	err := tx.QueryRowContext(ctx, `
 		SELECT d.user_uid, source.id, source.user_uid
 		FROM devices d
 		LEFT JOIN tokens t ON t.tenant_id = d.tenant_id AND t.registration_id = $3
-		  AND t.provider_config_id = $4 AND t.superseded_at IS NULL AND NOT t.is_deleted
+		  AND t.provider_config_id = $4 AND t.registration_version = $5
 		LEFT JOIN devices source ON source.tenant_id = t.tenant_id AND source.id = t.device_id
+		  AND t.superseded_at IS NULL AND NOT t.is_deleted
 		WHERE d.tenant_id = $1 AND d.id = $2
-	`, tenantID, targetID, claim.Source.RegistrationID, providerConfigID).Scan(&targetOwner, &sourceID, &sourceOwner)
+	`, tenantID, targetID, claim.Source.RegistrationID, providerConfigID, claim.Source.RegistrationVersion).Scan(&targetOwner, &sourceID, &sourceOwner)
 	if errors.Is(err, sql.ErrNoRows) {
+		if mobile != nil {
+			return uuid.Nil, ErrTenantInstallationRetired
+		}
 		return uuid.Nil, Errors.NotFound
 	}
 	if err != nil {
@@ -86,7 +90,7 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, user_uid, ownership_version, origin, retired_at IS NOT NULL
+		SELECT id, user_uid, ownership_version, origin, retired_at IS NOT NULL, mobile_credential_hash
 		FROM devices
 		WHERE tenant_id = $1 AND ((id = $2 AND user_uid = $4) OR (id = $3 AND user_uid = $5))
 		ORDER BY id FOR UPDATE
@@ -97,15 +101,22 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 	defer rows.Close()
 	targetFound := false
 	var eligibleSourceID uuid.UUID
+	var sourceErr error
 	for rows.Next() {
 		var id, owner uuid.UUID
 		var ownershipVersion int64
 		var origin string
 		var retired bool
-		if err := rows.Scan(&id, &owner, &ownershipVersion, &origin, &retired); err != nil {
+		var hash []byte
+		if err := rows.Scan(&id, &owner, &ownershipVersion, &origin, &retired, &hash); err != nil {
 			return uuid.Nil, fmt.Errorf("read locked push claim installation: %w", err)
 		}
 		if id == targetID {
+			if mobile != nil {
+				if err := verifyMobileCredential(hash, mobile.CredentialHash, nil); err != nil {
+					return uuid.Nil, err
+				}
+			}
 			if err := checkPushRegistrationDevice(origin, retired, nil); err != nil {
 				return uuid.Nil, err
 			}
@@ -115,6 +126,10 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 			targetFound = true
 		} else if (origin == "registered" || owner == targetOwner) && !retired && users[owner] != "" &&
 			ownershipVersion == claim.Source.OwnershipVersion {
+			if mobile != nil && verifyMobileCredential(hash, mobile.SourceHash, nil) != nil {
+				sourceErr = ErrMobileAccess
+				continue
+			}
 			eligibleSourceID = id
 		}
 	}
@@ -124,7 +139,7 @@ func lockPushClaimInstallations(ctx context.Context, tx *sql.Tx, tenantID, targe
 	if !targetFound {
 		return uuid.Nil, ErrPushRegistrationConflict
 	}
-	return eligibleSourceID, nil
+	return eligibleSourceID, sourceErr
 }
 
 func invalidatePushClaimSource(ctx context.Context, tx *sql.Tx, tenantID, deviceID, providerConfigID uuid.UUID, source TenantPushClaimSource, fingerprint []byte, token string) error {

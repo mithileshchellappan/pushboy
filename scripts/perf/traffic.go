@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +25,7 @@ type campaign struct {
 	start, due, first, last, outcome, completed time.Time
 	acknowledged                                time.Duration
 	seen                                        []bool
-	count, retried, failed                      int
+	count, retried, failed, unknown             int
 }
 
 var (
@@ -47,33 +50,20 @@ func provider(w http.ResponseWriter, r *http.Request) {
 	if job == nil || arrival.Before(job.due) || r.ProtoMajor != 2 || r.Method != "POST" || r.Header.Get("apns-topic") != fmt.Sprintf("com.test.perf%d", job.tenant) {
 		log.Fatal("unexpected provider request")
 	}
-	token := strings.TrimPrefix(r.URL.Path, "/3/device/")
-	var tenant, n int
-	if len(token) != 64 {
-		log.Fatal("invalid provider token")
-	}
-	_, err := fmt.Sscanf(token, "%08x%056x", &tenant, &n)
-	check(err)
-	if job.topic == "new" {
-		n -= 1 << 31
-	}
-	if tenant != job.tenant || n < 1 || n > job.expected || job.seen[n-1] {
-		log.Fatalf("wrong or duplicate recipient on %s", job.name)
-	}
-	if job.name == "errors" && n <= 10 && job.retried&(1<<n) == 0 {
-		job.retried |= 1 << n
+	switch job.record(r.RequestURI) {
+	case http.StatusTooManyRequests:
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
-	}
-	job.seen[n-1] = true
-	job.outcome = time.Now()
-	if job.name == "errors" && n >= 11 && n <= 20 {
-		job.failed++
+	case http.StatusGone:
 		w.WriteHeader(http.StatusGone)
 		_, _ = fmt.Fprintf(w, `{"reason":"Unregistered","timestamp":%d}`, time.Now().UnixMilli())
 		return
+	case 0:
+		panic(http.ErrAbortHandler)
+	case http.StatusOK:
+	default:
+		log.Fatalf("wrong or duplicate recipient on %s", job.name)
 	}
-	job.count++
 	job.last = job.outcome
 	if job.count == 1 {
 		job.first = job.last
@@ -86,6 +76,48 @@ func provider(w http.ResponseWriter, r *http.Request) {
 	}
 	once.Do(func() { close(started) })
 	w.WriteHeader(http.StatusOK)
+}
+
+func (j *campaign) record(path string) int {
+	token, ok := strings.CutPrefix(path, "/3/device/")
+	if !ok || len(token) != 64 {
+		return http.StatusBadRequest
+	}
+	value, err := strconv.ParseUint(token[56:], 16, 32)
+	if err != nil || token != fmt.Sprintf("%08x%056x", j.tenant, value) {
+		return http.StatusBadRequest
+	}
+	n := int(value)
+	if j.topic == "new" {
+		n -= 1 << 31
+	}
+	if j.name == "remaining" && n > 10 {
+		if n <= 20 {
+			return http.StatusBadRequest
+		}
+		n -= 10
+	}
+	if n < 1 || n > j.expected || j.seen[n-1] {
+		return http.StatusBadRequest
+	}
+	if j.name == "errors" && n <= 10 && j.retried&(1<<n) == 0 {
+		j.retried |= 1 << n
+		return http.StatusTooManyRequests
+	}
+	j.seen[n-1] = true
+	j.outcome = time.Now()
+	if j.name == "errors" {
+		if n >= 11 && n <= 20 {
+			j.failed++
+			return http.StatusGone
+		}
+		if n == 21 {
+			j.unknown++
+			return 0
+		}
+	}
+	j.count++
+	return http.StatusOK
 }
 
 func publish(tenant int, topic, title string, count int, due time.Time) *campaign {
@@ -136,17 +168,31 @@ func enroll(route, topicID string, i int) {
 	}
 }
 
-func verify(db *sql.DB, j *campaign) {
-	var job struct {
-		ID, Status                                                         string
-		CompletedAt                                                        string
-		TotalCount, SuccessCount, FailureCount, UnknownCount, SkippedCount int
+type jobResult struct {
+	ID, Status                                                         string
+	CompletedAt                                                        string
+	TotalCount, SuccessCount, FailureCount, UnknownCount, SkippedCount int
+}
+
+func (j *campaign) reconciled(job jobResult) bool {
+	var failures, unknown, retried int
+	if j.name == "errors" {
+		failures, unknown, retried = 10, 1, (1<<11)-2
 	}
+	return job.ID == j.id && job.Status == "COMPLETED" && !j.completed.Before(j.outcome.Truncate(time.Microsecond)) &&
+		job.TotalCount == j.expected && job.SuccessCount == j.count && job.FailureCount == failures && job.UnknownCount == unknown &&
+		job.SkippedCount == 0 && j.failed == failures && j.unknown == unknown && j.retried == retried &&
+		j.count+failures+unknown == j.expected && !slices.Contains(j.seen, false)
+}
+
+func verify(receipts *sql.DB, j *campaign) {
+	var job jobResult
 	deadline := time.Now().Add(4 * time.Minute)
 	if j.expected >= 1000000 {
 		deadline = time.Now().Add(4 * time.Hour)
 	}
 	for {
+		job = jobResult{}
 		check(request(j.tenant, "GET", "notifications/"+j.id, nil, &job))
 		if job.Status == "COMPLETED" {
 			break
@@ -156,13 +202,27 @@ func verify(db *sql.DB, j *campaign) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	var total, receipts, failed int
-	check(db.QueryRow("SELECT count(*), count(*) FILTER (WHERE status='SUCCESS'), count(*) FILTER (WHERE status='FAILED') FROM delivery_receipts WHERE job_id=$1", j.id).Scan(&total, &receipts, &failed))
+	when, err := time.Parse(time.RFC3339Nano, job.CompletedAt)
+	check(err)
 	mu.Lock()
-	defer mu.Unlock()
-	wantFailed := 0
+	j.completed = when
+	if !j.reconciled(job) {
+		log.Fatalf("unreconciled %s: accepted=%d failed=%d unknown=%d expected=%d api=%+v", j.name, j.count, j.failed, j.unknown, j.expected, job)
+	}
+	mu.Unlock()
+	if receipts != nil {
+		verifyReceipts(receipts, j)
+	}
+	fmt.Printf("job %s accepted=%d failed=%d unknown=%d ack_ms=%d first_ms=%d last_ms=%d completed_ms=%d\n", j.name, j.count, j.failed, j.unknown, j.acknowledged.Milliseconds(), j.first.Sub(j.due).Milliseconds(), j.last.Sub(j.due).Milliseconds(), j.completed.Sub(j.due).Milliseconds())
+}
+
+func verifyReceipts(db *sql.DB, j *campaign) {
+	var total, successes, failed, unknown int
+	check(db.QueryRow("SELECT count(*), count(*) FILTER (WHERE status='SUCCESS'), count(*) FILTER (WHERE status='FAILED'), count(*) FILTER (WHERE status='UNKNOWN') FROM delivery_receipts WHERE job_id=$1", j.id).Scan(&total, &successes, &failed, &unknown))
+	if total != j.expected || successes != j.count || failed != j.failed || unknown != j.unknown {
+		log.Fatalf("receipt mismatch on %s: total=%d success=%d failed=%d unknown=%d", j.name, total, successes, failed, unknown)
+	}
 	if j.name == "errors" {
-		wantFailed = 10
 		var invalid, matched int
 		check(db.QueryRow(`
 			SELECT count(*), count(DISTINCT t.id) FILTER (
@@ -171,32 +231,32 @@ func verify(db *sql.DB, j *campaign) {
 			FROM tokens t LEFT JOIN delivery_receipts r
 				ON r.tenant_id = t.tenant_id AND r.token_id = t.id AND r.job_id = $1
 			WHERE t.is_deleted AND t.invalidation_reason = 'provider_invalid_token'`, j.id).Scan(&invalid, &matched))
-		if invalid != wantFailed || matched != wantFailed || j.retried != (1<<11)-2 {
-			log.Fatalf("retry or invalidation mismatch: invalid=%d matched=%d retries=%b", invalid, matched, j.retried)
+		if invalid != j.failed || matched != j.failed {
+			log.Fatalf("invalidation mismatch: invalid=%d matched=%d", invalid, matched)
 		}
 	}
-	when, err := time.Parse(time.RFC3339Nano, job.CompletedAt)
-	check(err)
-	j.completed = when
-	if job.ID != j.id || total != j.expected || job.TotalCount != j.expected || job.SuccessCount != j.expected-wantFailed ||
-		job.FailureCount != wantFailed || job.UnknownCount+job.SkippedCount != 0 || receipts != j.count ||
-		failed != j.failed || receipts != job.SuccessCount || failed != job.FailureCount || j.completed.Before(j.outcome.Truncate(time.Microsecond)) {
-		log.Fatalf("unreconciled %s db=%d mock=%d failed=%d want=%d", j.name, receipts, j.count, failed, j.expected)
-	}
-	fmt.Printf("job %s accepted=%d failed=%d ack_ms=%d first_ms=%d last_ms=%d completed_ms=%d\n", j.name, j.count, j.failed, j.acknowledged.Milliseconds(), j.first.Sub(j.due).Milliseconds(), j.last.Sub(j.due).Milliseconds(), j.completed.Sub(j.due).Milliseconds())
 }
 
-func run(scenario string) {
+func run(scenario string, requireReceipts bool) {
 	db, err := sql.Open("postgres", "postgres://postgres@127.0.0.1/bench?sslmode=disable")
 	check(err)
 	defer func() { _ = db.Close() }()
+	var receipts *sql.DB
+	if requireReceipts {
+		receipts = db
+	}
 	var route string
 	check(db.QueryRow("SELECT id FROM provider_configs WHERE application_id='com.test.perf1'").Scan(&route))
 	ln, err := net.Listen("tcp", "127.0.0.1:8443")
 	check(err)
 	server := http.Server{Handler: http.HandlerFunc(provider), ReadHeaderTimeout: 5 * time.Second}
-	go func() { log.Fatal(server.ServeTLS(ln, "/lab/root.pem", "/lab/keys/test.key")) }()
-	var submits sync.WaitGroup
+	go func() {
+		if err := server.ServeTLS(ln, "/lab/root.pem", "/lab/keys/test.key"); !errors.Is(err, http.ErrServerClosed) {
+			check(err)
+		}
+	}()
+	var submits, arrival sync.WaitGroup
+	var tiny *campaign
 	var jobs []*campaign
 	enrollmentTopic := "all"
 	switch scenario {
@@ -208,6 +268,14 @@ func run(scenario string) {
 	default:
 		jobs = make([]*campaign, 12)
 		due := time.Now().Add(6 * time.Second)
+		if scenario == "fixed" {
+			arrival.Add(1)
+			go func() {
+				defer arrival.Done()
+				time.Sleep(time.Until(due.Add(500 * time.Millisecond)))
+				tiny = publish(3, "all", "late", 100, time.Time{})
+			}()
+		}
 		for i := range jobs {
 			submits.Add(1)
 			go func() { defer submits.Done(); jobs[i] = publish(i%2+1, "burst", fmt.Sprintf("wave%02d", i), 500, due) }()
@@ -234,19 +302,24 @@ func run(scenario string) {
 			}()
 		}
 	}()
-	if scenario == "mixed" {
+	switch scenario {
+	case "fixed":
+		arrival.Wait()
+	case "mixed":
 		select {
 		case <-waveReady:
 		case <-time.After(60 * time.Second):
 			log.Fatal("ten distinct campaigns did not reach the provider")
 		}
-	} else {
+	default:
 		time.Sleep(250 * time.Millisecond)
 	}
-	tiny := publish(3, "all", "late", 100, time.Time{})
-	verify(db, tiny)
+	if tiny == nil {
+		tiny = publish(3, "all", "late", 100, time.Time{})
+	}
+	verify(receipts, tiny)
 	for _, j := range jobs {
-		verify(db, j)
+		verify(receipts, j)
 	}
 	var ack time.Duration
 	first, last, completed := jobs[0].first, jobs[0].last, jobs[0].completed
@@ -269,19 +342,29 @@ func run(scenario string) {
 	enrollments.Wait()
 	slices.Sort(latencies)
 	fmt.Printf("enrollments=%d p95_ms=%d p99_ms=%d\n", len(latencies), latencies[113].Milliseconds(), latencies[118].Milliseconds())
-	verify(db, publish(1, "new", "fresh", len(latencies), time.Time{}))
-	verify(db, publish(3, "all", "errors", 100, time.Time{}))
-	data, err := json.Marshal(map[string]int64{
-		"publish_ack":    ack.Milliseconds(),
-		"first":          first.Sub(jobs[0].due).Milliseconds(),
-		"wave":           last.Sub(jobs[0].due).Milliseconds(),
-		"drain":          last.Sub(first).Milliseconds(),
-		"completed":      completed.Sub(jobs[0].due).Milliseconds(),
-		"late_first":     tiny.first.Sub(tiny.due).Milliseconds(),
-		"late_last":      tiny.last.Sub(tiny.due).Milliseconds(),
-		"late_completed": tiny.completed.Sub(tiny.due).Milliseconds(),
-		"enrollment_p95": latencies[113].Milliseconds(),
-		"enrollment_p99": latencies[118].Milliseconds(),
+	verify(receipts, publish(1, "new", "fresh", len(latencies), time.Time{}))
+	verify(receipts, publish(3, "all", "errors", 100, time.Time{}))
+	verify(receipts, publish(3, "all", "remaining", 90, time.Time{}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	check(server.Shutdown(ctx))
+	data, err := json.Marshal(map[string]any{
+		"arrival":             scenario,
+		"offset_ms":           tiny.start.Sub(jobs[0].due).Milliseconds(),
+		"accepted_per_second": float64(len(jobs)*jobs[0].expected) / last.Sub(jobs[0].due).Seconds(),
+		"late_ack_ms":         tiny.acknowledged.Milliseconds(),
+		"metrics": map[string]int64{
+			"publish_ack":    ack.Milliseconds(),
+			"first":          first.Sub(jobs[0].due).Milliseconds(),
+			"wave":           last.Sub(jobs[0].due).Milliseconds(),
+			"drain":          last.Sub(first).Milliseconds(),
+			"completed":      completed.Sub(jobs[0].due).Milliseconds(),
+			"late_first":     tiny.first.Sub(tiny.due).Milliseconds(),
+			"late_last":      tiny.last.Sub(tiny.due).Milliseconds(),
+			"late_completed": tiny.completed.Sub(tiny.due).Milliseconds(),
+			"enrollment_p95": latencies[113].Milliseconds(),
+			"enrollment_p99": latencies[118].Milliseconds(),
+		},
 	})
 	check(err)
 	fmt.Println("metrics", string(data))
