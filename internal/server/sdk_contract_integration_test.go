@@ -4,7 +4,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"maps"
@@ -29,6 +31,11 @@ func (ids sdkExchangeIDs) fill(text string) string {
 		}
 		return ids[name]
 	})
+}
+
+func (ids sdkExchangeIDs) secret(installation string) string {
+	digest := sha256.Sum256([]byte(ids.fill(installation)))
+	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
 func (ids sdkExchangeIDs) match(t *testing.T, want, got any) {
@@ -80,9 +87,13 @@ func TestIOSInstallationContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := filepath.Glob("sdk/ios/Tests/PushboyTests/Fixtures/exchanges/*.json")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("find recorded SDK exchanges: %v", err)
+	var files []string
+	for _, folder := range []string{"exchanges", "exchanges/phone"} {
+		recorded, err := filepath.Glob("sdk/ios/Tests/PushboyTests/Fixtures/" + folder + "/*.json")
+		if err != nil || len(recorded) == 0 {
+			t.Fatalf("find recorded SDK %s: %v", folder, err)
+		}
+		files = append(files, recorded...)
 	}
 	if folder := os.Getenv("PUSHBOY_RECORDINGS"); folder != "" {
 		histories, err := filepath.Glob(filepath.Join(folder, "*.json"))
@@ -103,11 +114,11 @@ func TestIOSInstallationContract(t *testing.T) {
 				return []byte("$" + strings.ToLower(strings.ReplaceAll(string(id), "-", "")))
 			})
 			var exchanges []struct {
-				Method, Path string
-				Body         json.RawMessage
-				Status       int
-				Reply        any
-				Delayed      bool
+				Method, Path, Previous string
+				Body                   json.RawMessage
+				Status                 int
+				Reply                  any
+				Delayed                bool
 			}
 			if err := json.Unmarshal(data, &exchanges); err != nil {
 				t.Fatal(err)
@@ -126,13 +137,21 @@ func TestIOSInstallationContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ids := sdkExchangeIDs{"$route": route.ID.String()}
+			ids := sdkExchangeIDs{"$route": route.ID.String(), "$app": tenantID.String()}
 			for _, exchange := range exchanges {
 				if exchange.Delayed {
 					continue
 				}
 				req := httptest.NewRequestWithContext(ctx, exchange.Method, ids.fill(exchange.Path), strings.NewReader(ids.fill(string(exchange.Body))))
 				req.Header.Set("Authorization", "Bearer "+key)
+				if phone, ok := strings.CutPrefix(exchange.Path, "/v1/mobile/devices/"); ok {
+					phone, _, _ = strings.Cut(phone, "/")
+					req.Header.Set("X-Pushboy-App-Key", tenantID.String())
+					req.Header.Set("Authorization", "Bearer "+ids.secret(phone))
+					if exchange.Previous != "" {
+						req.Header.Set("X-Pushboy-Source-Credential", ids.secret(exchange.Previous))
+					}
+				}
 				res := httptest.NewRecorder()
 				router.ServeHTTP(res, req)
 				var reply any

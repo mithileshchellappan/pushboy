@@ -2,6 +2,7 @@ import Foundation
 
 public final class PushboyClient: Sendable {
     private let providerConfigId: UUID
+    private let supports: @Sendable (InstallationOperation) -> Bool
     private let hasProof: Bool
     private let claim: FileClaim
     private let store: InstallationStore
@@ -35,20 +36,23 @@ public final class PushboyClient: Sendable {
     ) throws {
         try self.init(
             publicAppKey: publicAppKey, providerConfigId: providerConfigId, storageDirectory: storageDirectory,
-            sleep: { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }, wakeUps: { AppWakeUps($0) },
-            proof: proof, transport: transport
+            supports: { _ in true }, proof: proof, transport: transport
         )
     }
 
     init(
         publicAppKey: String, providerConfigId: UUID, storageDirectory: URL?,
-        sleep: @escaping Sleep, wakeUps: @escaping WakeUps, proof: BackendProof?, transport: @escaping Transport
+        sleep: @escaping Sleep = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+        wakeUps: @escaping WakeUps = { AppWakeUps($0) },
+        supports: @escaping @Sendable (InstallationOperation) -> Bool, proof: BackendProof?, transport: @escaping Transport
     ) throws {
         guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120 else { throw PushboyError.invalidInput }
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
         claim = try FileClaim(file)
         store = try InstallationStore(file)
+        try store.update { $0.dropChanges(unless: supports) }
         self.providerConfigId = providerConfigId
+        self.supports = supports
         hasProof = proof != nil
         synchronizer = Synchronizer(
             publicAppKey: publicAppKey, store: store, sleep: sleep, wakeUps: wakeUps, proof: proof, transport: transport
@@ -71,7 +75,7 @@ public final class PushboyClient: Sendable {
     /// Signs the installation in to an account. The latest call of this method or ``logout()`` wins.
     ///
     /// `proof` has to approve the login. Until it is approved or refused, the device token and all other changes wait
-    /// too. A refused login leaves the installation signed out, unless it repeats the current account.
+    /// too. A refused login leaves the installation signed out, unless it repeats a login that is already confirmed.
     ///
     /// If another account is signed in, it is signed out first, even if the new login has to wait. The client does not
     /// know about an account that your backend assigned itself, so call ``logout()`` first in that case. Call
@@ -97,7 +101,8 @@ public final class PushboyClient: Sendable {
     /// The unsent topic changes of the account are dropped. Call ``sync()`` afterwards if the logout should not wait
     /// for the pause after an earlier error.
     ///
-    /// - Throws: ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func logout() throws {
         try change { $0.changeOwner(.logout) }
     }
@@ -116,7 +121,8 @@ public final class PushboyClient: Sendable {
     ///   - subscribed: `true` to subscribe, `false` to unsubscribe.
     /// - Throws: ``PushboyError/invalidInput``, ``PushboyError/identificationRequired`` for a private topic without a
     ///   confirmed login, ``PushboyError/proofRequired`` for a private topic if the client has no `proof`,
-    ///   ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    ///   ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func setSubscription(_ topic: Topic, subscribed: Bool) throws {
         try change { state in
             let id: String
@@ -152,14 +158,16 @@ public final class PushboyClient: Sendable {
     ///
     /// An app that keeps push off must not pass the token at its next launch.
     ///
-    /// - Throws: ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func invalidateRegistration() throws {
         try change { $0.invalidateRegistration() }
     }
 
     /// Reports whether the user allows notifications. Call it on every launch and when the permission changes.
     ///
-    /// - Throws: ``PushboyError/revoked`` if the installation is revoked, or a file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, ``PushboyError/revoked`` if the
+    ///   installation is revoked, or a file error.
     public func updateNotificationPermission(_ permission: NotificationPermission) throws {
         try change { $0.updatePermission(permission) }
     }
@@ -168,7 +176,7 @@ public final class PushboyClient: Sendable {
     ///
     /// After the revocation has been sent, ``startNewInstallation()`` enrolls the app again.
     ///
-    /// - Throws: A file error.
+    /// - Throws: ``PushboyError/unsupported`` if the client was created with `apiURL`, or a file error.
     public func revoke() throws {
         try update { $0.revoke() }
     }
@@ -217,7 +225,10 @@ public final class PushboyClient: Sendable {
     }
 
     private func update(_ body: (inout InstallationState) throws -> Void) throws {
-        try store.update(body)
+        try store.update { state in
+            try body(&state)
+            guard state.pending.allSatisfy({ supports($0.operation) }) else { throw PushboyError.unsupported }
+        }
         Task { [synchronizer] in await synchronizer.sendChanges() }
     }
 }

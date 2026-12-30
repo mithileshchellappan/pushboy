@@ -11,6 +11,8 @@ public enum PushboyError: Error, Equatable {
     case invalidResponse
     case timedOut
     case revoked
+    case unavailable
+    case unsupported
 }
 
 public enum NotificationPermission: String, Codable, Sendable {

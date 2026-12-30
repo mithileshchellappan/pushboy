@@ -246,10 +246,10 @@ func loginWhoseReplyWasLostIsUndone(backendRefusesTheRetry: Bool) async throws {
     #expect(await recording.isFinished)
 }
 
-private actor Recording {
+actor Recording {
     private let sandbox = Sandbox()
     private var exchanges: [[String: Any]]
-    private var ids = ["$route": route.text]
+    private(set) var ids = ["$route": route.text]
 
     init(_ name: String) throws {
         let file = try #require(Bundle.module.url(
@@ -260,6 +260,7 @@ private actor Recording {
     }
 
     var isFinished: Bool { exchanges.isEmpty }
+    var next: [String: Any]? { exchanges.first }
 
     nonisolated func client(proof: String? = "mock-proof") throws -> PushboyClient {
         try sandbox.client(proof: { _ in proof }) { request, _ in try await self.respond(to: request) }
@@ -282,7 +283,7 @@ private actor Recording {
         }
     }
 
-    private func send(_ sent: Request.HTTP) throws -> (status: Int, reply: Any?) {
+    func send(_ sent: Request.HTTP) throws -> (status: Int, reply: Any?) {
         let recorded = try #require(exchanges.first, "\(sent.method) \(sent.path) was not recorded")
         exchanges.removeFirst()
         let path = try #require(recorded["path"] as? String)
@@ -301,7 +302,8 @@ private actor Recording {
         case let (recorded as [String], sent as [String]):
             #expect(recorded.count == sent.count)
             for (value, sent) in zip(recorded, sent) { match(value, sent) }
-        case let (name as String, id as String) where name.hasPrefix("$"):
+        case let (name as String, sent as String) where name.hasPrefix("$"):
+            let id = sent.lowercased()
             if ids[name] == nil, !ids.values.contains(id) { ids[name] = id }
             #expect(ids[name] == id, "\(name)")
         default:

@@ -25,7 +25,7 @@ final class Sandbox: Sendable {
     func client(clock: ManualClock, proof: BackendProof? = nil, transport: @escaping Transport) throws -> PushboyClient {
         try PushboyClient(
             publicAppKey: "app", providerConfigId: route, storageDirectory: directory,
-            sleep: clock.sleep, wakeUps: clock.observe, proof: proof, transport: transport
+            sleep: clock.sleep, wakeUps: clock.observe, supports: { _ in true }, proof: proof, transport: transport
         )
     }
 
