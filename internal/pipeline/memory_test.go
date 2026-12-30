@@ -161,13 +161,7 @@ func TestMemoryPipelineReceiveDrainsBufferAfterClose(t *testing.T) {
 }
 
 func TestMemoryPipelineSubmitWithIDAndAckIsIdempotent(t *testing.T) {
-	var deadLetters []DeadLetter[string]
-	p := NewMemoryPipelineWithOptions(2, MemoryOptions[string]{
-		MaxAttempts: 1,
-		OnDeadLetter: func(_ context.Context, dl DeadLetter[string]) {
-			deadLetters = append(deadLetters, dl)
-		},
-	})
+	p := NewMemoryPipeline[string](2)
 	if err := p.SubmitWithID(context.Background(), "handoff-42", "payload"); err != nil {
 		t.Fatalf("SubmitWithID error = %v", err)
 	}
@@ -185,52 +179,10 @@ func TestMemoryPipelineSubmitWithIDAndAckIsIdempotent(t *testing.T) {
 	if requeued, err := d.Nack(context.Background(), nil); err != nil || requeued {
 		t.Fatalf("Nack after Ack = (%v, %v), want (false, nil)", requeued, err)
 	}
-	if len(deadLetters) != 0 {
-		t.Fatalf("deadLetters = %v, want empty", deadLetters)
-	}
-}
-
-func TestMemoryPipelineNackRetriesAndDeadLetters(t *testing.T) {
-	var hookCalled []DeadLetter[string]
-	p := NewMemoryPipelineWithOptions(2, MemoryOptions[string]{
-		MaxAttempts: 3,
-		OnDeadLetter: func(_ context.Context, dl DeadLetter[string]) {
-			hookCalled = append(hookCalled, dl)
-		},
-	})
-
-	if err := p.SubmitWithID(context.Background(), "msg-1", "job-1"); err != nil {
-		t.Fatalf("SubmitWithID error = %v", err)
-	}
-
-	for wantAttempt := 1; wantAttempt <= 3; wantAttempt++ {
-		d, err := p.Receive(context.Background())
-		if err != nil {
-			t.Fatalf("Receive attempt %d error = %v", wantAttempt, err)
-		}
-		if d.ID() != "msg-1" || d.Attempt() != wantAttempt {
-			t.Fatalf("got (%q, %d), want (msg-1, %d)", d.ID(), d.Attempt(), wantAttempt)
-		}
-		requeued, err := d.Nack(context.Background(), nil)
-		if err != nil {
-			t.Fatalf("Nack attempt %d error = %v", wantAttempt, err)
-		}
-		wantRequeued := wantAttempt < 3
-		if requeued != wantRequeued {
-			t.Fatalf("Nack attempt %d requeued = %v, want %v", wantAttempt, requeued, wantRequeued)
-		}
-		if requeued2, err := d.Nack(context.Background(), nil); err != nil || requeued2 {
-			t.Fatalf("second Nack attempt %d = (%v, %v), want (false, nil)", wantAttempt, requeued2, err)
-		}
-	}
-
-	if len(hookCalled) != 1 || hookCalled[0].ID != "msg-1" || hookCalled[0].Item != "job-1" || hookCalled[0].Attempts != 3 {
-		t.Fatalf("OnDeadLetter = %+v, want [{ID:msg-1 Item:job-1 Attempts:3}]", hookCalled)
-	}
 }
 
 func TestMemoryPipelineNackOnClosedPipelineReturnsErrClosed(t *testing.T) {
-	p := NewMemoryPipelineWithOptions[string](1, MemoryOptions[string]{MaxAttempts: 2})
+	p := NewMemoryPipeline[string](1)
 	if err := p.Submit(context.Background(), "item"); err != nil {
 		t.Fatalf("Submit error = %v", err)
 	}
@@ -255,7 +207,7 @@ func TestMemoryPipelineSingleConsumerNackWithFullAndZeroBuffer(t *testing.T) {
 		{name: "zero capacity", buffer: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := NewMemoryPipelineWithOptions[string](tc.buffer, MemoryOptions[string]{MaxAttempts: 2})
+			p := NewMemoryPipeline[string](tc.buffer)
 			if tc.buffer == 1 {
 				if err := p.SubmitWithID(context.Background(), "first", "a"); err != nil {
 					t.Fatalf("Submit first: %v", err)

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -50,7 +51,7 @@ func (s *privateLAHTTPStore) GetPrivateLADispatch(_ context.Context, tenant uuid
 		return nil, storage.Errors.NotFound
 	}
 	return &storage.LiveActivityDispatch{ID: dispatchID, Action: model.LiveActivityActionStart, Status: "COMPLETED",
-		TotalCount: 2, FailureCount: 2, SkippedCount: 1, UnknownCount: 1}, nil
+		TotalCount: 10, SuccessCount: 1, FailureCount: 9, SkippedCount: 2, UnknownCount: 3}, nil
 }
 
 func (s *privateLAHTTPStore) BindPrivateLAUpdate(_ context.Context, req storage.PrivateLAUpdateBinding) (storage.PrivateLAUpdateBindingResult, error) {
@@ -122,8 +123,10 @@ func TestPrivateLiveActivityRoutes(t *testing.T) {
 		}
 	}
 	result := request(http.MethodGet, base+"/dispatches/"+store.dispatch.String(), "", "", []string{"read"})
-	if !strings.Contains(result.Body.String(), `"skippedCount":1`) || !strings.Contains(result.Body.String(), `"unknownCount":1`) {
-		t.Errorf("dispatch response lacks separate skipped and unknown counts: %s", result.Body.String())
+	var counts map[string]json.RawMessage
+	if err := json.Unmarshal(result.Body.Bytes(), &counts); err != nil || string(counts["failedCount"]) != "4" ||
+		string(counts["failureCount"]) != "9" || string(counts["skippedCount"]) != "2" || string(counts["unknownCount"]) != "3" {
+		t.Errorf("unexpected dispatch outcomes: %s (%v)", result.Body, err)
 	}
 	if len(store.creates) != 3 || store.creates[0].UserUID != userID || store.creates[0].TenantID != store.tenant ||
 		store.creates[0].OperationID.String() != idempotencyKey || store.creates[1].Action != model.LiveActivityActionUpdate ||

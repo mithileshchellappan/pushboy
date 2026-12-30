@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mithileshchellappan/pushboy/internal/model"
@@ -25,11 +27,11 @@ type listResponse[T any] struct {
 }
 
 type pageCursor struct {
-	Version   int    `json:"v"`
-	Route     string `json:"route"`
-	Status    string `json:"status,omitempty"`
-	SortValue string `json:"sort_value"`
-	ID        string `json:"id"`
+	Version   int     `json:"v"`
+	Route     string  `json:"route"`
+	Status    string  `json:"status,omitempty"`
+	SortValue string  `json:"sort_value,omitempty"`
+	ID        *string `json:"id"`
 }
 
 func parseLimit(raw string) (int, error) {
@@ -60,17 +62,11 @@ func parseCursor(raw string, route string, status model.NotificationJobStatus) (
 		return storage.PageCursor{}, nil
 	}
 
-	payload, err := base64.RawURLEncoding.DecodeString(raw)
+	cursor, err := decodeCursor(raw, route, status)
 	if err != nil {
 		return storage.PageCursor{}, err
 	}
-
-	var cursor pageCursor
-	if err := json.Unmarshal(payload, &cursor); err != nil {
-		return storage.PageCursor{}, err
-	}
-
-	if cursor.Version != cursorVersion || cursor.Route != route || cursor.Status != string(status) || cursor.SortValue == "" || cursor.ID == "" {
+	if *cursor.ID == "" {
 		return storage.PageCursor{}, errors.New("invalid cursor")
 	}
 	sortValue, err := time.Parse(time.RFC3339Nano, cursor.SortValue)
@@ -80,26 +76,76 @@ func parseCursor(raw string, route string, status model.NotificationJobStatus) (
 
 	return storage.PageCursor{
 		SortValue: sortValue.UTC(),
-		ID:        cursor.ID,
+		ID:        *cursor.ID,
 	}, nil
 }
 
-func encodeCursor(route string, status model.NotificationJobStatus, sortValue time.Time, id string) string {
-	if sortValue.IsZero() || id == "" {
-		return ""
+func decodeCursor(raw, route string, status model.NotificationJobStatus) (pageCursor, error) {
+	payload, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return pageCursor{}, err
 	}
 
+	var cursor pageCursor
+	if err := json.Unmarshal(payload, &cursor); err != nil {
+		return pageCursor{}, err
+	}
+
+	if cursor.ID == nil || cursor.Version != cursorVersion || cursor.Route != route || cursor.Status != string(status) {
+		return pageCursor{}, errors.New("invalid cursor")
+	}
+	return cursor, nil
+}
+
+func encodeCursor(route string, status model.NotificationJobStatus, sortValue, id string) string {
 	payload, err := json.Marshal(pageCursor{
 		Version:   cursorVersion,
 		Route:     route,
 		Status:    string(status),
-		SortValue: formatAPITime(sortValue),
-		ID:        id,
+		SortValue: sortValue,
+		ID:        &id,
 	})
 	if err != nil {
 		return ""
 	}
 	return base64.RawURLEncoding.EncodeToString(payload)
+}
+
+func topicPageQuery(r *http.Request, route string) (storage.TopicListQuery, int, error) {
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return storage.TopicListQuery{}, 0, err
+	}
+	if !params.Has("limit") && !params.Has("cursor") {
+		return storage.TopicListQuery{}, 0, nil
+	}
+	if len(params["limit"]) > 1 || len(params["cursor"]) > 1 {
+		return storage.TopicListQuery{}, 0, errors.New("duplicate page parameter")
+	}
+	limit, err := parseLimit(params.Get("limit"))
+	if err != nil {
+		return storage.TopicListQuery{}, 0, err
+	}
+	query := storage.TopicListQuery{Limit: limit + 1}
+	if raw := params.Get("cursor"); raw != "" {
+		c, err := decodeCursor(raw, route, "")
+		if err != nil || c.SortValue != "" || strings.ContainsRune(*c.ID, 0) {
+			return storage.TopicListQuery{}, 0, errors.New("invalid topic cursor")
+		}
+		query.AfterID = c.ID
+	}
+	return query, limit, nil
+}
+
+func topicPage[T any](w http.ResponseWriter, r *http.Request, items []T, limit int, route string, id func(T) string) []T {
+	if limit == 0 || len(items) <= limit {
+		return items
+	}
+	query := r.URL.Query()
+	query.Set("cursor", encodeCursor(route, "", "", id(items[limit-1])))
+	query.Set("limit", strconv.Itoa(limit))
+	w.Header().Set("Link", "<?"+query.Encode()+`>; rel="next"`)
+	return items[:limit]
 }
 
 func pageQueryFromRequest(r *http.Request, route string) (storage.PageQuery, int, error) {
@@ -172,6 +218,8 @@ func makeMappedListResponse[In any, Out any](items []In, limit int, route string
 		response.Items = append(response.Items, mapFunc(item))
 	}
 	sortValue, id := keyFunc(visibleItems[len(visibleItems)-1])
-	response.NextCursor = encodeCursor(route, status, sortValue, id)
+	if !sortValue.IsZero() && id != "" {
+		response.NextCursor = encodeCursor(route, status, formatAPITime(sortValue), id)
+	}
 	return response
 }
