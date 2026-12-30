@@ -109,7 +109,7 @@ actor Synchronizer {
                 let response = try await sent.value
                 outcome = try store.resolve(request) { try $0.apply(response, to: request) }
             } catch {
-                if sent.isCancelled || isOvertaken(request) { continue }
+                if isOvertaken(request) { continue }
                 throw error
             }
             switch outcome {

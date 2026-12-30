@@ -63,8 +63,10 @@ struct InstallationState: Codable, Equatable {
         if let login = pending.firstIndex(where: \.operation.isIdentify) {
             pending[login...].removeAll { $0.operation.isIdentify || $0.operation.topic != nil }
         }
-        if ownership?.isIdentify == true, operation != ownership { discardMembershipsOfCurrentOwner() }
+        let leavesAccount = ownership?.isIdentify == true && operation != ownership
+        if leavesAccount { discardMembershipsOfCurrentOwner() }
         if isLoginSent { abandonLogin() }
+        if leavesAccount, requestedOwner == nil { pending.append(Pending(.logout)) }
         if requestedOwner != operation { pending.append(Pending(operation)) }
     }
 

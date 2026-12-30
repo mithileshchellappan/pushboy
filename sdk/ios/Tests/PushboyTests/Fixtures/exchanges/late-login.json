@@ -15,28 +15,33 @@
     "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 2}
   },
   {
-    "method": "POST", "path": "/v1/devices/$installation/identify",
-    "body": {"operationId": "$lateIdentify", "expectedOwnershipVersion": 2, "identity": {"namespace": "store", "externalId": "other"}},
-    "delayed": true
-  },
-  {
-    "method": "PUT", "path": "/v1/devices/$installation",
-    "body": {},
-    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 2}
-  },
-  {
     "method": "POST", "path": "/v1/devices/$installation/logout",
     "body": {"operationId": "$logout", "expectedOwnershipVersion": 2},
     "status": 200, "reply": {"id": "$installation", "uid": "$nextGuest", "ownershipVersion": 3}
   },
   {
     "method": "POST", "path": "/v1/devices/$installation/identify",
-    "body": {"operationId": "$identifyAgain", "expectedOwnershipVersion": 3, "identity": {"namespace": "store", "externalId": "customer"}},
-    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 4}
+    "body": {"operationId": "$lateIdentify", "expectedOwnershipVersion": 3, "identity": {"namespace": "store", "externalId": "other"}},
+    "delayed": true
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 200, "reply": {"id": "$installation", "uid": "$nextGuest", "ownershipVersion": 3}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/logout",
+    "body": {"operationId": "$secondLogout", "expectedOwnershipVersion": 3},
+    "status": 200, "reply": {"id": "$installation", "uid": "$nextGuest", "ownershipVersion": 4}
+  },
+  {
+    "method": "POST", "path": "/v1/devices/$installation/identify",
+    "body": {"operationId": "$identifyAgain", "expectedOwnershipVersion": 4, "identity": {"namespace": "store", "externalId": "customer"}},
+    "status": 200, "reply": {"id": "$installation", "uid": "$account", "ownershipVersion": 5}
   },
   {
     "sender": "network", "method": "POST", "path": "/v1/devices/$installation/identify",
-    "body": {"operationId": "$lateIdentify", "expectedOwnershipVersion": 2, "identity": {"namespace": "store", "externalId": "other"}},
+    "body": {"operationId": "$lateIdentify", "expectedOwnershipVersion": 3, "identity": {"namespace": "store", "externalId": "other"}},
     "status": 409
   }
 ]

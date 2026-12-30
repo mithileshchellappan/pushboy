@@ -37,7 +37,7 @@ private struct World {
 
     func next() throws -> [World] {
         if let answered { return try hostCalls() + restarts() + replies(answered.reply, to: answered.request) }
-        return hostCalls() + restarts() + requests() + lateRequests() + changesByOthers()
+        return try hostCalls() + restarts() + requests() + lateRequests() + changesByOthers()
     }
 
     private func after(_ event: String, _ change: (inout World) throws -> Void) rethrows -> World {
@@ -84,9 +84,12 @@ private struct World {
         }, after("reply lost") { $0.answered = nil }]
     }
 
-    private func requests() -> [World] {
+    private func requests() throws -> [World] {
         var sender = self
         guard let request = sender.nextRequest() else { return [] }
+        if case .identify(_, let customer) = request.operation {
+            try #require([nil, customer].contains(backend.account(of: client.id)), "\(log)")
+        }
         let lost = sender.after("\(request.operation) lost") { _ in }
         let answered = sender.after("\(request.operation)") { $0.answered = (request, $0.backend.respond(to: request)) }
         let delayed = sender.after("\(request.operation) delayed") { $0.late = request }
