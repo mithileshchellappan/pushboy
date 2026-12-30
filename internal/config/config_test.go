@@ -27,6 +27,9 @@ func TestLoadDefaults(t *testing.T) {
 
 	cfg := Load()
 
+	if cfg.PerfDiagnostics {
+		t.Fatal("performance diagnostics enabled by default")
+	}
 	if cfg.ServerPort != ":8080" {
 		t.Fatalf("ServerPort = %q, want :8080", cfg.ServerPort)
 	}
@@ -69,6 +72,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	isolateEnv(t)
 	setEnv(t, map[string]string{
 		"SERVER_PORT":                       ":9090",
+		"PUSHBOY_PERF":                      "1",
 		"WORKER_COUNT":                      "2",
 		"SENDER_COUNT":                      "3",
 		"JOB_QUEUE_SIZE":                    "4",
@@ -100,7 +104,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 
 	cfg := Load()
 
-	if cfg.ServerPort != ":9090" ||
+	if !cfg.PerfDiagnostics || cfg.ServerPort != ":9090" ||
 		cfg.WorkerCount != 2 ||
 		cfg.SenderCount != 3 ||
 		cfg.JobQueueSize != 4 ||

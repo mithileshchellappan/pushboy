@@ -1,14 +1,40 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/mithileshchellappan/pushboy/internal/storage"
 )
+
+func readTopicPage[T any](t *testing.T, handler http.Handler, path, key string) ([]T, *url.URL) {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	var items []T
+	if err := json.Unmarshal(res.Body.Bytes(), &items); err != nil || items == nil || res.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %q: %v", path, res.Code, res.Body, err)
+	}
+	link := res.Header().Get("Link")
+	if link == "" {
+		return items, nil
+	}
+	target, ok := strings.CutPrefix(link, "<")
+	target, next := strings.CutSuffix(target, `>; rel="next"`)
+	ref, err := url.Parse(target)
+	if !ok || !next || err != nil || ref.IsAbs() || ref.Host != "" || ref.Query().Get("cursor") == "" {
+		t.Fatalf("invalid next link %q", link)
+	}
+	return items, req.URL.ResolveReference(ref)
+}
 
 func TestTenantTopicMembershipHTTP(t *testing.T) {
 	ctx := t.Context()
@@ -126,7 +152,48 @@ func TestTenantTopicMembershipHTTP(t *testing.T) {
 
 	request(http.MethodPut, member+"?lane=liveActivity", writeKey, "", http.StatusNoContent)
 	membership(false, true)
+	request(http.MethodPost, "/v1/topics", admin, `{"id":"second","name":"Second"}`, http.StatusCreated)
+	request(http.MethodPut, topics+"/second", writeKey, "", http.StatusNoContent)
+	for _, tc := range []struct{ path, otherPath, idKey string }{
+		{"/v1/topics", "/v1/topics", "ID"}, {topics, otherUser + "/topics", "topicId"},
+	} {
+		t.Run(tc.idKey, func(t *testing.T) {
+			first, next := readTopicPage[map[string]any](t, router, tc.path+"?limit=1&marker=%2F", readKey)
+			if len(first) != 1 || first[0][tc.idKey] != topicID || next == nil || next.Path != tc.path ||
+				next.Query().Get("limit") != "1" || next.Query().Get("marker") != "/" {
+				t.Fatalf("first page = %+v, next = %v", first, next)
+			}
+			second, last := readTopicPage[map[string]any](t, router, next.RequestURI(), readKey)
+			if len(second) != 1 || second[0][tc.idKey] != "second" || last != nil {
+				t.Fatalf("second page = %+v, next = %v", second, last)
+			}
+			request(http.MethodGet, tc.otherPath+"?cursor="+next.Query().Get("cursor"), otherKey, "", http.StatusBadRequest)
+			for _, invalid := range []string{"cursor=invalid!", "cursor=x&cursor=y", "limit=0", "limit=201", "limit=1&limit=2", "limit=%zz"} {
+				request(http.MethodGet, tc.path+"?"+invalid, readKey, "", http.StatusBadRequest)
+			}
+			for _, idMember := range []string{"", `,"id":null`, `,"id":"bad\u0000id"`} {
+				cursorJSON := fmt.Sprintf(`{"v":1,"route":%q%s}`, tc.path+"?tenant="+actor.TenantID.String(), idMember)
+				cursor := base64.RawURLEncoding.EncodeToString([]byte(cursorJSON))
+				request(http.MethodGet, tc.path+"?cursor="+cursor, readKey, "", http.StatusBadRequest)
+			}
+			all, next := readTopicPage[map[string]any](t, router, tc.path, readKey)
+			if len(all) != 2 || next != nil {
+				t.Fatalf("unpaged array = %v, next = %v", all, next)
+			}
+		})
+	}
+
+	_, next := readTopicPage[storage.TenantTopicMembership](t, router, topics+"?limit=1", readKey)
+	if next == nil {
+		t.Fatal("missing membership continuation")
+	}
+	request(http.MethodDelete, topics+"/second", writeKey, "", http.StatusNoContent)
+	remaining, last := readTopicPage[storage.TenantTopicMembership](t, router, next.RequestURI(), readKey)
+	if len(remaining) != 0 || last != nil {
+		t.Fatalf("memberships after unsubscribe = %+v, next = %v", remaining, last)
+	}
 	request(http.MethodDelete, user, admin, "", http.StatusNoContent)
+	request(http.MethodGet, next.RequestURI(), readKey, "", http.StatusNotFound)
 	request(http.MethodGet, topics, readKey, "", http.StatusNotFound)
 	request(http.MethodPut, member, writeKey, "", http.StatusNotFound)
 	request(http.MethodDelete, member, writeKey, "", http.StatusNotFound)

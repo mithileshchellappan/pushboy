@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mithileshchellappan/pushboy/internal/model"
 	"github.com/mithileshchellappan/pushboy/internal/pipeline"
 	"github.com/mithileshchellappan/pushboy/internal/scheduler"
 	"github.com/mithileshchellappan/pushboy/internal/storage"
@@ -123,7 +122,7 @@ func TestShutdownWorkersBoundsBlockedSchedulerAndCancelsIt(t *testing.T) {
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	defer workerCancel()
 
-	fullPipe := pipeline.NewMemoryPipeline[model.JobItem](0)
+	fullPipe := newPushJobPipeline(workerCtx, 0, 1, nil)
 	inFetch := make(chan struct{})
 	store := &blockedShutdownSchedulerStore{inFetch: inFetch}
 	sched := scheduler.New(store, fullPipe, 1)
