@@ -335,6 +335,7 @@ private func callbackThatNeverAnswersIsGivenUpAfter30Seconds(_ stuck: StuckCallb
     let sync = Task { try await client.sync() }
     await gate.waitUntilPaused()
     try await clock.tick(30)
+    try await eventually { clock.alarms.isEmpty }
     await #expect(throws: PushboyError.timedOut) { try await sync.value }
     #expect(client.pendingCount == 1)
     await gate.release()

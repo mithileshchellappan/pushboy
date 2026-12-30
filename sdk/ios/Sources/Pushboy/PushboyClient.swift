@@ -13,13 +13,14 @@ public final class PushboyClient: Sendable {
     ) throws {
         try self.init(
             publicAppKey: publicAppKey, providerConfigId: providerConfigId, storageDirectory: storageDirectory,
-            sleep: { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }, proof: proof, transport: transport
+            sleep: { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }, wakeUps: { AppWakeUps($0) },
+            proof: proof, transport: transport
         )
     }
 
     init(
         publicAppKey: String, providerConfigId: UUID, storageDirectory: URL?,
-        sleep: @escaping Sleep, proof: BackendProof?, transport: @escaping Transport
+        sleep: @escaping Sleep, wakeUps: @escaping WakeUps, proof: BackendProof?, transport: @escaping Transport
     ) throws {
         guard publicAppKey.isNonBlank, publicAppKey.utf8.count <= 120 else { throw PushboyError.invalidInput }
         let file = try InstallationStore.file(publicAppKey: publicAppKey, directory: storageDirectory)
@@ -28,8 +29,13 @@ public final class PushboyClient: Sendable {
         self.providerConfigId = providerConfigId
         hasProof = proof != nil
         synchronizer = Synchronizer(
-            publicAppKey: publicAppKey, store: store, sleep: sleep, proof: proof, transport: transport
+            publicAppKey: publicAppKey, store: store, sleep: sleep, wakeUps: wakeUps, proof: proof, transport: transport
         )
+    }
+
+    deinit {
+        store.close()
+        Task { [synchronizer] in await synchronizer.stop() }
     }
 
     public var installationId: UUID { store.read(\.id) }
@@ -86,11 +92,11 @@ public final class PushboyClient: Sendable {
     }
 
     public func revoke() throws {
-        try store.update { $0.revoke() }
+        try update { $0.revoke() }
     }
 
     public func startNewInstallation() throws {
-        try store.update { state in
+        try update { state in
             guard state.revocation != nil, state.pending.isEmpty else { throw PushboyError.installationInUse }
             state = InstallationState()
         }
@@ -100,11 +106,20 @@ public final class PushboyClient: Sendable {
         try await synchronizer.sync()
     }
 
+    public func syncAutomatically(onError: @escaping @Sendable (any Error) -> Void) {
+        Task { [synchronizer] in await synchronizer.syncAutomatically(onError: onError) }
+    }
+
     private func change(_ body: (inout InstallationState) throws -> Void) throws {
-        try store.update { state in
+        try update { state in
             guard state.revocation == nil else { throw PushboyError.revoked }
             try body(&state)
         }
+    }
+
+    private func update(_ body: (inout InstallationState) throws -> Void) throws {
+        try store.update(body)
+        Task { [synchronizer] in await synchronizer.sendChanges() }
     }
 }
 

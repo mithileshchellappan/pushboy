@@ -65,8 +65,10 @@ jobs:
     name: iOS on Xcode 26
     needs: changes
     if: needs.changes.outputs.sdk != 'false'
-    runs-on: macos-26
-    timeout-minutes: 45
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@v6
         with:
@@ -78,7 +80,7 @@ jobs:
         run: xcodebuild build -scheme Pushboy -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
       - name: Run the tests on a simulator
         working-directory: sdk/ios
-        run: xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17' -parallel-testing-enabled NO
+        run: xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17' -destination-timeout 300 -parallel-testing-enabled NO
       - name: Install Muter
         working-directory: ${{ runner.temp }}
         run: |

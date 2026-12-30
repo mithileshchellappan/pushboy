@@ -28,7 +28,7 @@ For the CI container setup, use Docker Compose 2.24.4 or later with `compose.yam
 
 ### iOS SDK Verification
 
-Use a Mac. `make check-ios` runs the package tests and builds the SDK for iOS 15 devices. It needs Xcode 16 or later. The simulator tests need Xcode 26.
+Use a Mac with Xcode 26 or later. `make check-ios` runs the package tests and builds the SDK for iOS 15 devices.
 
 ```bash
 make check-ios
