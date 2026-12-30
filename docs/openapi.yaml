@@ -22,6 +22,7 @@ tags:
   - name: ServerKeys
   - name: Users
   - name: Devices
+  - name: Mobile
   - name: Providers
   - name: Tokens
   - name: Topics
@@ -371,15 +372,21 @@ paths:
       summary: List a tenant user's topic memberships
       description: Requires read scope. A membership appears while either lane is subscribed.
       security: [{TenantKey: []}]
+      parameters:
+        - $ref: "#/components/parameters/TopicPageLimit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Topic memberships. An existing user with no memberships returns an empty array.
+          headers:
+            Link: {$ref: "#/components/headers/NextTopicPage"}
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: "#/components/schemas/TopicMembership"
+        "400": {$ref: "#/components/responses/TextError"}
         "401": {$ref: "#/components/responses/TextError"}
         "403": {$ref: "#/components/responses/TextError"}
         "404": {$ref: "#/components/responses/TextError"}
@@ -571,6 +578,185 @@ paths:
           $ref: "#/components/responses/TextError"
         "503":
           $ref: "#/components/responses/TextError"
+
+  /v1/mobile-app:
+    put:
+      tags: [Mobile]
+      operationId: setMobileAccess
+      summary: Enable or suspend phone access for this app
+      description: Requires keys:manage and devices:write. Access starts disabled. Suspension preserves existing credentials. Already admitted requests may finish. Later admissions return 503 retry until re-enabled.
+      security: [{TenantKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled: {type: boolean}
+      responses:
+        "200":
+          description: The tenant UUID is the public app key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [publicAppKey, enabled]
+                properties:
+                  publicAppKey: {$ref: "#/components/schemas/NonzeroUUID"}
+                  enabled: {type: boolean}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/devices/{installationUUID}/mobile-credential:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    delete:
+      tags: [Mobile]
+      operationId: revokeMobileCredential
+      summary: Revoke one installation's mobile access
+      description: |
+        Requires keys:manage and devices:write. Leaves the installation, its owner
+        and push registration intact. Revocation waits for an enrollment already holding the installation lock.
+        Enrollment cannot restore a revoked credential.
+      security: [{TenantKey: []}]
+      responses:
+        "204": {description: No mobile credential remains for this installation in this app.}
+        "400": {$ref: "#/components/responses/TextError"}
+        "401": {$ref: "#/components/responses/TextError"}
+        "403": {$ref: "#/components/responses/TextError"}
+        "500": {$ref: "#/components/responses/TextError"}
+        "503": {$ref: "#/components/responses/TextError"}
+
+  /v1/mobile/devices/{installationUUID}:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    put:
+      tags: [Mobile]
+      operationId: enrollMobileInstallation
+      summary: Enroll a new anonymous installation or recover a lost reply
+      description: |
+        Persist a fresh installation UUID, operation UUID and independent random bearer
+        before sending. Success activates the supplied credential. The server stores its
+        digest only. Replay all three values to recover the same installation and current
+        owner. A public app key and known IDs cannot attach access to an existing device.
+      security: [{MobileApp: [], MobileCredential: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operationId]
+              properties:
+                operationId: {$ref: "#/components/schemas/NonzeroUUID"}
+                os: {type: string, enum: [ios, android], description: Recorded only on creation. Replays leave the original observation intact.}
+      responses:
+        "201": {$ref: "#/components/responses/MobileOwner"}
+        "200": {$ref: "#/components/responses/MobileOwner"}
+        "400": {$ref: "#/components/responses/MobileError"}
+        "401": {$ref: "#/components/responses/MobileError"}
+        "403": {$ref: "#/components/responses/MobileError"}
+        "410": {$ref: "#/components/responses/MobileError"}
+        "503": {$ref: "#/components/responses/MobileError"}
+    get:
+      tags: [Mobile]
+      operationId: getMobileInstallation
+      summary: Read the installation's current owner and version
+      security: [{MobileApp: [], MobileCredential: []}]
+      responses:
+        "200": {$ref: "#/components/responses/MobileOwner"}
+        "401": {$ref: "#/components/responses/MobileError"}
+        "403": {$ref: "#/components/responses/MobileError"}
+        "410": {$ref: "#/components/responses/MobileError"}
+        "503": {$ref: "#/components/responses/MobileError"}
+
+  /v1/mobile/devices/{installationUUID}/push-registration:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    get:
+      tags: [Mobile]
+      operationId: getMobileRegistration
+      summary: Read this installation's registration after a conflict
+      description: Includes an invalidated registration. A missing slot returns registration_missing.
+      security: [{MobileApp: [], MobileCredential: []}]
+      responses:
+        "200": {$ref: "#/components/responses/InstallationRegistration"}
+        "401": {$ref: "#/components/responses/MobileError"}
+        "403": {$ref: "#/components/responses/MobileError"}
+        "404": {$ref: "#/components/responses/MobileError"}
+        "410": {$ref: "#/components/responses/MobileError"}
+        "503": {$ref: "#/components/responses/MobileError"}
+    put:
+      tags: [Mobile]
+      operationId: registerMobilePush
+      summary: Register, confirm or rotate a push token
+      description: |
+        Start at version zero. Subsequent changes need the current registration ID and
+        version. Retry a lost reply with the same operation ID and body. A retry of the
+        latest operation reflects any invalidation. On registration_conflict read the
+        current slot. A token_held response includes the source for a claim.
+      security: [{MobileApp: [], MobileCredential: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PushRegistrationChange"
+              unevaluatedProperties: false
+      responses:
+        "200": {$ref: "#/components/responses/InstallationRegistration"}
+        "400": {$ref: "#/components/responses/MobileError"}
+        "401": {$ref: "#/components/responses/MobileError"}
+        "403": {$ref: "#/components/responses/MobileError"}
+        "404": {$ref: "#/components/responses/MobileError"}
+        "409": {$ref: "#/components/responses/MobileError"}
+        "410": {$ref: "#/components/responses/MobileError"}
+        "503": {$ref: "#/components/responses/MobileError"}
+
+  /v1/mobile/devices/{installationUUID}/push-registration/claim:
+    parameters:
+      - $ref: "#/components/parameters/InstallationUUID"
+    post:
+      tags: [Mobile]
+      operationId: claimMobilePush
+      summary: Transfer a push token with both installation credentials
+      description: |
+        Use the destination bearer and the previous installation's credential. Send the
+        source from token_held, the same provider and token, a new operation ID and the
+        destination's current ownership and registration versions. Stale source, ownership
+        or registration versions return registration_conflict. Read both destination
+        resources before retrying. Without the previous credential the app's trusted
+        backend must verify entitlement and use claimInstallationPush. An exact retry
+        of a committed claim can recover the current result after source deletion
+        while the destination ownership and registration remain current.
+      security: [{MobileApp: [], MobileCredential: [], SourceCredential: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PushRegistrationChange"
+              unevaluatedProperties: false
+              required: [expectedOwnershipVersion, source]
+              properties:
+                expectedOwnershipVersion: {type: integer, format: int64, minimum: 1}
+                source: {$ref: "#/components/schemas/PushClaimSource"}
+      responses:
+        "200": {$ref: "#/components/responses/InstallationRegistration"}
+        "400": {$ref: "#/components/responses/MobileError"}
+        "401": {$ref: "#/components/responses/MobileError"}
+        "403": {$ref: "#/components/responses/MobileError"}
+        "404": {$ref: "#/components/responses/MobileError"}
+        "409": {$ref: "#/components/responses/MobileError"}
+        "410": {$ref: "#/components/responses/MobileError"}
+        "503": {$ref: "#/components/responses/MobileError"}
 
   /v1/devices/{installationUUID}:
     parameters:
@@ -1125,15 +1311,21 @@ paths:
       description: Requires read scope.
       security:
         - TenantKey: []
+      parameters:
+        - $ref: "#/components/parameters/TopicPageLimit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Topics.
+          headers:
+            Link: {$ref: "#/components/headers/NextTopicPage"}
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: "#/components/schemas/Topic"
+        "400": {$ref: "#/components/responses/TextError"}
         "401":
           $ref: "#/components/responses/TextError"
         "403":
@@ -1864,7 +2056,25 @@ paths:
         "500": {$ref: "#/components/responses/TextError"}
 
 components:
+  headers:
+    NextTopicPage:
+      description: An RFC 8288 link with rel="next" for the next page in ascending topic ID order. Omitted on the last page and for unpaged requests. Resolve the relative target against the request URL.
+      schema: {type: string}
   securitySchemes:
+    MobileApp:
+      type: apiKey
+      in: header
+      name: X-Pushboy-App-Key
+      description: Public UUID returned by setMobileAccess.
+    MobileCredential:
+      type: http
+      scheme: bearer
+      description: Generate 32 cryptographically random bytes per installation. Encode with unpadded base64url. Valid until revoked or retired.
+    SourceCredential:
+      type: apiKey
+      in: header
+      name: X-Pushboy-Source-Credential
+      description: The previous installation's bearer value without the Bearer prefix.
     TenantKey:
       type: http
       scheme: bearer
@@ -1887,7 +2097,7 @@ components:
       name: installationUUID
       in: path
       required: true
-      description: Random, installation-scoped UUID supplied by the trusted backend.
+      description: Random UUID generated once per installation.
       schema: {$ref: "#/components/schemas/NonzeroUUID"}
     UserID:
       name: userID
@@ -1952,6 +2162,12 @@ components:
         minimum: 1
         maximum: 200
         default: 50
+    TopicPageLimit:
+      name: limit
+      in: query
+      required: false
+      description: Supplying a limit opts into a paginated response. A cursor without a limit uses a page size of 50. Omit both to receive the full array.
+      schema: {type: integer, minimum: 1, maximum: 200}
     NotificationStatus:
       name: status
       in: query
@@ -1967,6 +2183,36 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ProviderRoute"}
+    MobileOwner:
+      description: Current owner. A new enrollment starts anonymous at ownership version 1.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Installation"
+            required: [id, uid, ownershipVersion, kind]
+            properties:
+              kind: {type: string, enum: [anonymous, identified]}
+    MobileError:
+      description: |
+        rejected (400, 401 or 403) means the input or authorization was refused.
+        registration_missing (404 on GET) means an empty slot. provider_not_found
+        (404 on write) means the route is unavailable in this app. registration_conflict
+        (409) means refresh before making a new change. token_held (409) supplies a
+        claim source. installation_gone (410) means missing, retired or without mobile
+        access. retry (503) means keep the pending request and retry it unchanged
+        later. Suspended and unknown apps both return this response.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            oneOf:
+              - properties:
+                  code: {type: string, enum: [rejected, registration_missing, provider_not_found, registration_conflict, installation_gone, retry]}
+              - required: [source]
+                properties:
+                  code: {const: token_held}
+                  source: {$ref: "#/components/schemas/PushClaimSource"}
     InstallationOwner:
       description: Current installation, owner UID, and ownership version.
       content:
@@ -2021,13 +2267,17 @@ components:
 
     PrivateLiveActivityDispatch:
       type: object
-      required: [id, action, status, totalCount, successCount, failureCount, skippedCount, unknownCount, createdAt]
+      required: [id, action, status, totalCount, successCount, failureCount, failedCount, skippedCount, unknownCount, createdAt]
       properties:
         id: {type: string, format: uuid}
         action: {type: string, enum: [start, update, end]}
         status: {type: string, enum: [DISPATCHED, COMPLETED, FAILED]}
         totalCount: {type: integer, minimum: 0}
         successCount: {type: integer, minimum: 0}
+        failedCount:
+          type: integer
+          minimum: 0
+          description: Recipients with a final FAILED outcome. Together with successCount, skippedCount and unknownCount, this counts each terminal recipient once.
         failureCount:
           type: integer
           minimum: 0
@@ -2275,7 +2525,7 @@ components:
           type: string
 
     SendNotificationRequest:
-      description: A single JSON object up to 16 KiB. Top-level field names are case-sensitive. Unknown or repeated top-level fields and the reserved data.notification_id key are rejected.
+      description: A single JSON object up to 16 KiB. Strings and object keys containing U+0000 return 400. Top-level field names are case-sensitive. Unknown or repeated top-level fields and the reserved data.notification_id key are rejected.
       unevaluatedProperties: false
       allOf:
         - $ref: "#/components/schemas/NotificationPayload"
