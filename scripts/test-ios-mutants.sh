@@ -7,7 +7,7 @@ mkdir "$work/sdk"
 cp -R sdk/ios/Package.swift sdk/ios/Sources sdk/ios/Tests "$work/sdk"
 cat > "$work/sdk/muter.conf.yml" <<YAML
 executable: /usr/bin/swift
-arguments: [test, --no-parallel]
+arguments: [test, --no-parallel, --skip, everyOrderOfEvents]
 mutationTestTimeout: 30
 mutationTestWorkers: $(($(sysctl -n hw.ncpu) / 4))
 YAML

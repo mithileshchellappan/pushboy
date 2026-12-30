@@ -322,7 +322,7 @@ private actor Recording {
     }
 }
 
-private extension Request {
+extension Request {
     typealias HTTP = (method: String, path: String, body: [String: Any]?)
 
     var registrationPath: String { "/v1/devices/\(installationId.text)/push-registration" }
