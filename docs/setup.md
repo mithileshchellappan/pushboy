@@ -161,9 +161,11 @@ Stop Pushboy writers before applying or rolling back migration 48. The migration
 
 Stop Pushboy before migration 49. It takes an `ACCESS EXCLUSIVE` lock on `publish_jobs`, moves each unfinished scan with a cursor into one full-range batch, and leaves unstarted sends for the planner. Drain active batches before rolling back. The downgrade refuses to discard unfinished ranges.
 
+Stop Pushboy before applying migration 50. It takes `ACCESS EXCLUSIVE` locks on `tenants` and `devices`, leaving mobile access disabled. Rolling back removes all mobile credentials and opt-ins. Existing installations and push registrations remain. Rehearse on an isolated copy before upgrading.
+
 ### Backfill legacy registrations
 
-Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 49. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
+Rehearse on an isolated restored database with the matching Pushboy build and a clean schema at version 50. Set `DATABASE_URL` to that database and schema. Verify the destination [tenant](#tenant-bootstrap), [users](#tenant-user-api), and [provider routes](#tenant-provider-credentials) before running the backfill. The command connects directly to PostgreSQL and starts no server or workers. It requires the migration to have already run.
 
 Create tenant-specific CSV files with this header and one row per verified legacy registration. Split large mappings into smaller files. Each file runs in a single transaction.
 
@@ -408,6 +410,36 @@ Topic publishing uses the normal lane. Each page selects active registrations by
 Each job can select an installation or a token on a given provider route only once. Moving that token to another installation during dispatch does not trigger a second send, even if the first selection was skipped. Topic deletions preserve accepted jobs and receipts. Recreating the same topic ID does not transfer pending jobs to the new topic. See the [publish and scheduling examples](../README.md#api-examples).
 
 To page through topics or a user's memberships, request `GET /v1/topics?limit=50` or `GET /v1/users/{uid}/topics?limit=50`. Both endpoints return a JSON array in ascending topic ID order. When more items are available, the response includes a `Link` header such as `<?cursor=abc&limit=50>; rel="next"`. Resolve its target against the request URL and follow it with the same tenant key. The last page has no `Link` header. Page sizes range from 1 to 200. A cursor alone requests 50 items. Omitting both pagination parameters returns the full array.
+
+## Mobile enrollment
+
+Mobile access starts disabled. Run this on the trusted backend with a key that has both `keys:manage` and `devices:write`. Give the app only the returned `publicAppKey` (the tenant UUID), the push provider configuration ID and the HTTPS API URL.
+
+```bash
+curl -fsS -X PUT http://localhost:8080/v1/mobile-app \
+  -H "Authorization: Bearer $PUSHBOY_SERVER_KEY" --json '{"enabled":true}'
+```
+
+Anyone with the public key can create anonymous installations. Apply enrollment rate limits at the edge. For each installation, the phone's transport must save two independent random UUIDs (installation and enrollment operation) and a cryptographically random 32-byte bearer before the first request. Use unpadded base64url for the bearer and keep it in device-only secure storage. Send these headers over HTTPS on all mobile calls. Keep credentials out of URLs and logs.
+
+```http
+PUT /v1/mobile/devices/{installationUUID} HTTP/1.1
+X-Pushboy-App-Key: {publicAppKey}
+Authorization: Bearer {installationCredential}
+Content-Type: application/json
+
+{"operationId":"{enrollmentOperationUUID}","os":"ios"}
+```
+
+A 201 activates the bearer. Pushboy stores only its digest. Retry unchanged after a lost reply for a 200 with the same installation. Pushboy records the optional `os` (`ios` or `android`) only on creation. A replay ignores any new OS value. Use GET on the same path for the current `uid`, `kind` (`anonymous` or `identified`) and `ownershipVersion`. The phone cannot enroll an existing backend installation or choose an owner.
+
+Append `/push-registration` and PUT the [registration body](openapi.yaml) with a fresh `operationId`, `providerConfigId`, `token` and `expectedRegistrationVersion` of 0. For rotation or confirmation include the current `expectedRegistrationId` and version. Retry an uncertain write unchanged. On `registration_conflict`, GET the slot and refresh ownership before deciding on a new operation. A lost reply can return `valid: false` after invalidation.
+
+After reinstall, enroll with fresh IDs and a fresh credential. For `token_held`, POST to `/push-registration/claim` with the returned `source`, the target's `expectedOwnershipVersion`, the registration fields and a new operation ID. Keep the new bearer and send the previous installation's bearer in `X-Pushboy-Source-Credential`. If that credential is unavailable, the trusted backend must independently verify the transfer before using its [claim route](#installation-api). A token and source metadata alone prove no entitlement.
+
+The bearer has no scheduled expiry. The backend can DELETE `/v1/devices/{installationUUID}/mobile-credential` with both management scopes above to revoke access without retiring the installation or disabling its token. Revocation waits for enrollment if it already holds the installation lock. Deleting its owner clears mobile access. On `installation_gone` start a new installation.
+
+Setting `enabled` to false suspends mobile access. Requests that passed the app check before suspension committed may finish. Later requests return 503 `retry` until re-enabled. Unknown app IDs give the same response. Keep the pending request and retry it unchanged with backoff. Re-enabling the app restores access only for valid credentials. Ownership and registration operation records follow the existing user-deletion cleanup. Retired IDs cannot enroll again.
 
 ## Installation API
 

@@ -339,6 +339,7 @@ func (s *PostgresStore) DeleteTenantUser(ctx context.Context, tenantID, uid uuid
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE devices
 		SET retired_at = COALESCE(retired_at, clock_timestamp()),
+		    mobile_enrollment_id = NULL, mobile_credential_hash = NULL,
 		    installation_created_at = NULL, last_seen_at = NULL, last_ownership_operation_id = NULL,
 		    os = NULL, os_version = NULL, app_version = NULL, locale = NULL, timezone = NULL,
 		    notification_permission = NULL, location_latitude = NULL, location_longitude = NULL,

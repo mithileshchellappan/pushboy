@@ -365,7 +365,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 		version int
 		dirty   bool
 	}{
-		{"older", 48, false}, {"dirty", 49, true}, {"newer", 50, false},
+		{"older", 48, false}, {"previous", 49, false}, {"dirty", 50, true}, {"newer", 51, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -373,7 +373,7 @@ func TestPostgresLegacyBackfillRequiresCleanSupportedSchema(t *testing.T) {
 				t.Fatal(err)
 			}
 			mapped, replay, err := BackfillLegacyRegistrations(ctx, store.db, tenant, legacyBackfillInput(record))
-			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 49") || mapped != 0 || replay != 0 {
+			if err == nil || !strings.Contains(err.Error(), "requires a clean schema at version 50") || mapped != 0 || replay != 0 {
 				t.Fatalf("backfill with unsupported schema = (%d, %d, %v)", mapped, replay, err)
 			}
 			if legacyBackfillSnapshot(t, store, true) != before {
