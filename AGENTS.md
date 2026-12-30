@@ -6,6 +6,7 @@
 - Do not add code comments, commented-out code or narration in tests. Express intent through names and structure. Retain only required tool directives or an indispensable source URL. Reject lint suppressions. Justify each new Markdown file in the PR and explain why an existing owner cannot cover it. Edit the existing owner only when a public contract, setup, operation or contributor rule must change.
 - Keep SQL narrow. Select only consumed fields, bound scans and batch work. Justify each join and index. Review every SQL change, including embedded queries and migrations, with the [SQL performance evidence](CONTRIBUTING.md#sql-performance-review) in the PR.
 - Run `make check` with disposable PostgreSQL. It must pass lint, deadcode, build, tests and race tests. Fix failures and rerun before claiming completion. Do not disable checks, widen suppressions, grow baselines or omit failed measurements.
+- For changes in `sdk/ios`, also run the [iOS SDK checks](CONTRIBUTING.md#ios-sdk-verification) on a Mac. Test against mock transports and the recorded exchanges. Keep server keys, server internals and endpoints that OpenAPI does not define out of the SDK.
 - Follow the [PR workflow](CONTRIBUTING.md#pull-request-workflow). Block merge on missing verification, unresolved review findings, failing CI or a performance regression. Verify the final reviewed commit.
 
 ## Independent review

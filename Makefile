@@ -1,4 +1,4 @@
-.PHONY: check lint deadcode build test hooks
+.PHONY: check check-ios lint deadcode build test hooks
 
 check: lint deadcode build test
 
@@ -24,6 +24,10 @@ test:
 	bash scripts/test-sql-review.sh
 	bash scripts/perf/compare_test.sh
 	bash scripts/test-go.sh
+
+check-ios:
+	cd sdk/ios && swift test -Xswiftc -warnings-as-errors
+	cd sdk/ios && swift build -Xswiftc -warnings-as-errors --triple arm64-apple-ios15.0 --sdk "$$(xcrun --sdk iphoneos --show-sdk-path)"
 
 hooks:
 	git config --local core.hooksPath .githooks

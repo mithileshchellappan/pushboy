@@ -3,8 +3,9 @@ import Pushboy
 import Testing
 
 @Test func randomHistoriesSettleOnWhatTheHostLastRequested() async throws {
-    for seed in 1...400 {
-        try await Simulation(seed: UInt64(seed)).run()
+    let count = ProcessInfo.processInfo.environment["PUSHBOY_HISTORIES"].flatMap(UInt64.init) ?? 400
+    for seed in 1...count {
+        try await Simulation(seed: seed).run()
     }
 }
 
@@ -61,47 +62,47 @@ private actor Simulation {
         }
         pushIsDown = true
         for _ in 1...4 { try await sync() }
-        expectAccount()
+        try expectAccount()
         pushIsDown = false
         for _ in 1...12 where client.pendingCount > 0 { try await sync() }
-        #expect(client.pendingCount == 0 || !canClaimToken, "\(log)")
-        expectEverything()
+        try #require(client.pendingCount == 0 || !canClaimToken, "\(log)")
+        try expectEverything()
         while !delayed.isEmpty { deliverDelayedRequest() }
-        expectEverything()
+        try expectEverything()
     }
 
-    private func expectEverything() {
-        expectAccount()
-        expectPush()
-        expectPermission()
-        expectTopics()
+    private func expectEverything() throws {
+        try expectAccount()
+        try expectPush()
+        try expectPermission()
+        try expectTopics()
     }
 
-    private func expectAccount() {
+    private func expectAccount() throws {
         guard !undetermined.contains(.account), !isRetired else { return }
-        #expect(backend.account(of: client.installationId) == account, "\(log)")
-        #expect(client.isIdentified == (account != nil), "\(log)")
-        #expect(client.owner == backend.installation(client.installationId), "\(log)")
+        try #require(backend.account(of: client.installationId) == account, "\(log)")
+        try #require(client.isIdentified == (account != nil), "\(log)")
+        try #require(client.owner == backend.installation(client.installationId), "\(log)")
     }
 
-    private func expectPush() {
+    private func expectPush() throws {
         guard !isRetired, canClaimToken, !isPushOn || !pushChangedElsewhere else { return }
         let id = client.installationId
-        #expect(backend.activeToken(of: id) == (isPushOn ? tokenText : nil), "\(log)")
-        #expect((client.registration?.valid == true) == isPushOn, "\(log)")
-        #expect(pushChangedElsewhere || !isTokenHeldElsewhere, "\(log)")
+        try #require(backend.activeToken(of: id) == (isPushOn ? tokenText : nil), "\(log)")
+        try #require((client.registration?.valid == true) == isPushOn, "\(log)")
+        try #require(pushChangedElsewhere || !isTokenHeldElsewhere, "\(log)")
     }
 
-    private func expectPermission() {
+    private func expectPermission() throws {
         guard !isRetired, !permissionWasOverwritten else { return }
-        #expect(backend.permission(of: client.installationId) == permission, "\(log)")
-        #expect(client.notificationPermission == permission, "\(log)")
+        try #require(backend.permission(of: client.installationId) == permission, "\(log)")
+        try #require(client.notificationPermission == permission, "\(log)")
     }
 
-    private func expectTopics() {
+    private func expectTopics() throws {
         guard !isRetired, !undetermined.contains(.topics) else { return }
         for (topic, subscribed) in topics {
-            #expect(backend.isSubscribed(client.installationId, to: topic) == subscribed, "\(topic)\n\(log)")
+            try #require(backend.isSubscribed(client.installationId, to: topic) == subscribed, "\(topic)\n\(log)")
         }
     }
 
@@ -245,27 +246,27 @@ private actor Simulation {
             try await client.sync()
             history.append("synced")
             if client.isRevoked {
-                #expect(isRetired, "\(log)")
+                try #require(isRetired, "\(log)")
                 try startNewInstallation()
             }
-            expectEverything()
+            try expectEverything()
         } catch Failure.offline {
             history.append("offline")
-            expectAccountWasNotHeldBack()
+            try expectAccountWasNotHeldBack()
         } catch let error as PushboyError {
             history.append("\(error)")
             switch error {
             case .registrationConflict:
-                expectAccountWasNotHeldBack()
+                try expectAccountWasNotHeldBack()
             case .rejected(let operation) where isPushRequest(operation):
-                expectAccountWasNotHeldBack()
+                try expectAccountWasNotHeldBack()
                 if !client.isRevoked { try repeatRefused(operation) }
             case .rejected(.membership(.publicTopic("missing"), _)):
                 break
             case .rejected(let login) where login == refusedLogin:
                 refusedLogin = nil
             case .ownershipConflict:
-                #expect(ownerChangedElsewhere, "\(log)")
+                try #require(ownerChangedElsewhere, "\(log)")
                 if account != nil { undetermined.insert(.account) }
                 undetermined.insert(.topics)
             case .revoked:
@@ -275,14 +276,14 @@ private actor Simulation {
             }
         }
         let owner = backend.installation(client.installationId)
-        #expect(refusedLogin == nil, "\(log)")
-        #expect(client.isIdentified == (account != nil && account == confirmedAccount), "\(log)")
-        #expect(isRetired || ownerChangedElsewhere || client.owner == nil || client.owner == owner, "\(log)")
+        try #require(refusedLogin == nil, "\(log)")
+        try #require(client.isIdentified == (account != nil && account == confirmedAccount), "\(log)")
+        try #require(isRetired || ownerChangedElsewhere || client.owner == nil || client.owner == owner, "\(log)")
         if client.owner == owner { ownerChangedElsewhere = false }
     }
 
-    private func expectAccountWasNotHeldBack() {
-        if isPushRequest(lastRequest), !ownerChangedElsewhere { expectAccount() }
+    private func expectAccountWasNotHeldBack() throws {
+        if isPushRequest(lastRequest), !ownerChangedElsewhere { try expectAccount() }
     }
 
     private func repeatRefused(_ operation: InstallationOperation) throws {
@@ -339,12 +340,12 @@ private actor Simulation {
         let isInvalidation = request.operation == .invalidateRegistration
         let changesRegistration = request.expectedRegistrationVersion != nil
         if case .identify(_, let customer) = request.operation {
-            #expect(proof == "mock-proof" && customer == account, "\(log)")
+            try #require(proof == "mock-proof" && customer == account, "\(log)")
             isLoginSent = true
         } else {
-            #expect(proof == nil, "\(log)")
+            try #require(proof == nil, "\(log)")
         }
-        #expect(!isInvalidation || request.expectedRegistrationId != nil, "\(log)")
+        try #require(!isInvalidation || request.expectedRegistrationId != nil, "\(log)")
         if pushIsDown, changesRegistration { throw Failure.offline }
         try interrupt()
         if isUnreliable, oneIn(8), proof != nil || isPushRequest(request.operation) && !backend.hasApplied(request) {
@@ -361,7 +362,7 @@ private actor Simulation {
         history.append("  \(response)")
         if case .membership(.publicTopic(let topic), _) = request.operation, case .accepted = response {
             let audiences = [backend.account(of: request.installationId) ?? "guest", "anyone"]
-            #expect(audiences.contains(String(topic.prefix { $0 != " " })), "\(log)")
+            try #require(audiences.contains(String(topic.prefix { $0 != " " })), "\(log)")
         }
         try interrupt()
         if isUnreliable, oneIn(5) { throw Failure.offline }

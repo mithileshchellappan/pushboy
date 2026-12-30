@@ -2,15 +2,14 @@ name: iOS SDK
 
 on:
   pull_request:
-    paths:
-      - sdk/ios/**
-      - .github/workflows/ios-sdk.yml
   push:
     branches:
       - main
     paths:
       - sdk/ios/**
       - .github/workflows/ios-sdk.yml
+      - scripts/test-ios-mutants.sh
+      - Makefile
   workflow_dispatch:
 
 permissions:
@@ -20,35 +19,84 @@ concurrency:
   group: ios-sdk-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    working-directory: sdk/ios
-
 jobs:
+  changes:
+    name: SDK changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sdk: ${{ steps.compare.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Look for SDK changes in the pull request
+        id: compare
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet HEAD^ -- sdk/ios .github/workflows/ios-sdk.yml scripts/test-ios-mutants.sh Makefile; then
+            echo "sdk=false" >> "$GITHUB_OUTPUT"
+          fi
+
   package:
-    name: Package on Xcode 16
-    runs-on: macos-15
+    name: Package on Swift 6.0
+    needs: changes
+    if: needs.changes.outputs.sdk != 'false'
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.0
+      options: --user 1001
     timeout-minutes: 20
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_16.0.app/Contents/Developer
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Run the package tests
+        working-directory: sdk/ios
         run: swift test -Xswiftc -warnings-as-errors
-      - name: Build for iOS 15 devices
-        run: swift build -Xswiftc -warnings-as-errors --triple arm64-apple-ios15.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)"
 
   ios:
     name: iOS on Xcode 26
+    needs: changes
+    if: needs.changes.outputs.sdk != 'false'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Run the package tests and build for iOS 15 devices
+        run: make check-ios
       - name: Build a release for iOS devices
+        working-directory: sdk/ios
         run: xcodebuild build -scheme Pushboy -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
       - name: Run the tests on a simulator
+        working-directory: sdk/ios
         run: xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17' -parallel-testing-enabled NO
+      - name: Install Muter
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo muter.tar.gz https://github.com/muter-mutation-testing/muter/releases/download/17/muter-17-macos-universal.tar.gz
+          echo '77d8fd147fadb25d838e8673cfc78747bf6f17c1b73727197b77c20e3ab54210  muter.tar.gz' | shasum -a 256 --check
+          tar -xzf muter.tar.gz muter
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Break the SDK and expect the tests to fail
+        run: bash scripts/test-ios-mutants.sh
+
+  result:
+    name: iOS SDK
+    needs: [changes, package, ios]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Expect every job to pass, or to be skipped when the SDK did not change
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            (.changes.outputs.sdk == "false") as $unchanged |
+            map_values(.result) |
+            ., all(.[]; . == "success" or ($unchanged and . == "skipped"))
+          ' <<< "$JOBS"
