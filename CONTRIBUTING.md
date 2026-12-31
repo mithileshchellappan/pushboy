@@ -16,7 +16,7 @@ npx --yes @redocly/cli@2.30.6 lint docs/openapi.yaml
 git diff --check
 ```
 
-Run `make hooks` once in a clone to use the tracked pre-commit hook. It runs `make check` and requires the disposable database. This sets the clone's `core.hooksPath` to `.githooks`.
+Run `make hooks` once in a clone to use the tracked pre-commit hook. It runs `make check`, which requires the disposable database, and `make check-ios` when the commit changes `sdk/ios`. This sets the clone's `core.hooksPath` to `.githooks`.
 
 CI allows new linters and removal of existing exclusions. Other changes to lint policy require an explicit update to the guard in CI. Any dead-code finding fails verification.
 
@@ -25,6 +25,27 @@ Add or update focused automated tests for changed behavior. For a reported bug, 
 For the user send flow, set `PUSHBOY_SMOKE_KEY` and `PUSHBOY_SMOKE_OTHER_KEY` to backend keys from two different disposable tenants. Run `bash scripts/smoke-user-send.sh http://127.0.0.1:8080/v1`. It verifies tenant isolation, user creation retries, installation identify/logout, topic membership, and retained notification history. CI runs the same script against the built container.
 
 For the CI container setup, use Docker Compose 2.24.4 or later with `compose.yaml` and `compose.ci.yaml`. The API is exposed at `http://127.0.0.1:18080`.
+
+### iOS SDK Verification
+
+Use a Mac with Xcode 26 or later. `make check-ios` runs the package tests, builds the SDK for iOS 15 devices and checks the names and links in its documentation.
+
+```bash
+make check-ios
+cd sdk/ios && xcodebuild test -scheme Pushboy -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+The public methods of `PushboyClient` have documentation comments that Xcode shows to app developers. Update them together with the README.
+
+When you change the SDK's logic, also run the deeper checks:
+
+- `bash scripts/test-ios-mutants.sh` makes about a hundred small changes to a copy of the SDK, such as `==` to `!=` or a removed call, and expects the tests to fail for each one. Add a test for every mutant that survives. It needs `jq` and [Muter 17](https://github.com/muter-mutation-testing/muter/releases/tag/17).
+- `PUSHBOY_HOST_CALLS=3 swift test -c release -Xswiftc -enable-testing` in `sdk/ios` tries every order of three calls by the app with lost, late and repeated requests, a restart and changes by another phone. The package tests do the same for two calls.
+- `bash scripts/test-ios-contract.sh` records 400 random histories from the mock server of the SDK tests and expects the same answers from the server router. It needs `PUSHBOY_TEST_DATABASE_URL`.
+
+The [SDK workflow](.github/workflows/ios-sdk.yml) runs all of them for every pull request that changes the SDK, and the package tests with Swift 6.0 on Linux. Other pull requests run only the last one. The `iOS SDK` check reports the result. When GitHub has no free Mac, it fails and lists the job as `abandoned`. Rerun the failed jobs then.
+
+The SDK tests and `TestIOSInstallationContract` replay the same [recorded exchanges](sdk/ios/Tests/PushboyTests/Fixtures/exchanges) against the SDK and the server router. Update the recording, the mock server and both sides together. The tests cannot reach the real Keychain, because it only works in an app. After a change to `Keychain.swift`, run an app with the SDK on a simulator, delete it and install it again. It should take over its token.
 
 ## API Changes
 
@@ -54,7 +75,7 @@ The **SQL performance evidence** job also checks the [PR template](.github/PULL_
 3. Exercise the changed behavior with dummy data. For API changes, start Pushboy against disposable PostgreSQL, call the affected routes over HTTP and pass returned IDs into subsequent calls where the workflow uses them. Check tenant isolation where relevant and rehearse changed migrations against a populated disposable database. For docs-only PRs, check the changed instructions and links. Record the tested commit SHA, what you ran, and the result in the PR.
 4. Read the diff line by line and remove redundancy, unnecessary helpers, and unnecessary comments. If cleanup or a later push changes behavior covered by the live check, rerun the affected paths and update the result and tested SHA.
 5. If the PR head changed after the last Codex review, get a completed GitHub Codex review for the latest commit. Address any findings that require changes, re-test affected paths, and repeat the review on the new head. Record the full tested SHA and results under `## Verification` and link the bot’s completed Codex Review Summary comment. Saving the description reruns the [PR evidence checks](.github/workflows/pr-evidence.yml). The reviewed head check will fail until the current commit has a completed review with no unresolved findings and the summary is linked.
-6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit and the SQL performance evidence and push delivery latency checks to pass. When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
+6. Before merging, confirm that the recorded verification still covers the reviewed head, resolve actionable review findings, and wait for every job in [CI](.github/workflows/ci.yml) to pass on that commit and the SQL performance evidence, push delivery latency and [iOS SDK](.github/workflows/ios-sdk.yml) checks to pass. When merging with `gh pr merge`, pass `--match-head-commit <reviewed-sha>` so a new push cannot replace the reviewed head.
 
 ## Push delivery performance
 

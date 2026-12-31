@@ -34,6 +34,7 @@ run_go_tests() {
         ["server", "TestOperatorAdminHTTP"],
         ["server", "TestTenantLiveActivityChannelHTTP"],
         ["server", "TestTenantLiveActivityRegistrationHTTP"],
+        ["server", "TestIOSInstallationContract"],
         ["server", "TestPushProcessCrashRecovery"],
         ["apns", "TestAPNsLostReplyOrDialRefusalPreserveDefinitiveOutcome/lost_reply"],
         ["fcm", "TestFCMLostReplyDoesNotRetryOrLoseUncertainty"],

@@ -1,0 +1,47 @@
+[
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 201, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$register", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 0},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 1, "valid": true}
+  },
+  {
+    "sender": "backend", "method": "PUT", "path": "/v1/devices/$installation/push-registration",
+    "body": {"operationId": "$backendConfirm", "providerConfigId": "$route", "token": "00abff", "expectedRegistrationVersion": 1, "expectedRegistrationId": "$registration"},
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 2, "valid": true}
+  },
+  {
+    "method": "DELETE", "path": "/v1/users/$guest/tokens/$registration?ownershipVersion=1&registrationVersion=1",
+    "status": 409
+  },
+  {
+    "method": "GET", "path": "/v1/devices/$installation/push-registration",
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 2, "valid": true}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  },
+  {
+    "method": "DELETE", "path": "/v1/users/$guest/tokens/$registration?ownershipVersion=1&registrationVersion=2",
+    "status": 204, "lost": true
+  },
+  {
+    "method": "DELETE", "path": "/v1/users/$guest/tokens/$registration?ownershipVersion=1&registrationVersion=2",
+    "status": 404
+  },
+  {
+    "method": "GET", "path": "/v1/devices/$installation/push-registration",
+    "status": 200, "reply": {"id": "$registration", "providerConfigId": "$route", "provider": "apns", "registrationVersion": 2, "valid": false}
+  },
+  {
+    "method": "PUT", "path": "/v1/devices/$installation",
+    "body": {},
+    "status": 200, "reply": {"id": "$installation", "uid": "$guest", "ownershipVersion": 1}
+  }
+]

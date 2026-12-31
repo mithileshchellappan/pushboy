@@ -177,7 +177,35 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 	if !ok {
 		return
 	}
+	change, claim, ok := decodePushRegistration(w, r)
+	if !ok {
+		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
+		return
+	}
+	var registration storage.TenantPushRegistration
+	var err error
+	if claim != nil {
+		registration, err = s.store.ClaimPush(r.Context(), tenantID, deviceID, change, *claim)
+	} else {
+		registration, err = s.store.RegisterPush(r.Context(), tenantID, deviceID, change)
+		var bound *storage.PushEndpointBoundError
+		if errors.As(err, &bound) {
+			s.respond(w, r, struct {
+				Source storage.TenantPushClaimSource `json:"source"`
+			}{Source: bound.Source}, http.StatusConflict)
+			return
+		}
+	}
+	if err != nil {
+		writeInstallationError(w, r, err)
+		return
+	}
+	s.respond(w, r, registration, http.StatusOK)
+}
+
+func decodePushRegistration(w http.ResponseWriter, r *http.Request) (storage.TenantPushRegistrationChange, *storage.TenantPushClaim, bool) {
 	var change storage.TenantPushRegistrationChange
+	var ok bool
 	var operationID, providerConfigID string
 	var expectedID *string
 	var expectedVersion *int64
@@ -198,50 +226,27 @@ func (s *Server) handleRegisterPush(w http.ResponseWriter, r *http.Request, tena
 	if !decodeTenantObjectRequest(w, r, maxPushRegistrationRequestBytes, fields) ||
 		expectedVersion == nil || *expectedVersion < 0 || (expectedID == nil) != (*expectedVersion == 0) ||
 		len(change.Token) == 0 || len(change.Token) > storage.MaxPushRegistrationTokenBytes {
-		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
-		return
+		return change, nil, false
 	}
 	change.OperationID, ok = parseNonzeroUUID(operationID)
 	providerID, providerOK := parseNonzeroUUID(providerConfigID)
 	if !ok || !providerOK {
-		writeInstallationError(w, r, storage.ErrInvalidTenantResource)
-		return
+		return change, nil, false
 	}
 	change.ProviderConfigID = providerID
 	if expectedID != nil {
 		id, ok := parseNonzeroUUID(*expectedID)
 		if !ok {
-			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
-			return
+			return change, nil, false
 		}
 		change.ExpectedRegistrationID = &id
 	}
 	change.ExpectedRegistrationVersion = *expectedVersion
-
-	var registration storage.TenantPushRegistration
-	var err error
-	if claiming {
-		claim.Source, ok = decodeClaimSource(source)
-		if !ok || claim.ExpectedOwnershipVersion < 1 {
-			writeInstallationError(w, r, storage.ErrInvalidTenantResource)
-			return
-		}
-		registration, err = s.store.ClaimPush(r.Context(), tenantID, deviceID, change, claim)
-	} else {
-		registration, err = s.store.RegisterPush(r.Context(), tenantID, deviceID, change)
-		var bound *storage.PushEndpointBoundError
-		if errors.As(err, &bound) {
-			s.respond(w, r, struct {
-				Source storage.TenantPushClaimSource `json:"source"`
-			}{Source: bound.Source}, http.StatusConflict)
-			return
-		}
+	if !claiming {
+		return change, nil, true
 	}
-	if err != nil {
-		writeInstallationError(w, r, err)
-		return
-	}
-	s.respond(w, r, registration, http.StatusOK)
+	claim.Source, ok = decodeClaimSource(source)
+	return change, &claim, ok && claim.ExpectedOwnershipVersion >= 1
 }
 
 func decodeClaimSource(raw json.RawMessage) (storage.TenantPushClaimSource, bool) {

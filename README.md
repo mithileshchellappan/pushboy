@@ -134,6 +134,85 @@ EOF
 
 </details>
 
+## iOS SDK
+
+The Swift package in [`sdk/ios`](sdk/ios) keeps one app installation's account, APNs token, topics and notification permission in step with Pushboy. It supports iOS 15 or later and builds with Xcode 26 or later. It is a preview without a release. Add it to Xcode as a local package.
+
+```swift
+let pushboy = try PushboyClient(
+    publicAppKey: publicAppKey,
+    providerConfigId: providerConfigId,
+    apiURL: URL(string: "https://push.example.com")!
+)
+pushboy.syncAutomatically { error in handle(error) }
+```
+
+This client enrolls the phone and registers its token with your server. [Enable phone access](docs/setup.md#mobile-enrollment) there first to get `publicAppKey`. `providerConfigId` is the ID of your app's APNs [provider route](docs/setup.md#tenant-provider-credentials). `apiURL` has to use HTTPS, except on `localhost`. The SDK keeps the secret of the installation in the Keychain. Never put a Pushboy server key in an app.
+
+Phones cannot change accounts, topics or notification permission, turn push off or revoke themselves on the server [yet](https://github.com/mithileshchellappan/pushboy/issues/177). With `apiURL` the methods for that throw an error, usually `.unsupported`. Until then your backend can assign the account with its server key. Wait until a `sync()` has succeeded and `owner` is set. Then send `installationId` and `owner.ownershipVersion` to your backend, which can [identify](docs/setup.md#installation-api) the installation with them. The version goes up with every change of account, so for each later login or logout your backend has to use the `ownershipVersion` from Pushboy's last answer. The SDK does not notice these changes: `isIdentified` stays `false`, and `owner` can be out of date. Your backend must not create the installation itself, because the phone could then no longer enroll and would get `.revoked`.
+
+To build against the complete SDK, pass your own `transport`, for example a mock:
+
+```swift
+let pushboy = try PushboyClient(
+    publicAppKey: "store-ios",
+    providerConfigId: providerConfigId,
+    proof: { request in try await backend.proof(for: request) },
+    transport: { request, proof in try await mock.respond(to: request, proof: proof) }
+)
+pushboy.syncAutomatically { error in handle(error) }
+try pushboy.identify(namespace: "store", externalId: customerId)
+```
+
+`proof` asks your own backend to approve the exact account or private topic change in `request`. Return `nil` if the backend refuses for good. Throw if a later attempt could succeed, for example when the backend cannot be reached or the user's session has to be renewed first.
+
+Create one client per app key at launch and keep it for as long as the app runs, for example in a property of the app delegate. A client that is released stops. Each change is saved on the device before its method returns, but nothing is sent before the app calls `syncAutomatically` or `sync()`.
+
+`syncAutomatically` sends the saved changes at once, after every further change, when the app enters the foreground and when the network returns or changes. Call it once at launch, or after the user has agreed if your app asks for consent. After an error it waits before the next attempt: 1 second at first, then twice as long each time, up to 1 minute. New changes wait too. Only entering the foreground, a new network or a call of `sync()` ends the pause early. Call `sync()` after a change that should not wait, for example a logout. An app with scenes also enters the foreground right after its launch, so a first attempt that fails at once, for example with a mock, is repeated once without a pause. A refused change that is dropped does not stop the others.
+
+The closure receives every error on a background thread, including those that `sync()` throws. They arrive at the end of an attempt, which can take 30 seconds if a later request hangs. The client keeps the closure, so capture the client weakly in it. Do not call `sync()` there, because that would skip the pause.
+
+`sync()` sends the saved changes now and throws the first error. Use it alone if your app decides itself when to send, for example in its tests. Without `syncAutomatically` it stops at that error and keeps the remaining changes for the next call, unless the table below says they are dropped. An interrupted request is retried with the same operation ID, even after a restart. Overlapping calls share one run and its result. Cancelling a caller does not stop the run.
+
+`proof` and `transport` each have 30 seconds to answer. Time in which iOS suspends the app does not count. If a new login or logout replaces their request, the next attempt stops waiting for them at once. In both cases the SDK cancels the callback's task and ignores a late answer. Stop the request when that happens, as the async methods of `URLSession` do. Otherwise it can still be running when the next call starts, and an old topic or permission change can arrive after a newer one. Do not block the thread inside a callback, for example with a semaphore. Do not call `sync()` there either, because it would wait for itself until the time is up. While a callback that took too long is still running, `syncAutomatically` repeats its request only when the app enters the foreground, the network changes or you call `sync()`. Until then the changes behind it wait, and the closure receives `.timedOut` after every pause.
+
+- **Token:** call `registerForRemoteNotifications()` on every launch and pass the result to `didRegisterForRemoteNotifications(deviceToken:)`. The token does not depend on notification permission. Report permission with `updateNotificationPermission(_:)` on every launch and when it changes. `invalidateRegistration()` turns push off until a token is passed again, so an app that keeps push off must not pass the token at the next launch.
+- **Account:** an installation starts anonymous. Only behind your own `transport` can your backend give it an account before the phone enrolls. The latest `identify` or `logout` wins, even while an earlier login is being sent. A switch to another account signs the previous one out first, so its notifications stop even if the new login has to wait. That also happens if the app switches back before anything was sent. The SDK does not know about an account that your backend assigned itself, so a refused login may or may not sign that account out. If your backend does that, call `logout()` before the switch. A refused login leaves the installation signed out and drops the topic changes queued behind it. Only a refused repeat of a login that the SDK has already confirmed changes nothing. `sync()` finishes the sign-out before it reports the refusal, or in the next call if the connection fails. Leaving an account discards its unsent topic changes. A change of account goes ahead of token and permission changes, even while one of them is being sent. They wait until a login is approved or refused, so a new phone gets no push before that.
+- **Topics:** `setSubscription(_:subscribed:)` accepts public topics before and after a login. A private topic needs a confirmed login and approval from `proof`. Right after a first `identify` the method still throws `.identificationRequired`, so wait for a successful `sync()`. Topic changes also go ahead of token and permission changes, so one that keeps failing delays the push token.
+- **Reinstall:** state is kept in Application Support and left out of backups. A reinstalled app or restored phone normally enrolls as a new installation and takes over its token. With `apiURL` it proves its right to the token with the secret of the previous installation, which stays in the Keychain when the app is deleted.
+- **Revoke:** `revoke()` retires the installation. After it syncs, `startNewInstallation()` enrolls again.
+- **Launch:** the initializer throws `.installationInUse` while another client uses the same app key. It throws a file error while the phone has not been unlocked since a restart, so try again after the unlock. Do not share the storage directory with an app extension.
+
+With `syncAutomatically` you do not need the calls of `sync()` that this table mentions.
+
+| Error | Cause | Next step |
+| --- | --- | --- |
+| `.rejected(operation)` | Pushboy or your backend refused this change. A refused enrollment, refresh, logout or revocation stays queued. Any other refused change is dropped. | Correct the input or ask the user to sign in again. Call `sync()` again to send the changes behind it. |
+| `.rejected(.claim)` | Another installation holds the token, and this phone has no secret that Pushboy accepts for it, for example because your backend revoked the previous installation's access. | Let your backend check the phone and [move the token](docs/setup.md#installation-api) with its server key. The SDK tries again at the next launch. |
+| `.ownershipConflict` | The account was changed outside this app. Its unsent topic changes were dropped. | Call `identify` or `logout`, then set the topics again. |
+| `.registrationConflict` | Another installation or account holds the token, or the registration changed twice during one `sync()`. The change stays queued, so push can still be on after `invalidateRegistration()`. | Identify the token's account if needed. The next `sync()` tries again. |
+| `.revoked` | Pushboy revoked the installation, for example because its account was deleted, or its secret is missing from the Keychain. Each `sync()` reports it until the app responds. | Call `startNewInstallation()`, then set the token, account, permission and topics again. |
+| `.proofRequired` | A saved login or private topic change needs `proof`, but the client was created without it. | Create the client with `proof`. |
+| `.invalidResponse` | The reply does not fit the request. The change stays queued. | Check `apiURL` or fix the transport. |
+| `.unavailable` | The server is overloaded, down or asked to try again later. Pushboy also does that while phone access is off and for an unknown `publicAppKey`. The change stays queued. | Call `sync()` later. If it keeps happening, check the key and the server's settings. |
+| `.unsupported` | Phones cannot make this change on the server yet. Nothing was saved. | Let your backend make the change, or use your own transport. |
+| `.timedOut` | `proof` or `transport` did not answer within 30 seconds. The change stays queued. | Call `sync()` later. If it happens again, make sure the callback returns or throws within 30 seconds, for example with a shorter network timeout. |
+| An error from `proof`, `transport`, the network or the Keychain, or a file error | The outcome is unknown or could not be saved. | Call `sync()` later. |
+
+`transport` sends one request and returns Pushboy's answer. It throws when the outcome is unknown or a later attempt could succeed.
+
+| `request.operation` | Accepted | An expected version is out of date |
+| --- | --- | --- |
+| `.enroll`, `.refresh`, `.permission` | `.installation` | |
+| `.identify`, `.logout` | `.installation` | `.ownershipConflict` |
+| `.membership` | `.accepted` | `.ownershipConflict` |
+| `.register` | `.registration`, or `.bound` when another installation holds the token | `.registrationConflict` |
+| `.claim` | `.registration` | `.registrationConflict` |
+| `.invalidateRegistration` | `.accepted` | `.registrationConflict` |
+| `.revoke` | `.accepted` | |
+
+`.registrationConflict(current:)` carries the registration Pushboy now has for this installation, or `nil` if there is none. Return it also when an old device of another account holds the token, and when there was nothing left to invalidate. Any request can also be `.rejected` when Pushboy refuses it for good, or `.revoked` when Pushboy no longer knows the installation.
+
 ## Architecture
 
 ```mermaid
