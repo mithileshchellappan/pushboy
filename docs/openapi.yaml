@@ -1527,7 +1527,13 @@ paths:
                         DeviceID: {type: string, format: uuid}
                         RegistrationID: {type: string, format: uuid}
                         Status: {type: string, enum: [PENDING, SENDING, SUCCESS, FAILED, SKIPPED, UNKNOWN]}
-                        StatusReason: {type: string}
+                        StatusReason:
+                          type: string
+                          description: >-
+                            An oversized message fails with payload_too_large before transmission.
+                            FCM registration_mismatch invalidates only the admitted registration
+                            if it is still current. third_party_auth_failed preserves the registration.
+                            Neither FCM error disables the route.
                         DispatchedAt: {type: [string, "null"], format: date-time, description: For a skipped receipt this is when the skip was recorded.}
                   next_cursor: {type: string}
                   has_more: {type: boolean}
@@ -2543,7 +2549,7 @@ components:
         Pushboy adds notification_id to APNs custom data and FCM message.data.
         The encoded APNs body and FCM message excluding the target token each have
         a 4096-byte limit including the ID. Oversize messages fail per recipient
-        with provider_rejected before transmission.
+        with payload_too_large before transmission.
       unevaluatedProperties: false
       allOf:
         - $ref: "#/components/schemas/NotificationPayload"

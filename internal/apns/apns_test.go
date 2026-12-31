@@ -746,7 +746,7 @@ func TestAPNsNotificationPayloadLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	data["text"] += "x"
-	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); !errors.Is(err, model.ErrProviderFailed) || calls != 1 {
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); !errors.Is(err, model.ErrProviderPayloadTooLarge) || calls != 1 {
 		t.Fatalf("oversize APNs payload = %v, %d attempts", err, calls)
 	}
 }

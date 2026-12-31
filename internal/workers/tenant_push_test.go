@@ -146,6 +146,8 @@ func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 		{"preflight", model.ErrProviderUnavailable, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
 		{"preflight canceled", context.Canceled, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
 		{"transient provider refusal", model.ErrProviderTransientRefusal, model.DeliveryStatusFailed, model.TenantPushReasonProviderUnavailable},
+		{"payload too large", model.ErrProviderPayloadTooLarge, model.DeliveryStatusFailed, "payload_too_large"},
+		{"third-party credentials", model.ErrProviderThirdPartyAuth, model.DeliveryStatusFailed, "third_party_auth_failed"},
 		{"permanent provider refusal", model.ErrProviderFailed, model.DeliveryStatusFailed, model.TenantPushReasonProviderRejected},
 		{"provider outcome unknown", model.ErrProviderOutcomeUnknown, model.DeliveryStatusUnknown, model.TenantPushReasonDeliveryUnknown},
 	} {
@@ -170,23 +172,31 @@ func TestDispatchTenantPushDistinguishesKnownFailuresFromUnknown(t *testing.T) {
 }
 
 func TestDispatchTenantPushInvalidationUsesAdmissionVersion(t *testing.T) {
-	task, store := newTenantPushWorkerFixture()
-	store.attempt.RegistrationVersion = 2
-	store.admittedVersion = 3
-	routes := &fakeTenantPushRoutes{err: model.ErrProviderInvalidToken}
-	outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
-		t.Fatal(err)
-	}
-	delivery, err := outcomes.Receive(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if receipt := delivery.Get().Receipt; routes.calls != 1 || !receipt.InvalidateRegistration ||
-		receipt.AdmittedRegistrationVersion != store.admittedVersion {
-		t.Fatalf("provider rejection for the reconfirmed registration = %+v, %d sends", receipt, routes.calls)
+	for _, tc := range []struct {
+		err    error
+		reason string
+	}{
+		{model.ErrProviderInvalidToken, "invalid_registration"},
+		{model.ErrProviderRegistrationMismatch, "registration_mismatch"},
+	} {
+		task, store := newTenantPushWorkerFixture()
+		store.attempt.RegistrationVersion = 2
+		store.admittedVersion = 3
+		routes := &fakeTenantPushRoutes{err: tc.err}
+		outcomes := pipeline.NewMemoryPipeline[model.SendOutcome](1)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := DispatchTenantPush(ctx, store, routes, task, outcomes); err != nil {
+			t.Fatal(err)
+		}
+		delivery, err := outcomes.Receive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if receipt := delivery.Get().Receipt; routes.calls != 1 || !receipt.InvalidateRegistration ||
+			receipt.AdmittedRegistrationVersion != store.admittedVersion || receipt.StatusReason != tc.reason {
+			t.Fatalf("provider rejection for the reconfirmed registration = %+v, %d sends", receipt, routes.calls)
+		}
 	}
 }
 

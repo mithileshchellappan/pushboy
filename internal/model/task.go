@@ -21,13 +21,16 @@ const (
 )
 
 const (
-	TenantPushReasonRecipientStale      = "recipient_stale"
-	TenantPushReasonProviderRejected    = "provider_rejected"
-	TenantPushReasonProviderUnavailable = "provider_unavailable"
-	TenantPushReasonInvalidRegistration = "invalid_registration"
-	TenantPushReasonDeliveryUnknown     = "delivery_unknown"
-	TenantPushReasonEnqueueFailed       = "enqueue_failed"
-	TenantPushReasonExpired             = "expired"
+	TenantPushReasonRecipientStale       = "recipient_stale"
+	TenantPushReasonProviderRejected     = "provider_rejected"
+	TenantPushReasonProviderUnavailable  = "provider_unavailable"
+	TenantPushReasonInvalidRegistration  = "invalid_registration"
+	TenantPushReasonRegistrationMismatch = "registration_mismatch"
+	TenantPushReasonThirdPartyAuth       = "third_party_auth_failed"
+	TenantPushReasonPayloadTooLarge      = "payload_too_large"
+	TenantPushReasonDeliveryUnknown      = "delivery_unknown"
+	TenantPushReasonEnqueueFailed        = "enqueue_failed"
+	TenantPushReasonExpired              = "expired"
 
 	TenantPushReasonProviderDisabled            = "provider_disabled"
 	TenantPushReasonProviderAuthorizationFailed = "provider_authorization_failed"

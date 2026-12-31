@@ -179,8 +179,11 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	message.Android = android
 
 	content, err := json.Marshal(message)
-	if err != nil || len(content) > 4096 {
+	if err != nil {
 		return model.ErrProviderFailed
+	}
+	if len(content) > 4096 {
+		return model.ErrProviderPayloadTooLarge
 	}
 	message.Token = token
 	err = c.sendMessageWithAdmission(ctx, message, admit, false)
@@ -422,7 +425,15 @@ func parseFCMError(body []byte, status int) error {
 			if status == http.StatusNotFound {
 				return unregisteredTokenError{}
 			}
-		case "SENDER_ID_MISMATCH", "THIRD_PARTY_AUTH_ERROR":
+		case "SENDER_ID_MISMATCH":
+			if status == http.StatusForbidden {
+				return model.ErrProviderRegistrationMismatch
+			}
+			return model.ErrProviderFailed
+		case "THIRD_PARTY_AUTH_ERROR":
+			if status == http.StatusUnauthorized {
+				return model.ErrProviderThirdPartyAuth
+			}
 			return model.ErrProviderFailed
 		}
 	}

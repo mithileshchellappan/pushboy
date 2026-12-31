@@ -253,6 +253,14 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	case errors.Is(err, model.ErrProviderOutcomeUnknown):
 		receipt.Status = model.DeliveryStatusUnknown
 		receipt.StatusReason = model.TenantPushReasonDeliveryUnknown
+	case errors.Is(err, model.ErrProviderPayloadTooLarge):
+		receipt.StatusReason = model.TenantPushReasonPayloadTooLarge
+	case errors.Is(err, model.ErrProviderThirdPartyAuth):
+		receipt.StatusReason = model.TenantPushReasonThirdPartyAuth
+	case errors.Is(err, model.ErrProviderRegistrationMismatch):
+		receipt.StatusReason = model.TenantPushReasonRegistrationMismatch
+		receipt.InvalidateRegistration = true
+		receipt.AdmittedRegistrationVersion = admittedRegistrationVersion
 	case errors.Is(err, model.ErrProviderInvalidToken):
 		receipt.StatusReason = model.TenantPushReasonInvalidRegistration
 		receipt.InvalidateRegistration = true

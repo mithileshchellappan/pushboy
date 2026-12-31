@@ -688,12 +688,40 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("reconfirmation did not clear invalidation evidence: %+v", reconfirmed)
 	}
 	jobID, receiptID = createJob(model.NotificationJobStatusDispatched)
-	register(&reconfirmed)
+	latest, _ := register(&reconfirmed)
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, pendingJobID, pendingReceiptID, uuid.New()); !errors.Is(err, ErrTenantPushRecipientStale) {
 		t.Fatalf("receipt from before registration invalidation was admitted after reactivation: %v", err)
 	}
-	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, receiptID, uuid.New()); err != nil {
-		t.Fatalf("claim newly accepted recipient after reactivation and reconfirmation: %v", err)
+	for _, tc := range []struct {
+		reason  string
+		version int64
+		valid   bool
+	}{
+		{"registration_mismatch", reconfirmed.RegistrationVersion, true},
+		{"third_party_auth_failed", latest.RegistrationVersion, true},
+		{"payload_too_large", latest.RegistrationVersion, true},
+		{"registration_mismatch", latest.RegistrationVersion, false},
+	} {
+		claimID = uuid.New()
+		if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID); err != nil {
+			t.Fatal(err)
+		}
+		failure := model.DeliveryReceipt{TenantID: tenant, JobID: jobID, ID: receiptID, ClaimID: claimID,
+			Status: model.DeliveryStatusFailed, StatusReason: tc.reason, InvalidateRegistration: tc.reason == "registration_mismatch",
+			AdmittedRegistrationVersion: tc.version}
+		if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{failure}); err != nil {
+			t.Fatal(err)
+		}
+		receipts, err := store.ListTenantJobReceipts(ctx, tenant, jobID, "", 2)
+		if err != nil || len(receipts) != 1 || receipts[0].StatusReason != tc.reason {
+			t.Errorf("receipt for %s: %+v, %v", tc.reason, receipts, err)
+		}
+		if got, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || got.Valid != tc.valid {
+			t.Fatalf("registration after %s at version %d: %+v, %v", tc.reason, tc.version, got, err)
+		}
+		if tc.valid {
+			jobID, receiptID = createJob(model.NotificationJobStatusDispatched)
+		}
 	}
 }
 
