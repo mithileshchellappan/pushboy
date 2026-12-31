@@ -86,10 +86,19 @@ func (s *fakeTenantDispatchProviderStore) MarkAuthorizationFailed(context.Contex
 	panic("unexpected authorization failure")
 }
 
-type rejectedCredentials struct{ admittedDispatcher }
+type rejectedPush struct {
+	admittedDispatcher
+	beforeAdmission bool
+	err             error
+}
 
-func (rejectedCredentials) SendWithAdmission(context.Context, string, *model.NotificationPayload, model.ProviderAdmission) error {
-	return model.ErrProviderAuthorization
+func (d rejectedPush) SendWithAdmission(ctx context.Context, _ string, _ *model.NotificationPayload, admit model.ProviderAdmission) error {
+	if !d.beforeAdmission {
+		if err := admit.Check(ctx); err != nil {
+			return err
+		}
+	}
+	return d.err
 }
 
 func TestPushCredentialFailureAfterRotation(t *testing.T) {
@@ -97,7 +106,7 @@ func TestPushCredentialFailureAfterRotation(t *testing.T) {
 	router := NewTenantChannelRouter(nil, &config.Config{})
 	router.providers = providers
 	ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
-	router.pushClients[ref] = tenantDeliveryClient{dispatcher: rejectedCredentials{}, version: 3}
+	router.pushClients[ref] = tenantDeliveryClient{dispatcher: rejectedPush{beforeAdmission: true, err: model.ErrProviderAuthorization}, version: 3}
 	for range 20 {
 		err := router.SendPush(t.Context(), ref, model.FCM, 3, "token", &model.NotificationPayload{}, func(_ context.Context, route model.ProviderRef, version int64) error {
 			if route != ref || version != 3 {
@@ -111,5 +120,20 @@ func TestPushCredentialFailureAfterRotation(t *testing.T) {
 	}
 	if providers.versionCalls != 0 || providers.credentialCalls != 0 {
 		t.Fatal("cached clients fetched configuration per token")
+	}
+}
+
+func TestFCMRecipientFailuresKeepRouteReady(t *testing.T) {
+	router := NewTenantChannelRouter(nil, &config.Config{})
+	router.providers = &fakeTenantDispatchProviderStore{}
+	ref := model.ProviderRef{TenantID: uuid.New(), RouteID: uuid.New()}
+	for _, rejection := range []error{model.ErrProviderRegistrationMismatch, model.ErrProviderThirdPartyAuth} {
+		router.pushClients[ref] = tenantDeliveryClient{dispatcher: rejectedPush{err: rejection}, version: 1}
+		err := router.SendPush(t.Context(), ref, model.FCM, 1, "token", &model.NotificationPayload{}, func(context.Context, model.ProviderRef, int64) error {
+			return nil
+		})
+		if !errors.Is(err, rejection) {
+			t.Fatalf("FCM route returned %v for %v", err, rejection)
+		}
 	}
 }

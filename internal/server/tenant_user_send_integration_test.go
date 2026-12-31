@@ -656,6 +656,8 @@ func TestTenantUserSendIsolation(t *testing.T) {
 	assertProperties(secondProperties, `{"subscriptionLevel":"trial"}`, `{"theme":"dark"}`)
 	movedJob := submit(secondAccount, fmt.Sprintf(`{"title":%q}`, movedTitle))
 	dispatchTasks(fanout(movedJob, 1))
+	oversizeJob := submit(b, fmt.Sprintf(`{"title":%q}`, strings.Repeat("x", 4096)))
+	dispatchTasks(fanout(oversizeJob, 1))
 	lostJob := submit(b, fmt.Sprintf(`{"title":%q}`, lostTitle))
 	dispatchTasks(fanout(lostJob, 1))
 	retryJob := submit(a, fmt.Sprintf(`{"title":%q}`, retryTitle))
@@ -736,6 +738,7 @@ func TestTenantUserSendIsolation(t *testing.T) {
 		reason        string
 	}{
 		{bJob.ID, b.bearer, bPhoneReg.ID, model.DeliveryStatusSuccess, ""},
+		{oversizeJob.ID, b.bearer, bPhoneReg.ID, model.DeliveryStatusFailed, "payload_too_large"},
 		{movedJob.ID, secondAccount.bearer, confirmedPhone.ID, model.DeliveryStatusSuccess, ""},
 		{lostJob.ID, b.bearer, bPhoneReg.ID, model.DeliveryStatusUnknown, model.TenantPushReasonDeliveryUnknown},
 	} {
