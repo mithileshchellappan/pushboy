@@ -9,6 +9,13 @@
 - For changes in `sdk/ios`, also run the [iOS SDK checks](CONTRIBUTING.md#ios-sdk-verification) on a Mac. Test against mock transports and the recorded exchanges. Keep server keys, server internals and endpoints that OpenAPI does not define out of the SDK. Each public method of `PushboyClient`, including the initializer, has a documentation comment. This is the one exception to the rule against code comments.
 - Follow the [PR workflow](CONTRIBUTING.md#pull-request-workflow). Block merge on missing verification, unresolved review findings, failing CI or a performance regression. Verify the final reviewed commit.
 
+## Scope and handoff
+
+- Read the assigned issue, the [release roadmap](https://github.com/mithileshchellappan/pushboy/issues/47) and current PRs. Confirm the active milestone, acceptance criteria, exclusions and actual base and head commits before editing.
+- Stay within the assigned milestone and workstream. Links and stacked PRs describe dependencies. They do not expand the assignment. Ask before changing scope, architecture, acceptance criteria, infrastructure costs or release order. Keep unrelated findings separate.
+- Prefer the runnable `pushboy` environment in Codex Cloud for development, review and verification. Select the one with only `mithileshchellappan/pushboy`. Verify the checkout against GitHub because the saved revision can be stale. Give parallel agents independent tasks and isolated checkouts. Verify their diffs and evidence. Use a Mac for required Apple tooling. If Cloud cannot run a server task, report why and ask before moving it to the Mac.
+- At handoff, record decisions, rejected alternatives and reasons, the tested revision, outstanding checks and the next in-scope step. Use the existing issue or PR when authorized to post, otherwise report in chat. Stop at the milestone boundary. Get explicit approval for crossing it, changing a performance target or touching production.
+
 ## Independent review
 
 Compare the complete diff with the PR base and the agreed scope. Trace each changed implementation from a real production entry point. Flag duplicate paths and code reachable only through tests. Identify untested failure and concurrency paths, including interrupted sends, lost replies and ownership changes where applicable. Check the actual pre-fix failure against the regression test. Inspect embedded and dynamic SQL and verify comparable before and after plans, rows, buffers and timings. Report actionable findings with paths, lines and missing evidence. Record the reviewer, caller trace, coverage and scope result in the PR.
