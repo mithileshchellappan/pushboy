@@ -13,7 +13,7 @@
 
 - Read the assigned issue, the [release roadmap](https://github.com/mithileshchellappan/pushboy/issues/47) and current PRs. Confirm the active milestone, acceptance criteria, exclusions and actual base and head commits before editing.
 - Stay within the assigned milestone and workstream. Links and stacked PRs describe dependencies. They do not expand the assignment. Ask before changing scope, architecture, acceptance criteria, infrastructure costs or release order. Keep unrelated findings separate.
-- Prefer agents in the saved Pushboy Cloud environment for development, review and verification. Give parallel agents independent tasks and isolated checkouts. Verify their diffs and evidence. Use a Mac for required Apple tooling. If Cloud is blocked, report the blocker and ask before moving server work to the Mac.
+- Prefer the runnable `pushboy` environment in Codex Cloud for development, review and verification. Select the one with only `mithileshchellappan/pushboy`. Verify the checkout against GitHub because the saved revision can be stale. Give parallel agents independent tasks and isolated checkouts. Verify their diffs and evidence. Use a Mac for required Apple tooling. If Cloud cannot run a server task, report why and ask before moving it to the Mac.
 - At handoff, record decisions, rejected alternatives and reasons, the tested revision, outstanding checks and the next in-scope step. Use the existing issue or PR when authorized to post, otherwise report in chat. Stop at the milestone boundary. Get explicit approval for crossing it, changing a performance target or touching production.
 
 ## Independent review
