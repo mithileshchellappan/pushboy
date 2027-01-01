@@ -67,6 +67,12 @@ build() {
 
 build "$base"
 if [[ $base != "$head" ]]; then build "$head"; fi
+if [[ $scenario == pr ]] && cmp -s "$work/$base/pushboy" "$work/$head/pushboy" &&
+  git diff --quiet "$base" "$head" -- .env .gitattributes go.mod db scripts/perf .github/workflows/performance.yml; then
+  echo "Both commits build the same server, so there is nothing to compare."
+  echo true
+  exit 0
+fi
 base_profile=$(jq -r .diagnostics "$private/$base.json")
 head_profile=$(jq -r .diagnostics "$private/$head.json")
 go build -trimpath -buildvcs=false -o "$work/driver" ./scripts/perf

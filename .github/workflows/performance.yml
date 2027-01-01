@@ -63,6 +63,7 @@ jobs:
       - name: Summarize paired results
         if: always()
         run: |
+          if grep '^Both commits build the same server' "$RUNNER_TEMP/perf.log" >> "$GITHUB_STEP_SUMMARY"; then exit 0; fi
           {
             echo '### Push delivery latency (ms)'
             echo '| Pairs | Arrival | Metric | Base | Gate base | Candidate | Paired changes | Median change | Result |'

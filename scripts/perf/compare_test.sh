@@ -130,3 +130,39 @@ done
 stats=$(jq -c .diagnostics <<<"$profile")
 if output=$(mutation="s/\"diagnostics\":null/\"diagnostics\":$stats/" compare head 10 20 100 pr 2>&1); then exit 1; fi
 grep -q 'instrumented' <<<"$output"
+
+docker() {
+  case "$*" in
+    *' uname -m') echo x86_64 ;;
+    info*) echo 4 ;;
+    'run -d '*) echo 'Measuring' >&2; return 1 ;;
+  esac
+}
+export -f docker
+objects=$(mktemp -d)
+trap 'rm -rf "$objects"' EXIT
+GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git rev-parse --path-format=absolute --git-path objects)
+export GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY=$objects
+
+with_line() {
+  local blob tree
+  blob=$({ git show "HEAD:$1" 2>/dev/null || true; echo "$2"; } | git hash-object -w --stdin)
+  GIT_INDEX_FILE=$objects/index git read-tree HEAD
+  GIT_INDEX_FILE=$objects/index git update-index --add --cacheinfo "100644,$blob,$1"
+  tree=$(GIT_INDEX_FILE=$objects/index git write-tree)
+  git -c user.name=test -c user.email=test@localhost commit-tree -m "$1" "$tree"
+}
+
+expect_timings() {
+  if output=$(SCENARIO=$1 ROUNDS=4 bash scripts/perf/run.sh HEAD "$2" 2>&1); then echo "No timings: $output"; exit 1; fi
+  grep -q 'Measuring' <<<"$output"
+}
+
+output=$(SCENARIO=pr ROUNDS=4 bash scripts/perf/run.sh HEAD "$(with_line README.md text)")
+[[ $output == *'same server'*$'\n'true ]] || exit 1
+expect_timings calibration HEAD
+expect_timings mixed "$(with_line README.md text)"
+expect_timings pr "$(with_line cmd/pushboy/main.go 'func init() { println() }')"
+for file in .env .gitattributes go.mod db/migrations/postgres/000001_init_schema.up.sql scripts/perf/seed.sql .github/workflows/performance.yml; do
+  expect_timings pr "$(with_line "$file" '// text')"
+done
