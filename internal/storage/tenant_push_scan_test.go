@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -321,5 +323,227 @@ func TestPostgresPushAdmissionExpiresWaitingForDevice(t *testing.T) {
 	defer release.Stop()
 	if _, err := store.CheckTenantPushRecipient(ctx, tenant, job.ID, ids[0], claim); !errors.Is(err, ErrTenantPushExpired) {
 		t.Fatalf("admission after deadline = %v", err)
+	}
+}
+
+func TestPostgresPushEmptyMemberPageAndDeviceTakeover(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	store.db.SetMaxOpenConns(1)
+	tenant := tenantPushJobTestTenant(t, store)
+	route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "bulk-project")
+	if _, err := store.CreateTenantTopic(ctx, tenant, "bulk", "Bulk"); err != nil {
+		t.Fatal(err)
+	}
+	os, provider := "ios", model.FCM
+	job, err := store.CreateTenantTopicJob(ctx, tenant, "bulk", &model.NotificationPayload{Title: "Bulk", OS: &os, Provider: &provider}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	var members []string
+	for range 501 {
+		user, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "bulk", ExternalID: uuid.NewString()}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetTenantTopicMembership(ctx, tenant, user.UID, "bulk", TopicMembershipLaneNormal, true); err != nil {
+			t.Fatal(err)
+		}
+		members = append(members, user.UID.String())
+	}
+	slices.Sort(members)
+	register := func(owner, platform string) string {
+		t.Helper()
+		uid := uuid.MustParse(owner)
+		device, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), InstallationObservations{OS: &platform}, &uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := device.ID.String()
+		if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: token}); err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	register(members[0], "Android")
+	var want []string
+	for range 621 {
+		want = append(want, register(members[500], "iOS"))
+	}
+	slices.Sort(want)
+	if ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 500); err != nil || done || len(ids) != 0 {
+		t.Fatalf("empty page = %d, %t, %v", len(ids), done, err)
+	}
+	var cursor string
+	var device uuid.NullUUID
+	if err := store.db.QueryRowContext(ctx, "SELECT cursor_uid, cursor_device FROM push_batches WHERE job_id=$1 AND tenant_id=$2 AND ordinal=0", job.ID, tenant).Scan(&cursor, &device); err != nil || cursor != members[499] || device.Valid {
+		t.Fatalf("empty cursor = %s, %v, %v", cursor, device, err)
+	}
+	register(members[499], "ios")
+	first, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 500)
+	if err != nil || done || len(first) != 500 {
+		t.Fatalf("first device window = %d, %t, %v", len(first), done, err)
+	}
+	if _, err := store.db.ExecContext(ctx, "UPDATE push_batches SET lease_until=now()-interval '1 minute' WHERE job_id=$1 AND ordinal=0", job.ID); err != nil {
+		t.Fatal(err)
+	}
+	restart := tenantKeyManagementStore(t)
+	plan, err := restart.PlanTenantPush(ctx, tenant, job.ID)
+	if err != nil || !slices.Equal(plan.Ordinals, []int{model.PushBatchReplay, 0}) {
+		t.Fatalf("restart plan = %+v, %v", plan, err)
+	}
+	batch.RouteVersions = plan.RouteVersions
+	next, err := restart.ClaimTenantPushBatch(ctx, batch, time.Minute)
+	if err != nil || next <= epoch {
+		t.Fatalf("takeover = %d, %v", next, err)
+	}
+	rest, done, err := restart.ScanTenantPushPage(ctx, batch, next, 500)
+	if err != nil || !done || len(rest) != 121 {
+		t.Fatalf("remaining window = %d, %t, %v", len(rest), done, err)
+	}
+	for i, id := range append(first, rest...) {
+		attempt, err := restart.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, uuid.New())
+		if err != nil || attempt.Token != want[i] || attempt.Platform != model.FCM {
+			t.Fatalf("unexpected recipient %d: %v", i, err)
+		}
+	}
+	if current, err := restart.GetTenantJob(ctx, tenant, job.ID); err != nil || current.TotalCount != len(want) || current.SkippedCount != 0 {
+		t.Fatalf("job totals = %+v, %v", current, err)
+	}
+	if stats := store.db.Stats(); stats.WaitCount != 0 || stats.InUse != 0 {
+		t.Fatalf("single connection was held across pages: %+v", stats)
+	}
+}
+
+func TestPostgresPushPlannedRoutes(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	user, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "account", ExternalID: "one"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[uuid.UUID]int64)
+	register := func() uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		route := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "route-"+id.String()[:18])
+		os := "iOS"
+		if _, _, err := store.EnrollInstallation(ctx, tenant, id, InstallationObservations{OS: &os}, &user.UID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RegisterPush(ctx, tenant, id, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: id.String()}); err != nil {
+			t.Fatal(err)
+		}
+		want[route] = 1
+		return route
+	}
+	rotated := register()
+	for range 65 {
+		register()
+	}
+	job, err := store.CreateTenantUserJob(ctx, tenant, user.UID, &model.NotificationPayload{Title: "Routes"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	register()
+	if _, err := store.db.ExecContext(ctx, "UPDATE provider_configs SET credential_version=2 WHERE tenant_id=$1 AND id=$2", tenant, rotated); err != nil {
+		t.Fatal(err)
+	}
+	want[rotated] = 2
+	ids, done, err := store.ScanTenantPushPage(ctx, batch, epoch, 67)
+	if err != nil || !done || len(ids) != len(want) || len(batch.RouteVersions) != 66 || batch.RouteVersions[rotated] != 1 {
+		t.Fatalf("planned %d routes, returned %d tasks, done %t: %v", len(batch.RouteVersions), len(ids), done, err)
+	}
+	for _, id := range ids {
+		attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, job.ID, id, uuid.New())
+		if err != nil || want[attempt.ProviderRef.RouteID] != attempt.CredentialVersion {
+			t.Fatalf("unexpected route %v at revision %d: %v", attempt.ProviderRef, attempt.CredentialVersion, err)
+		}
+		delete(want, attempt.ProviderRef.RouteID)
+	}
+	if current, err := store.GetTenantJob(ctx, tenant, job.ID); err != nil || current.SkippedCount != 0 || current.TotalCount != 67 {
+		t.Fatalf("route totals %+v, %v", current, err)
+	}
+}
+
+func TestPostgresPushPlatformTargets(t *testing.T) {
+	ctx := t.Context()
+	store := tenantKeyManagementStore(t)
+	tenant := tenantPushJobTestTenant(t, store)
+	user, err := store.CreateTenantUser(ctx, tenant, &TenantUserIdentity{Namespace: "account", ExternalID: "mixed"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTenantTopic(ctx, tenant, "updates", "Updates"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTenantTopicMembership(ctx, tenant, user.UID, "updates", TopicMembershipLaneNormal, true); err != nil {
+		t.Fatal(err)
+	}
+	apple := pushRegistrationTestProvider(t, store, tenant, model.APNS, "sandbox", "com.example.push")
+	firebase := pushRegistrationTestProvider(t, store, tenant, model.FCM, "production", "mixed-project")
+	apnsToken := strings.Repeat("a", 64)
+	register := func(os string, route uuid.UUID, token string) {
+		t.Helper()
+		device, _, err := store.EnrollInstallation(ctx, tenant, uuid.New(), InstallationObservations{OS: &os}, &user.UID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RegisterPush(ctx, tenant, device.ID, TenantPushRegistrationChange{OperationID: uuid.New(), ProviderConfigID: route, Token: token}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register("iOS", apple, apnsToken)
+	register("ios", firebase, "ios")
+	register("Android", firebase, "android")
+	ios, android := "ios", "android"
+	apns, fcm := model.APNS, model.FCM
+	for _, target := range []struct {
+		os       *string
+		provider *model.Platform
+		want     []string
+	}{
+		{nil, nil, []string{apnsToken, "android", "ios"}},
+		{&ios, nil, []string{apnsToken, "ios"}},
+		{nil, &fcm, []string{"android", "ios"}},
+		{&ios, &fcm, []string{"ios"}},
+		{&android, nil, []string{"android"}},
+		{nil, &apns, []string{apnsToken}},
+	} {
+		payload := &model.NotificationPayload{Title: "Filter", OS: target.os, Provider: target.provider}
+		due := time.Now().Add(-time.Minute)
+		job, err := store.CreateTenantTopicJob(ctx, tenant, "updates", payload, PushSchedule{ScheduledAt: &due})
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct, err := store.CreateTenantUserJob(ctx, tenant, user.UID, payload, PushSchedule{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if jobs, err := store.GetScheduledJobs(ctx); err != nil || len(jobs) != 1 || jobs[0].ID != job.ID || !reflect.DeepEqual(jobs[0].Payload, payload) {
+			t.Fatalf("scheduled job lost targeting: %v, %v", jobs, err)
+		}
+		for _, id := range []string{job.ID, direct.ID} {
+			scanTenantPushJob(t, store, tenant, id, len(target.want))
+			ids, err := store.GetTenantPushRecipientBatch(ctx, tenant, id, "", 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, receipt := range ids {
+				attempt, err := store.ClaimTenantPushRecipient(ctx, tenant, id, receipt, uuid.New())
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, attempt.Token)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, target.want) {
+				t.Fatalf("got %v, want %v", got, target.want)
+			}
+		}
 	}
 }

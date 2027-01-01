@@ -50,10 +50,8 @@ func (s *PostgresStore) PlanTenantPush(ctx context.Context, tenantID uuid.UUID, 
 				(SELECT COALESCE(sum(subscribers),0)::bigint FROM topic_subscriber_counts
 					WHERE tenant_id = $1 AND topic_id = job.tenant_topic_id)
 			ELSE 0 END,
-			(SELECT json_object_agg(id, credential_version) FROM (
-				SELECT id, credential_version FROM provider_configs
-				WHERE tenant_id = $1 AND enabled AND NOT authorization_failed ORDER BY id LIMIT 64
-			) AS routes)
+			(SELECT json_object_agg(id, credential_version) FROM provider_configs
+				WHERE tenant_id = $1 AND enabled AND NOT authorization_failed)
 		FROM job`, tenantID, jobID).Scan(&planned, &complete, &replay, &expired, &members, &routes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.PushPlan{}, nil

@@ -29,7 +29,7 @@ func claimScanBatch(t *testing.T, store *PostgresStore, tenant uuid.UUID, jobID 
 	if err != nil || len(plan.Ordinals) != 1 || plan.Ordinals[0] != 0 {
 		t.Fatalf("plan for %s = %v, %v", jobID, plan, err)
 	}
-	batch := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: jobID}, Ordinal: plan.Ordinals[0]}
+	batch := model.PushBatch{Job: model.JobItem{TenantID: tenant, ID: jobID}, Ordinal: plan.Ordinals[0], RouteVersions: plan.RouteVersions}
 	epoch, err := store.ClaimTenantPushBatch(t.Context(), batch, time.Minute)
 	if err != nil || epoch < 1 {
 		t.Fatalf("claim for %s = %d, %v", jobID, epoch, err)
@@ -688,12 +688,40 @@ func TestPostgresTenantPushGuardedInvalidationAndDuplicateClaims(t *testing.T) {
 		t.Fatalf("reconfirmation did not clear invalidation evidence: %+v", reconfirmed)
 	}
 	jobID, receiptID = createJob(model.NotificationJobStatusDispatched)
-	register(&reconfirmed)
+	latest, _ := register(&reconfirmed)
 	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, pendingJobID, pendingReceiptID, uuid.New()); !errors.Is(err, ErrTenantPushRecipientStale) {
 		t.Fatalf("receipt from before registration invalidation was admitted after reactivation: %v", err)
 	}
-	if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, receiptID, uuid.New()); err != nil {
-		t.Fatalf("claim newly accepted recipient after reactivation and reconfirmation: %v", err)
+	for _, tc := range []struct {
+		reason  string
+		version int64
+		valid   bool
+	}{
+		{"registration_mismatch", reconfirmed.RegistrationVersion, true},
+		{"third_party_auth_failed", latest.RegistrationVersion, true},
+		{"payload_too_large", latest.RegistrationVersion, true},
+		{"registration_mismatch", latest.RegistrationVersion, false},
+	} {
+		claimID = uuid.New()
+		if _, err := store.ClaimTenantPushRecipient(ctx, tenant, jobID, receiptID, claimID); err != nil {
+			t.Fatal(err)
+		}
+		failure := model.DeliveryReceipt{TenantID: tenant, JobID: jobID, ID: receiptID, ClaimID: claimID,
+			Status: model.DeliveryStatusFailed, StatusReason: tc.reason, InvalidateRegistration: tc.reason == "registration_mismatch",
+			AdmittedRegistrationVersion: tc.version}
+		if err := store.ApplyPushOutcomeBatch(ctx, []model.DeliveryReceipt{failure}); err != nil {
+			t.Fatal(err)
+		}
+		receipts, err := store.ListTenantJobReceipts(ctx, tenant, jobID, "", 2)
+		if err != nil || len(receipts) != 1 || receipts[0].StatusReason != tc.reason {
+			t.Errorf("receipt for %s: %+v, %v", tc.reason, receipts, err)
+		}
+		if got, err := store.GetPushRegistration(ctx, tenant, device.ID); err != nil || got.Valid != tc.valid {
+			t.Fatalf("registration after %s at version %d: %+v, %v", tc.reason, tc.version, got, err)
+		}
+		if tc.valid {
+			jobID, receiptID = createJob(model.NotificationJobStatusDispatched)
+		}
 	}
 }
 
@@ -824,6 +852,87 @@ func TestPostgresTenantPushAdmissionWaitsForConcurrentChanges(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 		})
+	}
+}
+
+func newPushClaimTarget(t *testing.T, store *PostgresStore) (*PublishJob, string) {
+	t.Helper()
+	tenant := tenantPushJobTestTenant(t, store)
+	uid := enrollScanDevices(t, store, tenant, 1)
+	job, err := store.CreateTenantUserJob(t.Context(), tenant, uid, &model.NotificationPayload{Title: "Claim"}, PushSchedule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, epoch := claimScanBatch(t, store, tenant, job.ID)
+	ids, done, err := store.ScanTenantPushPage(t.Context(), batch, epoch, 1)
+	if err != nil || !done || len(ids) != 1 {
+		t.Fatalf("claim page = %v, %v, %v", ids, done, err)
+	}
+	return job, ids[0]
+}
+
+func TestPostgresTenantPushClaimCommitFailure(t *testing.T) {
+	m, db := newTenantMigrationFixture(t)
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	store := &PostgresStore{db: db}
+	job, id := newPushClaimTarget(t, store)
+	ctx := t.Context()
+	if _, err := db.ExecContext(ctx, `
+		CREATE FUNCTION reject_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'claim commit rejected';
+		END $$;
+		CREATE CONSTRAINT TRIGGER reject_claim AFTER UPDATE ON delivery_receipts
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_claim()`); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, id, uuid.New())
+	if attempt != (TenantPushAttempt{}) || err == nil || !strings.Contains(err.Error(), "claim commit rejected") {
+		t.Fatalf("claim despite failed commit: %v", err)
+	}
+	if ids, err := store.GetTenantPushRecipientBatch(ctx, job.TenantID, job.ID, "", 2); err != nil || len(ids) != 1 || ids[0] != id {
+		t.Fatalf("pending after failed commit: %v, %v", ids, err)
+	}
+}
+
+func TestPostgresTenantPushAdmissionRejectsRotationDuringClaim(t *testing.T) {
+	store := tenantKeyManagementStore(t)
+	job, id := newPushClaimTarget(t, store)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var pid int
+	var route uuid.UUID
+	if err := tx.QueryRowContext(ctx, "SELECT pg_backend_pid(), provider_config_id FROM delivery_receipts WHERE id=$1 FOR UPDATE", id).Scan(&pid, &route); err != nil {
+		t.Fatal(err)
+	}
+	claimID := uuid.New()
+	claimed := make(chan error, 1)
+	go func() {
+		attempt, err := store.ClaimTenantPushRecipient(ctx, job.TenantID, job.ID, id, claimID)
+		if err == nil && (attempt.ProviderRef.RouteID != route || attempt.CredentialVersion != 1) {
+			err = errors.New("wrong route or revision in claim snapshot")
+		}
+		claimed <- err
+	}()
+	waitForPrivateLALock(t, ctx, store.db, pid)
+	if _, err := tx.ExecContext(ctx, "UPDATE provider_configs SET credential_version=2 WHERE tenant_id=$1 AND id=$2", job.TenantID, route); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-claimed; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CheckTenantPushRecipient(ctx, job.TenantID, job.ID, id, claimID); !errors.Is(err, ErrTenantPushRecipientStale) {
+		t.Fatalf("admission after rotation: %v", err)
 	}
 }
 

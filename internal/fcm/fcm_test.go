@@ -38,8 +38,8 @@ func TestParseFCMError(t *testing.T) {
 		{"typed unregistered", unregisteredBody, http.StatusNotFound, true, "registration-token-not-registered"},
 		{"wrong status", unregisteredBody, http.StatusBadRequest, false, "provider request failed"},
 		{"wrong detail type", `{"error":{"details":[{"errorCode":"UNREGISTERED"}]}}`, http.StatusNotFound, false, "provider request failed"},
-		{"third-party auth rejection", `{"error":{"status":"UNAUTHENTICATED","details":[{` + fcmDetails + `,"errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}`, http.StatusUnauthorized, false, "provider request failed"},
-		{"wrong namespace", `{"error":{"status":"PERMISSION_DENIED","details":[{` + fcmDetails + `,"errorCode":"SENDER_ID_MISMATCH"}]}}`, http.StatusForbidden, false, "provider request failed"},
+		{"third-party auth with wrong status", `{"error":{"status":"UNAUTHENTICATED","details":[{` + fcmDetails + `,"errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}`, http.StatusBadRequest, false, "provider request failed"},
+		{"sender mismatch with wrong status", `{"error":{"status":"PERMISSION_DENIED","details":[{` + fcmDetails + `,"errorCode":"SENDER_ID_MISMATCH"}]}}`, http.StatusBadRequest, false, "provider request failed"},
 		{"provider message only", `{"error":{"message":"secret-body-sentinel UNREGISTERED","status":"secret-status-sentinel"}}`, http.StatusNotFound, false, "provider request failed"},
 		{"malformed json", `secret-error-sentinel`, http.StatusInternalServerError, false, "provider request failed"},
 	} {
@@ -223,7 +223,8 @@ func TestFCMRejectedBearerRefresh(t *testing.T) {
 	for _, tc := range []struct {
 		name                        string
 		repeat, stale, refreshed    bool
-		denied                      bool
+		status                      int
+		body                        string
 		attempts, checks, exchanges int
 		want                        error
 	}{
@@ -231,7 +232,11 @@ func TestFCMRejectedBearerRefresh(t *testing.T) {
 		{name: "stale after refresh", stale: true, attempts: 1, checks: 2, exchanges: 2, want: model.ErrProviderAdmission},
 		{name: "one refresh per send", repeat: true, attempts: 2, checks: 2, exchanges: 2, want: model.ErrProviderUnavailable},
 		{name: "late rejection keeps newer bearer", refreshed: true, attempts: 2, checks: 2, exchanges: 1},
-		{name: "permanent IAM rejection", denied: true, attempts: 1, checks: 1, exchanges: 1, want: model.ErrProviderAuthorization},
+		{name: "permanent IAM rejection", status: http.StatusForbidden, body: permissionDenied, attempts: 1, checks: 1, exchanges: 1, want: model.ErrProviderAuthorization},
+		{name: "sender mismatch", status: http.StatusForbidden, attempts: 1, checks: 1, exchanges: 1, want: model.ErrProviderRegistrationMismatch,
+			body: `{"error":{"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"SENDER_ID_MISMATCH"}]}}`},
+		{name: "third-party credentials", status: http.StatusUnauthorized, attempts: 1, checks: 1, exchanges: 1, want: model.ErrProviderThirdPartyAuth,
+			body: `{"error":{"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"THIRD_PARTY_AUTH_ERROR"}]}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts, checks, exchanges := 0, 0, 0
@@ -249,8 +254,8 @@ func TestFCMRejectedBearerRefresh(t *testing.T) {
 				}
 				status, body := http.StatusOK, ""
 				switch {
-				case tc.denied:
-					status, body = http.StatusForbidden, permissionDenied
+				case tc.status != 0:
+					status, body = tc.status, tc.body
 				case attempts == 1 || tc.repeat:
 					status, body = http.StatusUnauthorized, rejectedBody
 				}
@@ -739,5 +744,42 @@ func TestFCMNonPrivateRetryHonorsBoundedRetryAfter(t *testing.T) {
 				t.Fatalf("elapsed = %v, want between %v and %v", elapsed, tc.minElapsed, tc.maxElapsed)
 			}
 		})
+	}
+}
+
+func TestFCMNotificationPayloadLimitAndRetry(t *testing.T) {
+	id := uuid.NewString()
+	client := newClient("target-project", 1, 1, 1)
+	client.oauthGate = make(chan struct{}, 1)
+	client.loadToken = func(context.Context) (*oauth2.Token, error) {
+		return &oauth2.Token{AccessToken: "synthetic"}, nil
+	}
+	attempts, checks := 0, 0
+	client.httpClients[0].Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempts++
+		var wire FcmRequest
+		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire.Message.Token != "device" || wire.Message.Data["notification_id"] != id || wire.Message.Android.CollapseKey != "thread" {
+			t.Fatalf("wrong target, identity or collapse key on attempt %d", attempts)
+		}
+		response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}
+		if attempts == 1 {
+			response.Header = http.Header{"Retry-After": {"0"}}
+			response.StatusCode = http.StatusTooManyRequests
+		}
+		return response, nil
+	})
+	payload := &model.NotificationPayload{Silent: true, CollapseID: "thread", Data: map[string]string{"notification_id": id}}
+	const empty = `{"data":{"notification_id":"","text":""},"android":{"collapse_key":"thread","priority":"NORMAL"}}`
+	payload.Data["text"] = strings.Repeat("x", 4096-len(empty)-len(id))
+	admit := func(context.Context) error { checks++; return nil }
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); err != nil {
+		t.Fatal(err)
+	}
+	payload.Data["text"] += "x"
+	if err := client.SendWithAdmission(t.Context(), "device", payload, admit); !errors.Is(err, model.ErrProviderPayloadTooLarge) || attempts != 2 || checks != 2 {
+		t.Fatalf("oversize FCM payload = %v, %d attempts, %d admissions", err, attempts, checks)
 	}
 }

@@ -127,6 +127,12 @@ func TestNotificationRequestJSON(t *testing.T) {
 				{"past expiry", `{"title":"Sale","expires_at":"2000-01-01T00:00:00Z"}`, "expires_at must be in the future"},
 				{"expiry before schedule", `{"title":"Sale","scheduled_at":"2035-01-02T03:00:00Z","expires_at":"2035-01-02T03:30:00+01:00"}`, "expires_at must be after scheduled_at"},
 				{"expiry at schedule", `{"title":"Sale","scheduled_at":"2035-01-02T03:00:00Z","expires_at":"2035-01-02T04:00:00+01:00"}`, "expires_at must be after scheduled_at"},
+				{"long collapse key", `{"title":"Sale","collapse_id":"` + strings.Repeat("é", 33) + `"}`, "collapse_id exceeds 64 bytes"},
+				{"unsupported OS", `{"title":"Sale","os":"apns"}`, "Invalid push target"},
+				{"unsupported provider", `{"title":"Sale","provider":"ios"}`, "Invalid push target"},
+				{"empty provider", `{"title":"Sale","provider":""}`, "Invalid push target"},
+				{"empty OS", `{"title":"Sale","os":""}`, "Invalid push target"},
+				{"APNs on Android", `{"title":"Sale","provider":"apns","os":"android"}`, "Invalid push target"},
 				{"reserved notification ID", `{"title":"Sale","data":{"notification_id":"client value"}}`, "data.notification_id is reserved"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -136,11 +142,18 @@ func TestNotificationRequestJSON(t *testing.T) {
 					}
 				})
 			}
-			res := request(`{"title":"Sale","data":{"literal":"\\u0000"}}`)
-			if res.Code != http.StatusAccepted || store.job.ID == "" || store.job.ScheduledAt != nil || store.job.ExpiresAt != nil || wakes != 0 {
-				t.Fatalf("got %d %q and job %+v, want an immediate job when scheduled_at is omitted", res.Code, res.Body.String(), store.job)
+			for _, target := range []string{`"os":"ios"`, `"os":"android"`, `"provider":"apns"`, `"provider":"fcm"`, `"os":"ios","provider":"fcm"`, `"os":"ios","provider":"apns"`, `"os":"android","provider":"fcm"`} {
+				if res := request(`{"title":"Sale",` + target + `}`); res.Code != http.StatusAccepted {
+					t.Fatalf("target %s returned %d %q", target, res.Code, res.Body)
+				}
 			}
-			res = request(`{"title":"Sale","expires_at":"` + expiry.Format(time.RFC3339) + `"}`)
+			for _, body := range []string{`{"title":"Sale"}`, `{"title":"Sale","data":{"literal":"\\u0000"}}`} {
+				res := request(body)
+				if res.Code != http.StatusAccepted || store.job.ID == "" || store.job.ScheduledAt != nil || store.job.ExpiresAt != nil || wakes != 0 {
+					t.Fatalf("got %d %q and job %+v, want an immediate job when scheduled_at is omitted", res.Code, res.Body.String(), store.job)
+				}
+			}
+			res := request(`{"title":"Sale","expires_at":"` + expiry.Format(time.RFC3339) + `"}`)
 			if res.Code != http.StatusAccepted || store.job.ScheduledAt != nil || store.job.ExpiresAt == nil || !store.job.ExpiresAt.Equal(expiry) || wakes != 0 {
 				t.Fatalf("got %d %q and job %+v, want an immediate job with a deadline", res.Code, res.Body.String(), store.job)
 			}

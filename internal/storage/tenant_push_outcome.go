@@ -142,7 +142,8 @@ func (s *PostgresStore) applyTenantPushOutcome(ctx context.Context, receipt mode
 		return fmt.Errorf("read claimed tenant push receipt: %w", err)
 	}
 
-	if receipt.InvalidateRegistration && reason == model.TenantPushReasonInvalidRegistration && receipt.AdmittedRegistrationVersion > 0 {
+	if receipt.InvalidateRegistration && receipt.AdmittedRegistrationVersion > 0 &&
+		(reason == model.TenantPushReasonInvalidRegistration || reason == model.TenantPushReasonRegistrationMismatch) {
 		current, err := scanTenantPushAttempt(tx.QueryRowContext(ctx, tenantPushInvalidationSelect, receipt.TenantID, receipt.JobID, receipt.ID, receipt.ClaimID), receipt.TenantID)
 		if err != nil && !errors.Is(err, ErrTenantPushRecipientStale) {
 			return err
@@ -204,7 +205,8 @@ func tenantPushReceiptResult(receipt model.DeliveryReceipt) (model.DeliveryStatu
 		return receipt.Status, model.TenantPushReasonDeliveryUnknown
 	case model.DeliveryStatusFailed:
 		switch receipt.StatusReason {
-		case model.TenantPushReasonInvalidRegistration, model.TenantPushReasonProviderUnavailable:
+		case model.TenantPushReasonInvalidRegistration, model.TenantPushReasonProviderUnavailable,
+			model.TenantPushReasonRegistrationMismatch, model.TenantPushReasonThirdPartyAuth, model.TenantPushReasonPayloadTooLarge:
 			return receipt.Status, receipt.StatusReason
 		default:
 			return receipt.Status, model.TenantPushReasonProviderRejected

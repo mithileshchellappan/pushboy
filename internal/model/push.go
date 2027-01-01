@@ -21,6 +21,9 @@ const (
 )
 
 type NotificationPayload struct {
+	OS       *string   `json:"os,omitempty"`
+	Provider *Platform `json:"provider,omitempty"`
+
 	Title string `json:"title"`
 	Body  string `json:"body"`
 

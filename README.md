@@ -27,15 +27,15 @@ Copy [`.env.example`](.env.example) for a local process. Pushboy reads the proce
 | `SERVER_PORT` | `:8080` | HTTP bind address. |
 | `ADMIN_ORIGIN` | empty | Enables the [operator admin API](docs/setup.md#operator-admin-api) at this exact HTTPS origin. |
 | `DATABASE_URL` | `postgres://localhost:5432/pushboy?sslmode=disable` | PostgreSQL connection string. Also used by migration, bootstrap, operator, and backfill commands. Set it explicitly for backfill. |
-| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. Push page scans, receipt claims and admission queries together use at most three quarters of the pool, rounded down with a minimum of one. |
+| `DATABASE_MAX_OPEN_CONNS` | `50` | Connection limit for the server and its database commands. Push page scans, receipt claims and admission queries together use at most half the pool, rounded down with a minimum of one. |
 | `PROVIDER_ENCRYPTION_ACTIVE_KEY_ID` | empty | ID used to encrypt new tenant provider credentials. |
 | `PROVIDER_ENCRYPTION_KEYS` | empty | JSON object mapping key IDs to standard-base64-encoded 32-byte keys. Inject both encryption settings through your secret manager. |
-| `WORKER_COUNT` | `10` | Shared concurrency for job planning and for range scanning. Each stage can run one additional assignment for a tenant with no active work there. At most one quarter of DATABASE_MAX_OPEN_CONNS (rounded down, minimum two) can scan pages concurrently, subject to the shared query and connection limits. |
+| `WORKER_COUNT` | `10` | Shared concurrency for job planning and for range scanning. Each stage can run one additional assignment for a tenant with no active work there. Concurrent page reads use one quarter of `DATABASE_MAX_OPEN_CONNS`, rounded down and clamped to 2–8, subject to the shared query and connection limits. |
 | `SENDER_COUNT` | `2000` | Push sender workers. |
 | `JOB_QUEUE_SIZE` | `1000` | Waiting capacity for each shared job and range queue. Zero requires a waiting reader. See [queue limits](docs/recovery.md#recovery-during-push-dispatch). |
 | `TASK_QUEUE_SIZE` | `10000` | Waiting capacity for receipts between range workers and senders. Zero requires a waiting sender. |
 | `DLQ_QUEUE_SIZE` | `50000` | Buffer between push senders and outcome persistence. |
-| `BATCH_SIZE` | `5000` | Page size for pending push receipts and Live Activities. Push scans start with up to 64 candidates for estimates above 1,024 members or 256 otherwise, capped by this setting. Later pages scan up to 2,048. |
+| `BATCH_SIZE` | `5000` | Page size for pending push receipts and Live Activities. Push scans page up to 500 members independently of device windows. The first window offers up to 64 eligible devices for estimates above 1,024 members or 128 otherwise, capped by this setting. Later windows offer up to 2,048. |
 | `OUTCOME_BATCH_SIZE` | `1000` | Push outcomes per database flush. |
 | `OUTCOME_FLUSH_SECONDS` | `10` | Maximum delay between push outcome flushes. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `120` | Time limit for each shutdown phase, HTTP shutdown and worker drain. |

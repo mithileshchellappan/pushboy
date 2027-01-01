@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +36,13 @@ func PlanTenantPush(ctx context.Context, store tenantPushPlanStore, job model.Jo
 	}); err != nil {
 		return err
 	}
+	if job.Payload != nil {
+		payload := *job.Payload
+		payload.Data = make(map[string]string, len(job.Payload.Data)+1)
+		maps.Copy(payload.Data, job.Payload.Data)
+		payload.Data["notification_id"] = job.ID
+		job.Payload = &payload
+	}
 	for _, ordinal := range plan.Ordinals {
 		if err := emit(ctx, model.PushBatch{Job: job, Ordinal: ordinal, EstimatedMembers: plan.EstimatedMembers, RouteVersions: plan.RouteVersions}); err != nil {
 			return fmt.Errorf("%w: offer batch %d: %w", ErrTenantPushPublication, ordinal, err)
@@ -61,7 +69,7 @@ func FanoutTenantPush(ctx context.Context, store tenantPushFanoutStore, batchSiz
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := emit(ctx, model.SendTask{Job: &batch.Job, RouteVersions: batch.RouteVersions, Target: model.SendTarget{ReceiptID: id}}); err != nil {
+			if err := emit(ctx, model.SendTask{Job: &batch.Job, Target: model.SendTarget{ReceiptID: id}}); err != nil {
 				return err
 			}
 		}
@@ -139,7 +147,7 @@ func scanPushBatch(ctx context.Context, store tenantPushFanoutStore, batch model
 		cancel(nil)
 		<-stopped
 	}()
-	limit := min(batchSize, 256)
+	limit := min(batchSize, 128)
 	if batch.EstimatedMembers > 1024 {
 		limit = min(limit, 64)
 	}
@@ -209,11 +217,7 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	var admittedRegistrationVersion int64
 	var expired bool
 	if err == nil {
-		version := task.RouteVersions[attempt.ProviderRef.RouteID]
-		if version != attempt.CredentialVersion {
-			version = 0
-		}
-		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, version, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
+		err = routes.SendPush(ctx, attempt.ProviderRef, attempt.Platform, attempt.CredentialVersion, attempt.Token, job.Payload, func(ctx context.Context, ref model.ProviderRef, version int64) error {
 			current, e := checkTenantPushRecipient(ctx, store, job, id, claimID)
 			switch {
 			case errors.Is(e, storage.ErrTenantPushRecipientStale), errors.Is(e, storage.ErrTenantPushRecipientDone):
@@ -249,6 +253,14 @@ func DispatchTenantPush(ctx context.Context, store tenantPushDispatchStore, rout
 	case errors.Is(err, model.ErrProviderOutcomeUnknown):
 		receipt.Status = model.DeliveryStatusUnknown
 		receipt.StatusReason = model.TenantPushReasonDeliveryUnknown
+	case errors.Is(err, model.ErrProviderPayloadTooLarge):
+		receipt.StatusReason = model.TenantPushReasonPayloadTooLarge
+	case errors.Is(err, model.ErrProviderThirdPartyAuth):
+		receipt.StatusReason = model.TenantPushReasonThirdPartyAuth
+	case errors.Is(err, model.ErrProviderRegistrationMismatch):
+		receipt.StatusReason = model.TenantPushReasonRegistrationMismatch
+		receipt.InvalidateRegistration = true
+		receipt.AdmittedRegistrationVersion = admittedRegistrationVersion
 	case errors.Is(err, model.ErrProviderInvalidToken):
 		receipt.StatusReason = model.TenantPushReasonInvalidRegistration
 		receipt.InvalidateRegistration = true

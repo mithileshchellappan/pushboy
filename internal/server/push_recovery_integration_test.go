@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,8 +103,11 @@ func TestPushProcessCrashRecovery(t *testing.T) {
 	calls := 0
 	interrupted := make(chan struct{})
 	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := io.Copy(io.Discard, r.Body); err != nil {
-			t.Error(err)
+		var payload struct {
+			NotificationID string `json:"notification_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.NotificationID != jobID {
+			t.Errorf("missing or changed notification_id during recovery: %v", err)
 		}
 		mu.Lock()
 		calls++

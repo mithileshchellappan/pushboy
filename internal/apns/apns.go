@@ -313,8 +313,11 @@ func (c *Client) SendWithAdmission(ctx context.Context, token string, payload *m
 	apnsRequest["aps"] = aps
 
 	payloadBytes, err := json.Marshal(apnsRequest)
-	if err != nil {
+	if err != nil || len(payload.CollapseID) > 64 {
 		return model.ErrProviderFailed
+	}
+	if len(payloadBytes) > 4096 {
+		return model.ErrProviderPayloadTooLarge
 	}
 
 	endpoint := fmt.Sprintf("%s/3/device/%s", c.endpoint, url.PathEscape(token))

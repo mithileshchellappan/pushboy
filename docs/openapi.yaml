@@ -1527,7 +1527,13 @@ paths:
                         DeviceID: {type: string, format: uuid}
                         RegistrationID: {type: string, format: uuid}
                         Status: {type: string, enum: [PENDING, SENDING, SUCCESS, FAILED, SKIPPED, UNKNOWN]}
-                        StatusReason: {type: string}
+                        StatusReason:
+                          type: string
+                          description: >-
+                            An oversized message fails with payload_too_large before transmission.
+                            FCM registration_mismatch invalidates only the admitted registration
+                            if it is still current. third_party_auth_failed preserves the registration.
+                            Neither FCM error disables the route.
                         DispatchedAt: {type: [string, "null"], format: date-time, description: For a skipped receipt this is when the skip was recorded.}
                   next_cursor: {type: string}
                   has_more: {type: boolean}
@@ -2483,6 +2489,14 @@ components:
     NotificationPayload:
       type: object
       properties:
+        os:
+          type: string
+          enum: [ios, android]
+          description: Match the current installation OS case-insensitively. Report ios for iPhones and iPads and android for Android devices. Missing OS observations cannot match an OS filter.
+        provider:
+          type: string
+          enum: [apns, fcm]
+          description: Match the registration provider. iOS supports both providers. Android targets FCM.
         title:
           type: string
           example: New message
@@ -2511,6 +2525,7 @@ components:
           default: false
         collapse_id:
           type: string
+          description: Optional provider collapse key, separate from notification_id. New sends accept up to 64 UTF-8 bytes.
           example: conversation-c_123
         priority:
           type: string
@@ -2525,10 +2540,24 @@ components:
           type: string
 
     SendNotificationRequest:
-      description: A single JSON object up to 16 KiB. Strings and object keys containing U+0000 return 400. Top-level field names are case-sensitive. Unknown or repeated top-level fields and the reserved data.notification_id key are rejected.
+      description: |
+        Send a single JSON object up to 16 KiB. Strings and object keys containing U+0000
+        return 400. Top-level field names are case-sensitive. Unknown or repeated
+        top-level fields and caller-supplied data.notification_id return 400.
+        Omit both filters to target all platforms. Filters apply together at dispatch,
+        including scheduled sends, and on retries. They leave subscriber counts unchanged.
+        Pushboy adds notification_id to APNs custom data and FCM message.data.
+        The encoded APNs body and FCM message excluding the target token each have
+        a 4096-byte limit including the ID. Oversize messages fail per recipient
+        with payload_too_large before transmission.
       unevaluatedProperties: false
       allOf:
         - $ref: "#/components/schemas/NotificationPayload"
+        - not:
+            required: [os, provider]
+            properties:
+              os: {const: android}
+              provider: {const: apns}
         - type: object
           properties:
             scheduled_at:
@@ -2579,7 +2608,7 @@ components:
         notification_id:
           type: string
           format: uuid
-          description: Same as job_id. Stable across retries of this job. Each new POST creates a new ID.
+          description: Same as job_id. APNs receives this string beside aps and FCM in message.data. It stays the same on retries. Each new POST creates a new ID.
           example: 018f7b7a-a9b7-7a22-9d6f-6fb3c9b6b9c0
 
     TenantUser:
